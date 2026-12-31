@@ -1,0 +1,85 @@
+/// Lower case, as Rust has it.
+namespace blooddb.text
+
+/// The character of valid UTF-8 text that starts at `at`, and where the next one starts.
+@inline
+pub fn char_at(text: [u8], at: u64) -> (u32, u64) {
+    let b = text[at].to_u32()
+    if b < 0x80 { return (b, at + 1) }
+    let second = text[at + 1].to_u32() & 0x3F
+    if b < 0xE0 { return ((b & 0x1F) << 6 | second, at + 2) }
+    let third = text[at + 2].to_u32() & 0x3F
+    if b < 0xF0 { return ((b & 0x0F) << 12 | second << 6 | third, at + 3) }
+    ((b & 0x07) << 18 | second << 12 | third << 6 | (text[at + 3].to_u32() & 0x3F), at + 4)
+}
+
+/// How many characters valid UTF-8 text has.
+pub fn count_chars(text: [u8]) -> u64 {
+    let n = 0u64
+    for b in text { if (b & 0xC0) != 0x80 { n = n + 1 } }
+    n
+}
+
+/// Where the character number `n` starts, if there is one.
+pub fn char_start(text: [u8], n: u64) -> Option<u64> {
+    let left = n
+    for i in 0..text.len() {
+        if (text[i] & 0xC0) == 0x80 { continue }
+        if left == 0 { return .Some(i) }
+        left = left - 1
+    }
+    .None
+}
+
+pub fn is_ascii(text: [u8]) -> bool {
+    for b in text { if b >= 0x80 { return false } }
+    true
+}
+
+/// The large sigma, whose small form depends on where it is in a word.
+priv const SIGMA: u32 = 0x3A3
+/// The large i with a dot. Its small form is an i and a dot of its own.
+priv const DOTTED_I: u32 = 0x130
+
+/// Adds `text` in lower case to `out`.
+pub fn push_lower(mut out: Vec<u8>, text: [u8]) {
+    if is_ascii(text) {
+        for b in text { out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+        return
+    }
+    let chars: Vec<u32> = Vec.with_capacity<u32>(text.len())
+    let at = 0u64
+    while at < text.len() {
+        let (c, next) = char_at(text, at)
+        chars.push(c)
+        at = next
+    }
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c == SIGMA { push_char(mut out, if is_last_sigma(chars, i) { 0x3C2u32 } else { 0x3C3u32 }) }
+        else if c == DOTTED_I { push_char(mut out, 0x69u32); push_char(mut out, 0x307u32) }
+        else if c < 0x80 { out.push(if c >= 0x41 && c <= 0x5A { (c + 32).to_u8() } else { c.to_u8() }) }
+        else { push_char(mut out, std.text.lower_char(std.text.Char(c))) }
+    }
+}
+
+/// Adds a character to UTF-8 text.
+pub fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()); return }
+    if c < 0x800 { out.push((0xC0 | c >> 6).to_u8()) }
+    else {
+        if c < 0x10000 { out.push((0xE0 | c >> 12).to_u8()) }
+        else {
+            out.push((0xF0 | c >> 18).to_u8())
+            out.push((0x80 | (c >> 12 & 0x3F)).to_u8())
+        }
+        out.push((0x80 | (c >> 6 & 0x3F)).to_u8())
+    }
+    out.push((0x80 | (c & 0x3F)).to_u8())
+}
+
+pub fn lower(text: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(text.len())
+    push_lower(mut out, std.bytes.of_str(text))
+    std.text.from_utf8_lossy(out)
+}

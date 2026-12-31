@@ -1,0 +1,117 @@
+/// Splitting source code: identifiers into their words, and identifiers as a whole.
+namespace blooddb.text
+
+@derive(Copy, Eq, Show)
+priv enum Letter { Upper, Lower, Digit, Underscore }
+
+priv fn letter_of(c: u32) -> Letter {
+    if c == 0x5F { return .Underscore }
+    if c < 0x80 { return if c >= 0x41 && c <= 0x5A { .Upper } else if c >= 0x30 && c <= 0x39 { .Digit } else { .Lower } }
+    let ch = std.text.Char(c)
+    if std.text.lower_char(ch) != ch { return .Upper }
+    if std.text.is_alphabetic(ch) { .Lower } else { .Digit }
+}
+
+/// A character of an identifier, and where it starts.
+@derive(Copy)
+priv struct Place { c: u32, at: u64 }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Where the run of letters, digits and `_` that starts at `at` ends.
+priv fn identifier_end(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let (c, next) = char_at(text, i)
+        if c != 0x5F && !std.text.is_alphanumeric(std.text.Char(c)) { return i }
+        i = next
+    }
+    i
+}
+
+/// Words of identifiers. In documents and in searches that rank, identifiers of several words come
+/// after them once more in one piece, without neighbours. That needs lower case: otherwise no word
+/// of a query could match them.
+pub fn Tokenizer.each_part(t: Tokenizer, purpose: Purpose, text: [u8], f: |[u8], bool| -> ()) {
+    let joins = t.is_lower && (purpose == .Document || purpose == .Ranking)
+    let whole: Vec<Vec<u8>> = []
+    let room: Vec<u8> = []
+    let at = 0u64
+    while at < text.len() {
+        let end = identifier_end(text, at)
+        if end == at { let (_, next) = char_at(text, at); at = next; continue }
+        let word = text[at..end]
+        at = end
+        if is_digit(word[0]) {
+            if t.process(without_underscores(word), true, mut room) { f(room, false) }
+            continue
+        }
+        for p in pieces_of(word) {
+            if p.is_run && !joins { continue }
+            if !t.process(word[p.from..p.to], true, mut room) { continue }
+            if p.is_run { whole.push(room.clone()) } else { f(room, false) }
+        }
+        if joins && count_pieces(word) > 1 && t.process(without_underscores(word), true, mut room) { whole.push(room.clone()) }
+    }
+    for token in whole { f(token, true) }
+}
+
+priv fn without_underscores(word: [u8]) -> Vec<u8> { [b for b in word if b != '_'] }
+
+/// How many pieces between underscores aren't empty.
+priv fn count_pieces(word: [u8]) -> u64 {
+    let n = 0u64
+    for i in 0..word.len() { if word[i] != '_' && (i == 0 || word[i - 1] == '_') { n = n + 1 } }
+    n
+}
+
+/// Whether a word starts at `i`, given that `i - 1` isn't an underscore: at a large letter after a
+/// small one or a digit, and at the last large letter of several if a small one follows, as in
+/// `HTTPServer`. The plural in `URLs` isn't a word.
+priv fn starts_word(letters: [Place], i: u64) -> bool {
+    if letter_of(letters[i].c) != .Upper { return false }
+    if letter_of(letters[i - 1].c) != .Upper { return true }
+    if i + 1 >= letters.len() || letter_of(letters[i + 1].c) != .Lower { return false }
+    let is_plural = letters[i + 1].c == 0x73 && (i + 2 == letters.len() || letter_of(letters[i + 2].c) != .Lower)
+    !is_plural
+}
+
+/// A word of an identifier, or a run between underscores that has several.
+@derive(Copy, Eq, Show)
+priv struct Piece { from: u64, to: u64, is_run: bool }
+
+/// The words of an identifier in order. A run between underscores follows its words if it has
+/// several.
+priv fn pieces_of(word: [u8]) -> Vec<Piece> {
+    let letters: Vec<Place> = Vec.with_capacity<Place>(word.len())
+    let at = 0u64
+    while at < word.len() {
+        let (c, next) = char_at(word, at)
+        letters.push(Place { c, at })
+        at = next
+    }
+    let out: Vec<Piece> = []
+    let (from, run) = (0u64, 0u64)
+    let is_inside = false
+    let has_several = false
+    for i in 0..letters.len() + 1 {
+        let here = if i < letters.len() { letters[i].at } else { word.len() }
+        if i == letters.len() || letters[i].c == 0x5F {
+            if is_inside {
+                out.push(Piece { from, to: here, is_run: false })
+                if has_several { out.push(Piece { from: run, to: here, is_run: true }) }
+            }
+            is_inside = false
+        } else if !is_inside {
+            from = here
+            run = here
+            is_inside = true
+            has_several = false
+        } else if starts_word(letters, i) {
+            out.push(Piece { from, to: here, is_run: false })
+            from = here
+            has_several = true
+        }
+    }
+    out
+}

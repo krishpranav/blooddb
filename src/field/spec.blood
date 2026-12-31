@@ -1,0 +1,84 @@
+/// Payload fields that have an index: what the index takes from payloads, and the index itself.
+namespace blooddb.field
+
+/// What an index keeps of a field.
+pub enum Kind {
+    Word,
+    /// Whole numbers. `finds`: for equality. `ranges`: for ranges.
+    Whole { finds: bool, ranges: bool },
+    Float,
+    /// Dates as microseconds since 1970.
+    Date,
+    Uuid,
+    Bool,
+    Place,
+    Text { splitter: blooddb.text.Tokenizer, has_phrases: bool, ranks: bool },
+}
+
+pub struct FieldSpec {
+    pub path: blooddb.api.Path,
+    /// Tells this index from all others that the collection ever had.
+    pub number: u32,
+    pub schema: blooddb.api.PayloadFieldSchema,
+    pub kind: Kind,
+    /// The list whose objects count one by one, if the index is wanted that way: a condition then
+    /// has to hold for one of them.
+    pub list: Option<blooddb.api.Path>,
+}
+
+pub fn FieldSpec.new(path: blooddb.api.Path, number: u32, schema: blooddb.api.PayloadFieldSchema) -> FieldSpec {
+    FieldSpec { path: path.clone(), number, schema: schema.clone(), kind: kind_of(schema), list: nested_of(schema) }
+}
+
+priv fn kind_of(schema: blooddb.api.PayloadFieldSchema) -> Kind {
+    match schema {
+        .FieldType(t) => match t {
+            .Keyword => .Word,
+            .Integer => .Whole { finds: true, ranges: true },
+            .Float => .Float,
+            .Geo => .Place,
+            .Text => .Text { splitter: blooddb.text.Tokenizer.plain(), has_phrases: false, ranks: false },
+            .Bool => .Bool,
+            .Datetime => .Date,
+            .Uuid => .Uuid,
+        },
+        .FieldParams(p) => match p {
+            .Keyword(_) => .Word,
+            .Integer(x) => .Whole { finds: x.lookup ?? true, ranges: x.range ?? true },
+            .Float(_) => .Float,
+            .Geo(_) => .Place,
+            .Text(x) => .Text {
+                splitter: blooddb.text.Tokenizer.of(x),
+                has_phrases: x.phrase_matching ?? false,
+                ranks: x.scoring.params is .Some(_),
+            },
+            .Bool(_) => .Bool,
+            .Datetime(_) => .Date,
+            .Uuid(_) => .Uuid,
+        },
+    }
+}
+
+/// The list whose objects have an entry each, with `[]` at its end.
+priv fn nested_of(schema: blooddb.api.PayloadFieldSchema) -> Option<blooddb.api.Path> {
+    let wanted: Option<blooddb.api.Path> = match schema {
+        .FieldType(_) => .None,
+        .FieldParams(p) => match p {
+            .Keyword(x) => x.nested.clone(),
+            .Integer(x) => x.nested.clone(),
+            .Float(x) => x.nested.clone(),
+            .Geo(x) => x.nested.clone(),
+            .Text(x) => x.nested.clone(),
+            .Bool(x) => x.nested.clone(),
+            .Datetime(x) => x.nested.clone(),
+            .Uuid(x) => x.nested.clone(),
+        },
+    }
+    match wanted { .Some(path) => .Some(path.array_key()), .None => .None }
+}
+
+/// The path from what counts as one entry, the whole payload or an object of a list, to the field.
+pub fn FieldSpec.inner_path(s: FieldSpec) -> blooddb.api.Path {
+    let list = s.list ?? { return s.path.clone() }
+    s.path.strip_prefix(list) ?? s.path.clone()
+}

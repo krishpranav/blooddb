@@ -1,0 +1,65 @@
+/// Words to leave out of full-text search.
+namespace blooddb.text
+
+priv fn list_of(l: blooddb.api.Language) -> Vec<str> {
+    match l {
+        .Arabic => ARABIC.to_vec(),
+        .Azerbaijani => AZERBAIJANI.to_vec(),
+        .Basque => BASQUE.to_vec(),
+        .Bengali => BENGALI.to_vec(),
+        .Catalan => CATALAN.to_vec(),
+        .Chinese => CHINESE.to_vec(),
+        .Danish => DANISH.to_vec(),
+        .Dutch => DUTCH.to_vec(),
+        .English => ENGLISH.to_vec(),
+        .Finnish => FINNISH.to_vec(),
+        .French => FRENCH.to_vec(),
+        .German => GERMAN.to_vec(),
+        .Greek => GREEK.to_vec(),
+        .Hebrew => HEBREW.to_vec(),
+        .Hinglish => HINGLISH.to_vec(),
+        .Hungarian => HUNGARIAN.to_vec(),
+        .Indonesian => INDONESIAN.to_vec(),
+        .Italian => ITALIAN.to_vec(),
+        .Japanese => JAPANESE.to_vec(),
+        .Kazakh => KAZAKH.to_vec(),
+        .Nepali => NEPALI.to_vec(),
+        .Norwegian => NORWEGIAN.to_vec(),
+        .Portuguese => PORTUGUESE.to_vec(),
+        .Romanian => ROMANIAN.to_vec(),
+        .Russian => RUSSIAN.to_vec(),
+        .Slovene => SLOVENE.to_vec(),
+        .Spanish => SPANISH.to_vec(),
+        .Swedish => SWEDISH.to_vec(),
+        .Tajik => TAJIK.to_vec(),
+        .Turkish => TURKISH.to_vec(),
+    }
+}
+
+/// Adds the words of a language to `out`.
+priv fn add_stopwords(l: blooddb.api.Language, is_lower: bool, mut out: std.Set<str>) {
+    for line in list_of(l) {
+        let from = 0u64
+        for at in 0..line.len() {
+            if line.byte(at) != '|' { continue }
+            add_word(line[from..at].clone(), is_lower, mut out)
+            from = at + 1
+        }
+    }
+}
+
+priv fn add_word(word: str, is_lower: bool, mut out: std.Set<str>) { let _ = out.insert(if is_lower { lower(word) } else { word.clone() }) }
+
+/// The words that an index leaves out.
+pub fn stopwords_of(choice: Option<blooddb.api.StopwordsInterface>, is_lower: bool) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new<str>()
+    match choice {
+        .None => (),
+        .Some(.Language(l)) => add_stopwords(l, is_lower, mut out),
+        .Some(.Set(set)) => {
+            if set.languages is .Some(all) { for l in all { add_stopwords(l, is_lower, mut out) } }
+            if set.custom is .Some(all) { for word in all { add_word(word, is_lower, mut out) } }
+        }
+    }
+    out
+}

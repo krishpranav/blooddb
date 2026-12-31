@@ -1,0 +1,214 @@
+/// Filters as rules, ready to be checked.
+///
+/// What a condition means depends on whether its field has an index: an index only knows values of
+/// its type, takes `5.0` for 5, and has all texts of a point as one document. Rules keep to that
+/// also for points whose index isn't built yet, so an answer never depends on how far that is.
+namespace blooddb.filter
+
+/// What a rule asks of the values of a field.
+pub enum Way {
+    /// Any value passes, as an index sees them.
+    Typed(Test),
+    /// All texts together have the tokens, as an index sees them.
+    Together(TokenTest),
+    /// Any value passes any of the tests, as without an index.
+    Any(Vec<Test>),
+    /// How many values the field has.
+    Count(blooddb.api.ValuesCount),
+    /// Any value counts as none, or doesn't. Without values: the flag itself.
+    AnyEmpty(bool),
+    /// Any value has a null, or hasn't. Without values: the opposite of the flag.
+    AnyNull(bool),
+    /// Whether the field has no values at all.
+    Empty(bool),
+    /// Whether any value has a null.
+    Null(bool),
+}
+
+pub struct FieldCheck {
+    pub stops: Vec<blooddb.payload.Stop>,
+    pub way: Way,
+    /// The number of the index that can answer instead of the payload.
+    pub field: Option<u32>,
+}
+
+pub enum Check {
+    Field(FieldCheck),
+    /// One of the sorted ids.
+    Ids(Vec<blooddb.api.PointId>),
+    /// A vector with this number.
+    HasVector(u32),
+    Slice { total: u32, index: u32 },
+    /// An object of a list passes. `field` is the number of an index that has an entry for each.
+    Nested { stops: Vec<blooddb.payload.Stop>, rule: Rule, field: Option<u32> },
+    Group(Rule),
+    Never,
+}
+
+/// All of `must`, none of `must_not`, one of `should` unless it's empty, and `few_count` of `few`.
+pub struct Rule {
+    pub must: Vec<Check>,
+    pub must_not: Vec<Check>,
+    pub should: Vec<Check>,
+    pub few: Vec<Check>,
+    pub few_count: u64,
+}
+
+pub fn Rule.all() -> Rule { Rule { must: [], must_not: [], should: [], few: [], few_count: 0 } }
+pub fn Rule.only(move c: Check) -> Rule { Rule { must: [c], must_not: [], should: [], few: [], few_count: 0 } }
+pub fn Rule.is_all(r: Rule) -> bool { r.must.is_empty() && r.must_not.is_empty() && r.should.is_empty() && r.few_count == 0 }
+
+/// What conditions are about.
+priv enum Scope {
+    Point,
+    /// An object of the list, looked at in the payload.
+    Object(blooddb.api.Path),
+    /// An object of the list, as indexes with an entry for each see it.
+    Entry(blooddb.api.Path),
+}
+
+pub fn Rule.of(f: blooddb.api.Filter, schema: blooddb.segment.Schema) -> Rule { rule_of(f, schema, .Point) ?? Rule.only(.Never) }
+
+/// Nothing if the scope is [[Scope.Entry]] and an index is missing.
+priv fn rule_of(f: blooddb.api.Filter, schema: blooddb.segment.Schema, scope: Scope) -> Option<Rule> {
+    let should = checks_of(f.should ?? [], schema, scope)?
+    // An empty list asks nothing of points, but no object of a list passes it.
+    if f.should is .Some(list) { if list.is_empty() && !(scope is .Point) { should.push(.Never) } }
+    let few: Vec<Check> = []
+    let few_count = 0u64
+    if f.min_should is .Some(m) {
+        few = checks_of(m.conditions, schema, scope)?
+        few_count = m.min_count
+    }
+    .Some(Rule { should, few, few_count, must: checks_of(f.must ?? [], schema, scope)?, must_not: checks_of(f.must_not ?? [], schema, scope)? })
+}
+
+priv fn checks_of(conditions: [blooddb.api.Condition], schema: blooddb.segment.Schema, scope: Scope) -> Option<Vec<Check>> {
+    let out: Vec<Check> = Vec.with_capacity<Check>(conditions.len())
+    for c in conditions { out.push(check_of(c, schema, scope)?) }
+    .Some(out)
+}
+
+priv fn check_of(c: blooddb.api.Condition, schema: blooddb.segment.Schema, scope: Scope) -> Option<Check> {
+    match c {
+        .Field(x) => field_check(x, schema, scope),
+        .IsEmpty(x) => empty_check(x.is_empty.key, .Empty(true), schema, scope),
+        .IsNull(x) => empty_check(x.is_null.key, .Null(true), schema, scope),
+        .Filter(x) => .Some(.Group(rule_of(x, schema, scope)?)),
+        .Nested(x) => nested_check(x.nested, schema, scope),
+        // Objects in lists have no ids and no vectors.
+        .HasId(x) => .Some(if scope is .Point { ids_check(x.has_id) } else { .Never }),
+        .HasVector(x) => .Some(if scope is .Point { vector_check(x.has_vector, schema) } else { .Never }),
+        .Slice(x) => .Some(if scope is .Point { .Slice { total: x.slice.total, index: x.slice.index } } else { .Never }),
+    }
+}
+
+priv fn ids_check(ids: [blooddb.api.PointId]) -> Check {
+    let sorted: Vec<blooddb.api.PointId> = ids.to_vec()
+    sorted.sort()
+    sorted.dedup()
+    .Ids(sorted)
+}
+
+priv fn vector_check(name: str, schema: blooddb.segment.Schema) -> Check {
+    match schema.vector(name) { .Some(i) => .HasVector(schema.vectors[i].number), .None => .Never }
+}
+
+priv fn stops_of(p: blooddb.api.Path) -> Vec<blooddb.payload.Stop> {
+    let blooddb.payload.Route { stops } = blooddb.payload.Route.of(p)
+    stops
+}
+
+/// Checks a field that has an index the way the index does.
+priv fn with_index(spec: blooddb.field.FieldSpec, move way: Way) -> Check {
+    let check: Check = .Field(FieldCheck { stops: stops_of(spec.inner_path()), way, field: .Some(spec.number) })
+    match spec.list {
+        .Some(list) => .Nested { stops: stops_of(list), rule: Rule.only(check), field: .Some(spec.number) },
+        .None => check,
+    }
+}
+
+priv fn empty_check(key: blooddb.api.Path, move way: Way, schema: blooddb.segment.Schema, scope: Scope) -> Option<Check> {
+    match scope {
+        .Point => match schema.field(key) {
+            .Some(i) => .Some(with_index(schema.fields[i], move way)),
+            .None => .Some(.Field(FieldCheck { stops: stops_of(key), way, field: .None })),
+        },
+        .Object(_) => .Some(.Field(FieldCheck { stops: stops_of(key), way, field: .None })),
+        .Entry(list) => {
+            let i = entry_index(list, key, schema)?
+            .Some(.Field(FieldCheck { stops: stops_of(key), way, field: .Some(schema.fields[i].number) }))
+        }
+    }
+}
+
+/// The index of a field inside of a list that has an entry for each object of the list.
+priv fn entry_index(list: blooddb.api.Path, key: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u64> {
+    let i = schema.field(list.extend(key))?
+    if schema.fields[i].list is .Some(own) { if own == list { return .Some(i) } }
+    .None
+}
+
+priv fn field_check(c: blooddb.api.FieldCondition, schema: blooddb.segment.Schema, scope: Scope) -> Option<Check> {
+    match scope {
+        .Point => {
+            if schema.field(c.key) is .Some(i) {
+                if index_way(c, schema.fields[i]) is .Some(way) { return .Some(with_index(schema.fields[i], move way)) }
+            }
+            .Some(.Field(FieldCheck { stops: stops_of(c.key), way: plain_way(c, .None), field: .None }))
+        }
+        .Object(list) => {
+            let splitter: Option<(u32, blooddb.text.Tokenizer)> = match schema.field(list.extend(c.key)) {
+                .Some(i) => match schema.fields[i].kind {
+                    .Text { splitter, .. } => .Some((schema.fields[i].number, splitter.clone())),
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            .Some(.Field(FieldCheck { stops: stops_of(c.key), way: plain_way(c, splitter), field: .None }))
+        }
+        .Entry(list) => {
+            // Indexes don't count values: objects without any would have to match as well.
+            if c.values_count is .Some(_) { return .None }
+            let i = entry_index(list, c.key, schema)?
+            .Some(.Field(FieldCheck { stops: stops_of(c.key), way: index_way(c, schema.fields[i])?, field: .Some(schema.fields[i].number) }))
+        }
+    }
+}
+
+priv fn nested_check(x: blooddb.api.Nested, schema: blooddb.segment.Schema, scope: Scope) -> Option<Check> {
+    let own = x.key.array_key()
+    let list = match scope {
+        .Point => own.clone(),
+        .Object(outer) => outer.extend(own),
+        .Entry(_) => return .None,
+    }
+    if scope is .Point {
+        if entry_field(x.filter, own, schema) is .Some(number) {
+            if rule_of(x.filter, schema, .Entry(own.clone())) is .Some(rule) { return .Some(.Nested { stops: stops_of(own), rule, field: .Some(number) }) }
+        }
+    }
+    .Some(.Nested { stops: stops_of(own), rule: rule_of(x.filter, schema, .Object(list))?, field: .None })
+}
+
+/// The number of the first index with entries for the objects of `list` that the filter needs.
+priv fn entry_field(f: blooddb.api.Filter, list: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u32> {
+    if first_entry(f.should ?? [], list, schema) is .Some(number) { return .Some(number) }
+    if f.min_should is .Some(m) { if first_entry(m.conditions, list, schema) is .Some(number) { return .Some(number) } }
+    if first_entry(f.must ?? [], list, schema) is .Some(number) { return .Some(number) }
+    first_entry(f.must_not ?? [], list, schema)
+}
+
+priv fn first_entry(conditions: [blooddb.api.Condition], list: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u32> {
+    for c in conditions {
+        let found: Option<u64> = match c {
+            .Field(x) => entry_index(list, x.key, schema),
+            .IsEmpty(x) => entry_index(list, x.is_empty.key, schema),
+            .IsNull(x) => entry_index(list, x.is_null.key, schema),
+            .Filter(x) => { if entry_field(x, list, schema) is .Some(number) { return .Some(number) }; .None }
+            _ => .None,
+        }
+        if found is .Some(i) { return .Some(schema.fields[i].number) }
+    }
+    .None
+}

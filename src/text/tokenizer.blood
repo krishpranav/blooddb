@@ -1,0 +1,151 @@
+/// Splitting text into tokens, the units that full-text search compares.
+namespace blooddb.text
+
+/// What a text is split for.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    /// A text to be searched.
+    Document,
+    /// A filter: a document must have all tokens, or any of them.
+    Query,
+    /// A search that ranks: every token that a document has adds to its score.
+    Ranking,
+    /// Tokens that must follow each other in a document.
+    Phrase,
+}
+
+/// Stands between tokens that aren't neighbours, so that no phrase spans them.
+pub const GAP: str = "\0"
+
+/// Longer tokens are cut to this many characters. Stemming takes too long for them.
+priv const CHARS_MOST: u64 = 1024
+
+pub struct Tokenizer {
+    pub kind: blooddb.api.TokenizerType,
+    pub is_lower: bool,
+    pub folds_accents: bool,
+    priv ignored: std.Set<str>,
+    /// How many characters a token has at least and at most.
+    pub least: Option<u64>,
+    pub most: Option<u64>,
+}
+
+pub fn Tokenizer.of(p: blooddb.api.TextIndexParams) -> Tokenizer {
+    let is_lower = p.lowercase ?? true
+    Tokenizer {
+        kind: p.tokenizer.clone(),
+        is_lower,
+        folds_accents: p.ascii_folding ?? false,
+        ignored: stopwords_of(p.stopwords, is_lower),
+        least: p.min_token_len,
+        most: p.max_token_len,
+    }
+}
+
+/// What texts without an index are split with: words in lower case.
+pub fn Tokenizer.plain() -> Tokenizer {
+    Tokenizer { kind: .Word, is_lower: true, folds_accents: false, ignored: std.Set.new<str>(), least: .None, most: .None }
+}
+
+/// Calls `f` with every token of `text`, which must be valid UTF-8, in order. The flag tells that
+/// the token isn't next to any other, which matters for phrases.
+pub fn Tokenizer.each(t: Tokenizer, purpose: Purpose, text: [u8], f: |[u8], bool| -> ()) {
+    match t.kind {
+        .Whitespace => t.each_between_spaces(purpose, text, f),
+        .Word => t.each_word(text, f),
+        .Prefix => t.each_prefix(purpose, text, f),
+        .Code => t.each_part(purpose, text, f),
+        .Multilingual => t.each_word(text, f),
+    }
+}
+
+/// The tokens of a text for which neighbours don't matter.
+pub fn Tokenizer.tokens(t: Tokenizer, purpose: Purpose, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    t.each(purpose, std.bytes.of_str(text), |token: [u8], _apart: bool| -> () { out.push(std.text.from_utf8_lossy(token)) })
+    out
+}
+
+/// Where the run of letters and digits that starts at `at` ends.
+priv fn word_end(text: [u8], at: u64) -> u64 {
+    let i = at
+    while i < text.len() {
+        let b = text[i]
+        if b < 0x80 {
+            if !std.text.is_ascii_alnum(b) { return i }
+            i = i + 1
+            continue
+        }
+        let (c, next) = char_at(text, i)
+        if !std.text.is_alphanumeric(std.text.Char(c)) { return i }
+        i = next
+    }
+    i
+}
+
+/// Calls `f` with every run of letters and digits.
+priv fn each_run(text: [u8], f: |[u8]| -> ()) {
+    let at = 0u64
+    while at < text.len() {
+        let end = word_end(text, at)
+        if end > at { f(text[at..end]); at = end } else { let (_, next) = char_at(text, at); at = next }
+    }
+}
+
+pub fn Tokenizer.each_word(t: Tokenizer, text: [u8], f: |[u8], bool| -> ()) {
+    let room: Vec<u8> = []
+    each_run(text, |word: [u8]| -> () { if t.process(word, true, mut room) { f(room, false) } })
+}
+
+pub fn Tokenizer.each_between_spaces(t: Tokenizer, purpose: Purpose, text: [u8], f: |[u8], bool| -> ()) {
+    let room: Vec<u8> = []
+    let (at, from) = (0u64, 0u64)
+    loop {
+        let is_end = at >= text.len()
+        let (c, next) = if is_end { (0x20u32, at + 1) } else { char_at(text, at) }
+        if std.text.is_whitespace(std.text.Char(c)) {
+            if at > from && t.process(text[from..at], true, mut room) && (purpose == .Document || room != std.bytes.of_str(GAP)) { f(room, false) }
+            from = next
+        }
+        if is_end { return }
+        at = next
+    }
+}
+
+/// Beginnings of words: all of them in documents and phrases, only the longest one in queries.
+pub fn Tokenizer.each_prefix(t: Tokenizer, purpose: Purpose, text: [u8], f: |[u8], bool| -> ()) {
+    let room: Vec<u8> = []
+    let least = t.least ?? 1
+    let most = t.most ?? 0xFFFF_FFFF_FFFF_FFFFu64
+    if purpose == .Query || purpose == .Ranking {
+        each_run(text, |word: [u8]| -> () {
+            t.shape(word, mut room)
+            if count_chars(room) >= (t.least ?? 0) { f(room[0..char_start(room, most) ?? room.len()], false) }
+        })
+        return
+    }
+    each_run(text, |word: [u8]| -> () {
+        if t.process(word, false, mut room) {
+            let chars = count_chars(room)
+            for n in least..chars { if n <= most { f(room[0..char_start(room, n) ?? room.len()], false) } }
+            if chars <= most { f(room, false) }
+        }
+    })
+}
+
+/// Cuts a token, and changes its letters as wanted. The result is in `out`.
+priv fn Tokenizer.shape(t: Tokenizer, token: [u8], mut out: Vec<u8>) {
+    let end = if token.len() <= CHARS_MOST { token.len() } else { char_start(token, CHARS_MOST) ?? token.len() }
+    out.clear()
+    if t.is_lower { push_lower(mut out, token[0..end]) } else { out.push_bytes(token[0..end]) }
+}
+
+/// Makes a token out of a part of a text. Returns whether it is one to keep.
+pub fn Tokenizer.process(t: Tokenizer, token: [u8], checks_most: bool, mut out: Vec<u8>) -> bool {
+    if token.len() == 0 { return false }
+    t.shape(token, mut out)
+    if t.ignored.len() > 0 && t.ignored.contains_bytes(out) { return false }
+    if t.least is .Some(least) { if count_chars(out) < least { return false } }
+    if checks_most { if t.most is .Some(most) { if count_chars(out) > most { return false } } }
+    true
+}

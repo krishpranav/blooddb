@@ -135,7 +135,7 @@ pub struct ValuesCount {
     pub lte: Option<u64>,
 }
 
-@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@derive(blooddb.json.Read, blooddb.json.Write, Copy, Eq, Show)
 @blooddb.json.Read(sound: true, called: "GeoPointShadow")
 pub struct GeoPoint {
     pub lon: f64,

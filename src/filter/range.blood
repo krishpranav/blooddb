@@ -1,0 +1,76 @@
+/// Ranges of numbers, and of how many values a field has.
+namespace blooddb.filter
+
+/// A range of floats. Without an end it is infinite there.
+@derive(Copy, Eq, Show)
+pub struct FloatRange { pub low: f64, pub has_low: bool, pub high: f64, pub has_high: bool }
+
+pub fn FloatRange.of(r: blooddb.api.NumberRange) -> FloatRange { float_range(r.gt, r.gte, r.lt, r.lte) }
+
+priv fn float_range(gt: Option<f64>, gte: Option<f64>, lt: Option<f64>, lte: Option<f64>) -> FloatRange {
+    let out = FloatRange { low: 0.0 - std.f64.INFINITY, has_low: true, high: std.f64.INFINITY, has_high: true }
+    if gte is .Some(x) { out.low = x }
+    if gt is .Some(x) { if x >= out.low { out.low = x; out.has_low = false } }
+    if lte is .Some(x) { out.high = x }
+    if lt is .Some(x) { if x <= out.high { out.high = x; out.has_high = false } }
+    out
+}
+
+@inline
+pub fn FloatRange.has(r: FloatRange, x: f64) -> bool {
+    (x > r.low || (r.has_low && x == r.low)) && (x < r.high || (r.has_high && x == r.high))
+}
+
+/// Whole numbers from `low` to `high`, both included. Nothing if `low` is more than `high`.
+@derive(Copy, Eq, Show)
+pub struct WholeRange { pub low: i64, pub high: i64 }
+
+priv const NO_WHOLES: WholeRange = WholeRange { low: 1, high: 0 }
+
+@inline
+pub fn WholeRange.has(r: WholeRange, x: i64) -> bool { x >= r.low && x <= r.high }
+
+/// The whole numbers in a range of floats, whose ends may be fractions.
+pub fn WholeRange.of_floats(r: blooddb.api.NumberRange) -> WholeRange {
+    whole_range(
+        match r.gt { .Some(x) => .Some(std.f64.floor(x).to_i64()), .None => .None },
+        match r.gte { .Some(x) => .Some(std.f64.ceil(x).to_i64()), .None => .None },
+        match r.lt { .Some(x) => .Some(std.f64.ceil(x).to_i64()), .None => .None },
+        match r.lte { .Some(x) => .Some(std.f64.floor(x).to_i64()), .None => .None },
+    )
+}
+
+/// A range of dates, in microseconds since 1970.
+pub fn WholeRange.of_dates(r: blooddb.api.DateRange) -> WholeRange {
+    whole_range(micros_of(r.gt), micros_of(r.gte), micros_of(r.lt), micros_of(r.lte))
+}
+
+priv fn micros_of(m: Option<blooddb.api.Moment>) -> Option<i64> { match m { .Some(x) => .Some(x.micros), .None => .None } }
+
+priv fn whole_range(gt: Option<i64>, gte: Option<i64>, lt: Option<i64>, lte: Option<i64>) -> WholeRange {
+    let out = WholeRange { low: i64.MIN, high: i64.MAX }
+    if gte is .Some(x) { out.low = x }
+    if gt is .Some(x) {
+        if x == i64.MAX { return NO_WHOLES }
+        if x + 1 > out.low { out.low = x + 1 }
+    }
+    if lte is .Some(x) { out.high = x }
+    if lt is .Some(x) {
+        if x == i64.MIN { return NO_WHOLES }
+        if x - 1 < out.high { out.high = x - 1 }
+    }
+    out
+}
+
+/// Dates as an index of floats compares them. Those before 1970 are taken for huge numbers there.
+pub fn FloatRange.of_dates(r: blooddb.api.DateRange) -> FloatRange { float_range(as_float(r.gt), as_float(r.gte), as_float(r.lt), as_float(r.lte)) }
+
+priv fn as_float(m: Option<blooddb.api.Moment>) -> Option<f64> {
+    let micros = micros_of(m)?
+    .Some(if micros < 0 { 340282366920938463463374607431768211456.0 } else { micros.to_f64() })
+}
+
+/// Whether a field may have this many values.
+pub fn has_count(c: blooddb.api.ValuesCount, n: u64) -> bool {
+    n < (c.lt ?? n + 1) && n <= (c.lte ?? n) && n >= (c.gte ?? n) && (match c.gt { .Some(x) => n > x, .None => true })
+}

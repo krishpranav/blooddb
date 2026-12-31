@@ -1,0 +1,88 @@
+namespace blooddb.text
+
+priv fn params(json: str) -> blooddb.api.TextIndexParams fails { blooddb.json.Bad } {
+    blooddb.json.parse<blooddb.api.TextIndexParams>(std.bytes.of_str(json))?
+}
+priv fn split(json: str, purpose: Purpose, text: str) -> str fails { blooddb.json.Bad } {
+    std.text.join(Tokenizer.of(params(json)?).tokens(purpose, text), "|")
+}
+
+test "words and runs between spaces" {
+    let keeps = r#"{"type":"text","tokenizer":"whitespace","lowercase":false}"#
+    assert split(keeps, .Document, "hello world")? == "hello|world"
+    assert split(keeps, .Document, "  Hello,\u{3000}World!\n")? == "Hello,|World!"
+    let words = r#"{"type":"text","lowercase":false}"#
+    assert split(words, .Document, "hello, world! Привет, мир!")? == "hello|world|Привет|мир"
+    assert split(r#"{"type":"text"}"#, .Query, "hello, world! Привет, мир!")? == "hello|world|привет|мир"
+    assert split(r#"{"type":"text","min_token_len":2,"max_token_len":4}"#, .Query, "a bc defg hijkl ш шш")? == "bc|defg|шш"
+    assert split(r#"{"type":"text"}"#, .Query, "... !")? == ""
+}
+
+test "beginnings of words" {
+    let p = r#"{"type":"text","tokenizer":"prefix","min_token_len":1,"max_token_len":4}"#
+    assert split(p, .Document, "hello, мир!")? == "h|he|hel|hell|м|ми|мир"
+    assert split(p, .Phrase, "hello, мир!")? == "h|he|hel|hell|м|ми|мир"
+    let text = "a an The four Hello planets мир ми"
+    assert split(r#"{"type":"text","tokenizer":"prefix","min_token_len":3,"max_token_len":5}"#, .Document, text)? == "the|fou|four|hel|hell|hello|pla|plan|plane|мир"
+    assert split(r#"{"type":"text","tokenizer":"prefix","min_token_len":8,"max_token_len":5}"#, .Document, text)? == ""
+    assert split(r#"{"type":"text","tokenizer":"prefix","max_token_len":4}"#, .Query, "hello, мир!")? == "hell|мир"
+    assert split(r#"{"type":"text","tokenizer":"prefix","min_token_len":3}"#, .Query, "he hello")? == "hello"
+}
+
+test "stopwords of languages and own ones" {
+    let text = "The quick brown fox jumps over the lazy dog as a test"
+    assert split(r#"{"type":"text","stopwords":"english"}"#, .Document, text)? == "quick|brown|fox|jumps|lazy|dog|test"
+    assert split(r#"{"type":"text","stopwords":{"languages":["english"],"custom":["Quick","fox"]}}"#, .Document, text)? == "brown|jumps|lazy|dog|test"
+    assert split(r#"{"type":"text","stopwords":{"custom":["as","the","a"]}}"#, .Document, text)? == "quick|brown|fox|jumps|over|lazy|dog|test"
+    assert split(r#"{"type":"text","lowercase":false,"stopwords":{"custom":["the"]}}"#, .Document, "The the")? == "The"
+    assert split(r#"{"type":"text","stopwords":{"languages":["ru","de"]}}"#, .Document, "Der Hund и собака")? == "hund|собака"
+}
+
+test "code is split into the words of its identifiers" {
+    let p = r#"{"type":"text","tokenizer":"code","lowercase":false}"#
+    for pair in [
+        ("getUserName", "get|User|Name"), ("GetUserName", "Get|User|Name"), ("get_user_name", "get|user|name"),
+        ("MAX_BUFFER_SIZE", "MAX|BUFFER|SIZE"), ("__init__", "init"), ("_private", "private"), ("HTTPServer", "HTTP|Server"),
+        ("XMLHttpRequest", "XML|Http|Request"), ("getHTTPResponseCode", "get|HTTP|Response|Code"), ("IOError", "IO|Error"),
+        ("ASet", "A|Set"), ("iOS", "i|OS"), ("getURLs", "get|URLs"), ("parseURLsFrom", "parse|URLs|From"), ("URLs", "URLs"),
+        ("TCPsocket", "TC|Psocket"), ("Int32Array", "Int32|Array"), ("UTF8String", "UTF8|String"), ("base64Encode", "base64|Encode"),
+        ("utf8", "utf8"), ("x86_64", "x86|64"), ("k8s", "k8s"), ("1_000_000", "1000000"), ("0xFF00", "0xFF00"), ("3DPoint", "3DPoint"),
+        ("ÜberCafé", "Über|Café"), ("значениеПоУмолчанию", "значение|По|Умолчанию"), ("数据Model", "数据|Model"), ("_", ""),
+    ] {
+        let (word, wanted) = pair
+        assert split(p, .Query, word)? == wanted
+    }
+}
+
+test "documents and rankings also have whole identifiers" {
+    let p = r#"{"type":"text","tokenizer":"code"}"#
+    let text = "let map: HashMap<String, u32> = self.get_user_name(user_id)?;"
+    let words = "let|map|hash|map|string|u32|self|get|user|name|user|id"
+    assert split(p, .Query, text)? == words && split(p, .Phrase, text)? == words
+    assert split(p, .Document, text)? == "$words|hashmap|getusername|userid"
+    assert split(p, .Ranking, "get_user_name")? == "get|user|name|getusername"
+    let t = Tokenizer.of(params(p)?)
+    for pair in [
+        ("getUserName", "getusername"), ("HashMap::new", "hashmap"), ("getURLs", "geturls"), ("ÜberCafé", "übercafé"),
+        ("test_getUserName", "getusername|testgetusername"), ("get_HTTPResponse_code", "httpresponse|gethttpresponsecode"),
+        ("fooBar_bazQux", "foobar|bazqux|foobarbazqux"), ("__init__", ""), ("utf8 URLs Self", ""), ("1_000_000 0xFF", ""),
+    ] {
+        let (code, wanted) = pair
+        let apart: Vec<str> = []
+        t.each(.Document, std.bytes.of_str(code), |token: [u8], is_apart: bool| -> () { if is_apart { apart.push(std.text.from_utf8_lossy(token)) } })
+        assert std.text.join(apart, "|") == wanted
+    }
+    assert split(r#"{"type":"text","tokenizer":"code","lowercase":false}"#, .Document, "getUserName HashMap")? == "get|User|Name|Hash|Map"
+}
+
+test "long tokens are cut" {
+    let long = "${std.text.repeat("a", 1027)} ${std.text.repeat("Ж", 1027)} ${std.text.repeat("1_", 1027)}"
+    let wanted = "${std.text.repeat("a", 1024)}|${std.text.repeat("ж", 1024)}|${std.text.repeat("1", 1024)}"
+    assert split(r#"{"type":"text","tokenizer":"code"}"#, .Query, long)? == wanted
+}
+
+test "lower case is Rust's" {
+    assert lower("ΌΣΟΣ ΌΣΟΣ") == "όσος όσος" && lower("Σ") == "σ" && lower("ΑΣ'") == "ας'" && lower("ΑΣ'Β") == "ασ'β"
+    assert lower("ΑΣ1") == "ας1" && lower("1Σ") == "1σ" && lower("ΣΣ") == "σς"
+    assert lower("İstanbul") == "i\u{0307}stanbul" && lower("ẞß") == "ßß" && lower("ǅ") == "ǆ" && lower("ABC xyz") == "abc xyz"
+}
