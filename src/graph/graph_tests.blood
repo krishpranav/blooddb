@@ -1,0 +1,170 @@
+namespace blooddb.graph
+
+/// Unit vectors in loose groups, as embeddings are.
+priv fn embeddings(seed: u64, count: u64, dim: u64) -> Vec<f32> {
+    let random = std.rand.seeded(seed)
+    let groups: Vec<f32> = [random.range_f32(-1.0f32, 1.0f32) for _ in 0..20 * dim]
+    let rows: Vec<f32> = Vec.with_capacity<f32>(count * dim)
+    for r in 0..count {
+        let group = random.below(20)
+        for i in 0..dim { rows.push(groups[group * dim + i] + random.range_f32(-1.0f32, 1.0f32)) }
+        blooddb.math.normalize(mut rows[r * dim..(r + 1) * dim])
+    }
+    rows
+}
+
+/// The ids of the `limit` best rows, by looking at all of them.
+priv fn true_best(rows: [f32], dim: u64, query: [f32], limit: u64) -> Vec<u32> {
+    let all: Vec<u64> = [
+        blooddb.math.pack(id, blooddb.math.dot(query, blooddb.math.row(rows, dim, id)))
+        for id in 0u32..(rows.len() / dim).to_u32()
+    ]
+    all.sort()
+    [blooddb.math.packed_id(all[all.len() - 1 - i]) for i in 0..limit]
+}
+
+/// The share of the true best ten that searches find, in thousandths.
+priv fn recall(x: Index, rows: [f32], dim: u64, queries: [f32], effort: Effort) -> u64 {
+    let walker = Walker.new(rows.len() / dim)
+    let count = queries.len() / dim
+    let found = 0u64
+    for q in 0..count {
+        let query = queries[q * dim..(q + 1) * dim]
+        let want = true_best(rows, dim, query, 10)
+        for hit in x.find(mut walker, rows, query, 10, effort) { if want.contains(hit.id) { found = found + 1 } }
+    }
+    found * 100 / count
+}
+
+priv fn check_links(l: Layer) {
+    for id in 0..l.len().to_u32() {
+        let near = l.neighbours(id)
+        assert l.len() < 2 || near.len() > 0
+        for i in 0..near.len() {
+            assert near[i].to_u64() < l.len() && near[i] != id
+            for j in 0..i { assert near[j] != near[i] }
+        }
+    }
+}
+
+test "the pool keeps the best candidates in order" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let pool = Pool { items: Vec.filled<u64>(10, 0u64), len: 0, room: 10, next: 0, floor: 0 }
+    let given: Vec<u64> = []
+    for id in 0u32..50 {
+        let score = random.below(1000).to_f32()
+        offer(mut pool, id, score)
+        given.push((blooddb.math.rank_of(score).to_u64() << 32) | (id.to_u64() << 1))
+    }
+    given.sort()
+    assert pool.len == 10
+    for i in 0u64..10 { assert pool.items[i] == given[49 - i] }
+}
+
+test "a shelf keeps the best candidate of each of the best directions, in any order" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let given: Vec<(u16, u64)> = []
+    for id in 0u32..400 {
+        given.push((random.below(60).to_u16(), blooddb.math.pack(id, random.unit_f32())))
+    }
+    let best = Vec.filled<u64>(60, 0u64)
+    for g in given { best[g.0.to_u64()] = std.num.max<u64>(best[g.0.to_u64()], g.1) }
+    best.sort()
+    best.reverse()
+    for _ in 0u64..3 {
+        let s = empty_shelf(2, 20)
+        random.shuffle(mut given.view_of_mut())
+        for g in given { shelve(mut s, 1, g.0, g.1) }
+        assert best_first(s, 1) == best[0..20].to_vec()
+        assert best_first(s, 0).len() == 0
+    }
+}
+
+test "every vector is in a group, and no group is too large or repeats one" (seed: u64) {
+    let rows = embeddings(seed, 9000, 16)
+    provide { std.tasks.PoolTasks } {
+        let codes = blooddb.codes.Codes.from_rows(rows, 16, .Dot)
+        let ids: Vec<u32> = [i for i in 0u32..9000]
+        let seen = Vec.filled<u64>(9000, 0u64)
+        for group in split_into_groups(codes, ids, [10u64, 3u64], seed) {
+            assert group.len() > 0 && group.len() <= GROUP_MOST
+            for i in 0..group.len() {
+                if i > 0 { assert group[i - 1] < group[i] }
+                seen[group[i].to_u64()] = seen[group[i].to_u64()] + 1
+            }
+        }
+        for n in seen { assert n > 0 }
+    }
+}
+
+test "identical vectors that can't be separated still end up in small groups" {
+    let rows = Vec.filled<f32>(5000 * 8, 0.5f32)
+    provide { std.tasks.PoolTasks } {
+        let codes = blooddb.codes.Codes.from_rows(rows, 8, .Dot)
+        let ids: Vec<u32> = [i for i in 0u32..5000]
+        for group in split_into_groups(codes, ids, [10u64, 3u64], 1) { assert group.len() <= GROUP_MOST }
+    }
+}
+
+test "links are valid, never repeat and never point back at their own node" (seed: u64) {
+    let rows = embeddings(seed, 5000, 24)
+    provide { std.tasks.PoolTasks } {
+        let x = Index.build(rows, 24, .Dot, true, BuildOptions { degree: 8 })
+        assert x.graph.len() == 5000
+        assert x.graph.upper.len() == 1
+        check_links(x.graph.bottom)
+        for layer in x.graph.upper { check_links(layer) }
+    }
+}
+
+test "searches find nearly all of the true neighbours, at every size" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        for count in [300u64, 1500, 6000] {
+            let rows = embeddings(seed, count + 40, 32)
+            let base = rows[0..count * 32]
+            let queries = rows[count * 32..(count + 40) * 32]
+            let x = Index.build(base, 32, .Dot, true, BuildOptions {})
+            assert recall(x, base, 32, queries, Effort { walk: 128, check: 128 }) >= 970
+        }
+    }
+}
+
+test "the graph is the same however many processors build it" {
+    let rows = embeddings(5, 4000, 16)
+    provide { std.tasks.PoolTasks } {
+        let many = Index.build(rows, 16, .Dot, true, BuildOptions {})
+        provide { std.tasks.Tasks.Deterministic } {
+            let one = Index.build(rows, 16, .Dot, true, BuildOptions {})
+            assert one.graph.entry == many.graph.entry
+            assert one.graph.bottom.links == many.graph.bottom.links
+        }
+    }
+}
+
+test "tiny graphs work" {
+    provide { std.tasks.PoolTasks } {
+        for count in 1u64..6 {
+            let rows = embeddings(9, count, 8)
+            let x = Index.build(rows, 8, .Dot, true, BuildOptions {})
+            let walker = Walker.new(count)
+            assert x.find(mut walker, rows, rows[0..8], 10, Effort { walk: 10, check: 10 }).len() == count
+        }
+        let none: [f32] = []
+        assert Index.build(none, 8, .Dot, true, BuildOptions {}).graph.len() == 0
+    }
+}
+
+test "copies of one vector don't cut the graph apart" {
+    let rows: Vec<f32> = []
+    for _ in 0u64..300 { rows.push(1.0f32); rows.push(0.0f32) }
+    for _ in 0u64..5 { rows.push(0.0f32); rows.push(1.0f32) }
+    provide { std.tasks.PoolTasks } {
+        let x = Index.build(rows, 2, .Dot, true, BuildOptions { degree: 8 })
+        let walker = Walker.new(305)
+        let found = x.find(mut walker, rows, [0.0f32, 1.0f32], 5, Effort { walk: 20, check: 20 })
+        for hit in found { assert hit.id >= 300 }
+        let copies = x.find(mut walker, rows, [1.0f32, 0.0f32], 250, Effort { walk: 250, check: 250 })
+        assert copies.len() == 250
+        for hit in copies { assert hit.id < 300 }
+    }
+}

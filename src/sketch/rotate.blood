@@ -1,0 +1,130 @@
+/// A random rotation that takes `n log n` steps instead of the `n * n` of a matrix.
+///
+/// Sketches keep only the sign of each number. A rotation first spreads every vector evenly over
+/// all of its numbers, so each sign carries about the same amount of information whatever the
+/// model that made the vector.
+namespace blooddb.sketch
+
+priv const ROUNDS: u64 = 4
+priv const LANES: u64 = 8
+priv const HALF_ROOT: f32 = 0.70710678
+
+/// A fixed rotation of `size` numbers. The same seed always gives the same rotation.
+pub struct Rotation {
+    priv size: u64,
+    /// The largest power of two that fits in `size`; the transform works on that many at once.
+    priv span: u64,
+    /// `ROUNDS` rows of `size` random signs, each 1 or -1.
+    priv signs: Vec<f32>,
+}
+
+/// A rotation of `size` numbers, where `size` is a multiple of 8.
+pub fn Rotation.new(size: u64, seed: u64) -> Rotation requires size >= 8 && size % 8 == 0 {
+    let random = std.rand.seeded(seed)
+    let signs = Vec.with_capacity<f32>(ROUNDS * size)
+    for _ in 0..ROUNDS * size {
+        signs.push(if random.next() >> 63 == 0 { 1.0f32 } else { -1.0f32 })
+    }
+    let span = 1u64 << (63 - size.leading_zeros())
+    Rotation { size, span, signs }
+}
+
+pub fn Rotation.size(r: Rotation) -> u64 { r.size }
+
+@inline
+priv fn scale(mut x: [f32], by: [f32]) {
+    let i = 0u64
+    let n = x.len()
+    while i + LANES <= n {
+        let v = std.simd.f32x8.load_slice(x, i) * std.simd.f32x8.load_slice(by, i)
+        std.simd.f32x8.store_slice(v, mut x, i)
+        i = i + LANES
+    }
+}
+
+/// Eight numbers at a time, for the steps too short for whole registers.
+@inline
+priv fn hadamard_eight(mut x: [f32]) {
+    let a0 = x[0] + x[1]
+    let a1 = x[0] - x[1]
+    let a2 = x[2] + x[3]
+    let a3 = x[2] - x[3]
+    let a4 = x[4] + x[5]
+    let a5 = x[4] - x[5]
+    let a6 = x[6] + x[7]
+    let a7 = x[6] - x[7]
+    let b0 = a0 + a2
+    let b1 = a1 + a3
+    let b2 = a0 - a2
+    let b3 = a1 - a3
+    let b4 = a4 + a6
+    let b5 = a5 + a7
+    let b6 = a4 - a6
+    let b7 = a5 - a7
+    x[0] = b0 + b4
+    x[1] = b1 + b5
+    x[2] = b2 + b6
+    x[3] = b3 + b7
+    x[4] = b0 - b4
+    x[5] = b1 - b5
+    x[6] = b2 - b6
+    x[7] = b3 - b7
+}
+
+/// The Walsh-Hadamard transform, scaled so that it keeps every vector's length. The length of `x`
+/// is a power of two, at least 8.
+priv fn hadamard(mut x: [f32]) {
+    let n = x.len()
+    let at = 0u64
+    while at < n {
+        hadamard_eight(mut x[at..at + 8])
+        at = at + 8
+    }
+    let half = 8u64
+    while half < n {
+        let start = 0u64
+        while start < n {
+            let i = start
+            while i < start + half {
+                let a = std.simd.f32x8.load_slice(x, i)
+                let b = std.simd.f32x8.load_slice(x, i + half)
+                std.simd.f32x8.store_slice(a + b, mut x, i)
+                std.simd.f32x8.store_slice(a - b, mut x, i + half)
+                i = i + LANES
+            }
+            start = start + 2 * half
+        }
+        half = 2 * half
+    }
+    let factor = std.simd.f32x8.splat(1.0f32 / n.to_f32().sqrt())
+    let i = 0u64
+    while i < n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(x, i) * factor, mut x, i)
+        i = i + LANES
+    }
+}
+
+/// Mixes the first half with the second, which carries information between the parts that the
+/// transform can't cover in one go when `size` isn't a power of two.
+priv fn mix_halves(mut x: [f32]) {
+    let half = x.len() / 2
+    let i = 0u64
+    while i < half {
+        let a = x[i]
+        let b = x[i + half]
+        x[i] = (a + b) * HALF_ROOT
+        x[i + half] = (a - b) * HALF_ROOT
+        i = i + 1
+    }
+}
+
+/// Rotates `x` in place. Lengths and the angles between vectors stay the same.
+pub fn Rotation.apply(r: Rotation, mut x: [f32]) requires x.len() == r.size {
+    let is_whole = r.span == r.size
+    for round in 0..ROUNDS {
+        scale(mut x, r.signs[round * r.size..(round + 1) * r.size])
+        let from = if round % 2 == 0 { 0u64 } else { r.size - r.span }
+        hadamard(mut x[from..from + r.span])
+        if !is_whole { mix_halves(mut x) }
+    }
+}

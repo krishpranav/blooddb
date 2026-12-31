@@ -1,0 +1,5 @@
+namespace blooddb
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("blooddb 0.1.0\n")?
+}

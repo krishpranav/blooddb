@@ -1,0 +1,118 @@
+namespace blooddb.codes
+
+priv fn noise(seed: u64, count: u64) -> Vec<f32> {
+    let random = std.rand.seeded(seed)
+    [random.range_f32(-1.0f32, 1.0f32) for _ in 0..count]
+}
+
+/// The score of two rows by the definition, in the form the engine uses: higher is nearer.
+priv fn true_score(rows: [f32], dim: u64, metric: blooddb.math.Metric, a: u64, b: u64) -> f32 {
+    let sum = 0.0f64
+    for i in 0..dim {
+        let (x, y) = (rows[a * dim + i].to_f64(), rows[b * dim + i].to_f64())
+        sum = sum + if metric == .Dot { x * y } else { -0.5f64 * (x - y) * (x - y) }
+    }
+    sum.to_f32()
+}
+
+priv fn first_ids(count: u64) -> Vec<u32> { [i.to_u32() for i in 0..count] }
+
+test "codes score pairs almost like the vectors they stand for" (seed: u64) {
+    for dim in [1u64, 5, 16, 100, 768] {
+        for metric in [blooddb.math.Metric.Dot, blooddb.math.Metric.Euclid] {
+            let rows = noise(seed, dim * 9)
+            provide { std.tasks.PoolTasks } {
+                let c = Codes.from_rows(rows, dim, metric)
+                assert c.len() == 9
+                let out = Vec.filled<f32>(8, 0.0f32)
+                c.score_eight(0, first_ids(9)[1..9], mut out)
+                for i in 0u64..8 {
+                    let want = true_score(rows, dim, metric, 0, i + 1)
+                    assert (out[i] - want).abs() < 0.02f32 * dim.to_f32().sqrt()
+                }
+            }
+        }
+    }
+}
+
+test "nearest_within finds what comparing every pair finds" (seed: u64) {
+    for count in [1u64, 2, 31, 32, 33, 100, 257] {
+        let dim = 24u64
+        let rows = noise(seed + count, count * dim)
+        provide { std.tasks.PoolTasks } {
+            let c = Codes.from_rows(rows, dim, .Euclid)
+            let g = Group.new(c.stride())
+            g.fill(c, first_ids(count))
+            let found = nearest_within(g, 5)
+            assert found.len() == count * 5
+            let out = Vec.filled<f32>(8, 0.0f32)
+            for row in 0..count {
+                let all: Vec<u64> = []
+                for other in 0..count {
+                    if other == row { continue }
+                    c.score_eight(row.to_u32(), [other.to_u32()], mut out)
+                    all.push(blooddb.math.pack(other.to_u32(), out[0]))
+                }
+                all.sort()
+                all.reverse()
+                for k in 0u64..5 {
+                    let want = if k < all.len() { all[k] } else { 0u64 }
+                    let got = found[row * 5 + k]
+                    assert (got == 0) == (want == 0)
+                    if want == 0 { continue }
+                    assert (blooddb.math.packed_score(got) - blooddb.math.packed_score(want)).abs() < 0.0001f32
+                }
+            }
+        }
+    }
+}
+
+test "nearest_among ranks the rows of another group" (seed: u64) {
+    let dim = 40u64
+    let rows = noise(seed + 9, 150 * dim)
+    provide { std.tasks.PoolTasks } {
+        let c = Codes.from_rows(rows, dim, .Dot)
+        let (g, others) = (Group.new(c.stride()), Group.new(c.stride()))
+        g.fill(c, first_ids(70))
+        let ids: Vec<u32> = [(i * 3).to_u32() for i in 0u64..50]
+        others.fill(c, ids)
+        let found = nearest_among(g, others, 3)
+        for row in 0u64..70 {
+            let best = -1000.0f32
+            for id in ids { best = std.num.max<f32>(best, true_score(rows, dim, .Dot, row, id.to_u64())) }
+            let top = found[row * 3]
+            assert (blooddb.math.packed_score(top) - best).abs() < 0.1f32
+            assert blooddb.math.packed_id(top) < 50
+            assert found[row * 3] >= found[row * 3 + 1] && found[row * 3 + 1] >= found[row * 3 + 2]
+        }
+    }
+}
+
+test "a group can be filled again with fewer rows" {
+    let rows = noise(4, 100 * 16)
+    provide { std.tasks.PoolTasks } {
+        let c = Codes.from_rows(rows, 16, .Dot)
+        let g = Group.new(c.stride())
+        g.fill(c, first_ids(100))
+        g.fill(c, first_ids(3))
+        let found = nearest_within(g, 4)
+        assert found.len() == 12
+        for row in 0u64..3 {
+            assert found[row * 4 + 1] != 0 && found[row * 4 + 2] == 0
+            assert blooddb.math.packed_id(found[row * 4]) < 3
+        }
+    }
+}
+
+test "zero, infinite and broken vectors score nothing instead of failing" {
+    let inf = std.f32.from_bits(0x7F80_0000)
+    let nan = std.f32.from_bits(0x7FC0_0000)
+    let rows = [0.0f32, 0.0f32, inf, 1.0f32, nan, 1.0f32, 1.0f32, 2.0f32]
+    provide { std.tasks.PoolTasks } {
+        let c = Codes.from_rows(rows, 2, .Dot)
+        let out = Vec.filled<f32>(8, 0.0f32)
+        c.score_eight(3, [0u32, 1u32, 2u32, 3u32], mut out)
+        assert out[0] == 0.0f32 && out[1] == 0.0f32
+        assert (out[3] - 5.0f32).abs() < 0.05f32
+    }
+}

@@ -1,0 +1,128 @@
+/// One-bit sketches: a vector's direction from the centre of the data, one bit per number.
+///
+/// A sketch is 32 times smaller than the vector it stands for, and together with three stored
+/// numbers it estimates the dot product with a query closely enough to choose which vectors are
+/// worth comparing in full. The method is RaBitQ (Gao and Long, SIGMOD 2024).
+namespace blooddb.sketch
+
+/// Fewest bits in a sketch. Short vectors are spread over more bits than they have numbers,
+/// because the error of an estimate depends on the number of bits.
+priv const MIN_BITS: u64 = 512
+/// Bits compared per step of the scoring loop, one 16-byte register.
+priv const BLOCK_BITS: u64 = 128
+priv const BLOCK_BYTES: u64 = 16
+/// Three 32-bit floats follow the bits.
+priv const FACTOR_BYTES: u64 = 16
+/// Records start on a multiple of this, so that one takes as few reads from memory as possible.
+priv const LINE_BYTES: u64 = 64
+priv const SEED: u64 = 0x6264_7261_6E74
+
+/// The sketches of a set of vectors, stored one after another.
+///
+/// A record is the bits, then `add`, `scale` and the number of one bits, all 32-bit floats, then
+/// padding. For a vector `v` whose bits are `b` and a query `q`:
+///
+///     v . q  is about  centre . q + add + scale * sum(b[i] ? turned[i] : -turned[i])
+///
+/// where `turned` is the rotated `q - centre`.
+pub struct Sketches {
+    priv dim: u64,
+    priv bits: u64,
+    priv stride: u64,
+    priv centre: Vec<f32>,
+    priv rotation: Rotation,
+    priv records: Vec<u8>,
+}
+
+/// The average of `rows`, each `dim` floats.
+pub fn centre_of(rows: [f32], dim: u64) -> Vec<f32> requires dim > 0 && rows.len() % dim == 0 {
+    let sums = Vec.filled<f64>(dim, 0.0f64)
+    let count = rows.len() / dim
+    for r in 0..count {
+        let v = rows[r * dim..(r + 1) * dim]
+        for i in 0..dim { sums[i] = sums[i] + v[i].to_f64() }
+    }
+    if count == 0 { return Vec.filled<f32>(dim, 0.0f32) }
+    [(s / count.to_f64()).to_f32() for s in sums]
+}
+
+/// No sketches yet, for vectors of `dim` floats around `centre`.
+pub fn Sketches.new(move centre: Vec<f32>) -> Sketches requires centre.len() > 0 {
+    let dim = centre.len()
+    let bits = std.num.max<u64>(MIN_BITS, (dim + BLOCK_BITS - 1) / BLOCK_BITS * BLOCK_BITS)
+    let used = bits / 8 + FACTOR_BYTES
+    Sketches {
+        dim,
+        bits,
+        stride: (used + LINE_BYTES - 1) / LINE_BYTES * LINE_BYTES,
+        centre,
+        rotation: Rotation.new(bits, SEED),
+        records: [],
+    }
+}
+
+pub fn Sketches.len(s: Sketches) -> u64 { s.records.len() / s.stride }
+pub fn Sketches.centre(s: Sketches) -> [f32] { s.centre }
+pub fn Sketches.stride(s: Sketches) -> u64 { s.stride }
+
+/// The sketches of the vectors `ids` only, in that order. Queries prepared for `s` work for both.
+pub fn Sketches.part(s: Sketches, ids: [u32]) -> Sketches {
+    let records: Vec<u8> = Vec.with_capacity<u8>(ids.len() * s.stride)
+    for id in ids { records.push_bytes(s.records[id.to_u64() * s.stride..(id.to_u64() + 1) * s.stride]) }
+    Sketches {
+        dim: s.dim, bits: s.bits, stride: s.stride, centre: s.centre.clone(), rotation: s.rotation.clone(), records,
+    }
+}
+
+/// `v - centre`, padded with zeros and rotated.
+priv fn turn(s: Sketches, v: [f32], mut out: [f32]) {
+    for i in 0..s.dim { out[i] = v[i] - s.centre[i] }
+    for i in s.dim..s.bits { out[i] = 0.0f32 }
+    s.rotation.apply(mut out)
+}
+
+/// Writes the record of `v`. `room` has `bits` floats of working space.
+priv fn encode(s: Sketches, v: [f32], mut room: [f32], mut record: [u8]) {
+    turn(s, v, mut room)
+    let size = 0.0f64
+    let reach = 0.0f64
+    let ones = 0u64
+    for byte in 0..s.bits / 8 {
+        let packed = 0u32
+        for bit in 0u32..8 {
+            let x = room[byte * 8 + bit.to_u64()]
+            size = size + x.to_f64() * x.to_f64()
+            reach = reach + x.abs().to_f64()
+            if x > 0.0f32 {
+                packed = packed | (1u32 << bit)
+                ones = ones + 1
+            }
+        }
+        record[byte] = packed.to_u8()
+    }
+    let add = 0.0f64
+    for i in 0..s.dim { add = add + (v[i] - s.centre[i]).to_f64() * s.centre[i].to_f64() }
+    // A vector at the centre has no direction, so its estimate is exact without the bits.
+    let scale = if reach > 0.0f64 { size / reach } else { 0.0f64 }
+    let at = s.bits / 8
+    std.bytes.store_u32_le_slice(mut record, at, add.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut record, at + 4, scale.to_f32().to_bits())
+    std.bytes.store_u32_le_slice(mut record, at + 8, ones.to_f32().to_bits())
+}
+
+/// Records encoded together by one task.
+priv const ENCODE_CHUNK: u64 = 1024
+
+/// Replaces all sketches with those of `rows`, using every processor.
+pub fn Sketches.encode_all(mut s: Sketches, rows: [f32]) needs { std.tasks.Tasks } requires rows.len() % s.dim == 0 {
+    let records = Vec.filled<u8>(rows.len() / s.dim * s.stride, 0u8)
+    let me: view Sketches = s
+    std.tasks.par_for_chunks_mut(mut records.view_of_mut(), ENCODE_CHUNK * me.stride, |chunk: u64, mut part: [u8]| -> () {
+        let room = Vec.filled<f32>(me.bits, 0.0f32)
+        for k in 0..part.len() / me.stride {
+            let id = chunk * ENCODE_CHUNK + k
+            encode(me, rows[id * me.dim..(id + 1) * me.dim], mut room, mut part[k * me.stride..(k + 1) * me.stride])
+        }
+    })
+    s.records = records
+}

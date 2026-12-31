@@ -1,0 +1,203 @@
+/// The candidates for each vector's links, collected from all the groups the vector is in.
+///
+/// Each vector keeps the best candidate in every direction it has seen, up to a fixed number of
+/// directions. A direction is the side of twelve random planes on which the candidate lies, seen
+/// from the vector. Without this the candidates would crowd into the nearest cluster, and a search
+/// couldn't get out of it. The result doesn't depend on the order candidates arrive in. This is
+/// HashPrune of the PiPNN paper (arXiv:2602.21247).
+namespace blooddb.graph
+
+/// Random planes, one bit of a direction each.
+priv const PLANES: u64 = 12
+/// Vectors whose candidates are kept together, small enough to stay in the processor's cache while
+/// one task fills them.
+priv const SHELF: u64 = 2048
+/// Groups handled by one task, and in one round. A round's findings are held in memory at once.
+priv const GROUPS_PER_TASK: u64 = 8
+priv const GROUPS_PER_ROUND: u64 = 1024
+priv const SIDES_SEED: u64 = 0x7369_6465_73
+
+/// On which side of each plane the vectors lie: how far along the plane's axis each vector is.
+priv struct Sides { along: Vec<f32> }
+
+priv fn sides_of(rows: [f32], dim: u64) -> Sides needs { std.tasks.Tasks } {
+    let random = std.rand.seeded(SIDES_SEED)
+    let planes: Vec<f32> = [random.normal_f32() for _ in 0..PLANES * dim]
+    let along = Vec.filled<f32>(rows.len() / dim * PLANES, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut along.view_of_mut(), 1024 * PLANES, |task: u64, mut part: [f32]| -> () {
+        for i in 0..part.len() / PLANES {
+            let v = rows[(task * 1024 + i) * dim..(task * 1024 + i + 1) * dim]
+            for p in 0..PLANES {
+                let x = blooddb.math.dot(v, planes[p * dim..(p + 1) * dim])
+                // Not a number: such a vector has no direction.
+                part[i * PLANES + p] = if x == x { x } else { 0.0f32 }
+            }
+        }
+    })
+    Sides { along }
+}
+
+@inline
+priv fn Sides.of(s: Sides, id: u32) -> [f32] { s.along[id.to_u64() * PLANES..(id.to_u64() + 1) * PLANES] }
+
+/// The direction from `a` to `b`: one bit per plane.
+@inline
+priv fn direction(a: [f32], b: [f32]) -> u16 {
+    let bits = 0u32
+    for i in 0u64..3 {
+        let is_ahead = std.simd.f32x4.load_slice(b, i * 4) >= std.simd.f32x4.load_slice(a, i * 4)
+        bits = bits | (std.simd.boolx4.bitmask(is_ahead) << (i * 4).to_u32())
+    }
+    bits.to_u16()
+}
+
+/// A candidate on its way to the vector in place `to`.
+@derive(Copy)
+priv struct Offer { to: u32, direction: u32, item: u64 }
+
+/// The candidates of `SHELF` vectors in a row.
+priv struct Shelf {
+    /// Places per vector.
+    room: u64,
+    used: Vec<u32>,
+    /// The place of the worst candidate, kept once all places are used.
+    worst: Vec<u32>,
+    directions: Vec<u16>,
+    items: Vec<u64>,
+}
+
+priv fn empty_shelf(count: u64, room: u64) -> Shelf {
+    Shelf {
+        room,
+        used: Vec.filled<u32>(count, 0u32),
+        worst: Vec.filled<u32>(count, 0u32),
+        directions: Vec.filled<u16>(count * room, 0u16),
+        items: Vec.filled<u64>(count * room, 0u64),
+    }
+}
+
+/// The place in `directions` of `wanted`, or `directions.len()`.
+@inline
+priv fn find_direction(directions: [u16], wanted: u16) -> u64 {
+    let i = 0u64
+    let same = std.simd.u16x16.splat(wanted)
+    while i + 16 <= directions.len() {
+        let mask = std.simd.boolx16.bitmask(std.simd.u16x16.load_slice(directions, i) == same)
+        if mask != 0 { return i + mask.trailing_zeros().to_u64() }
+        i = i + 16
+    }
+    while i < directions.len() && directions[i] != wanted { i = i + 1 }
+    i
+}
+
+/// The place of the smallest number.
+priv fn smallest(items: [u64]) -> u32 {
+    let at = 0u64
+    for i in 1..items.len() { if items[i] < items[at] { at = i } }
+    at.to_u32()
+}
+
+/// Keeps `item` for the `k`-th vector of the shelf if it is the best in its direction, and good
+/// enough when all places are used.
+priv fn shelve(mut s: Shelf, k: u64, direction: u16, item: u64) {
+    let from = k * s.room
+    let used = s.used[k].to_u64()
+    let is_full = used == s.room
+    if is_full && item <= s.items[from + s.worst[k].to_u64()] { return }
+    let i = find_direction(s.directions[from..from + used], direction)
+    if i < used {
+        if item <= s.items[from + i] { return }
+        s.items[from + i] = item
+        if is_full && i == s.worst[k].to_u64() { s.worst[k] = smallest(s.items[from..from + s.room]) }
+        return
+    }
+    let at = if is_full { s.worst[k].to_u64() } else { used }
+    s.directions[from + at] = direction
+    s.items[from + at] = item
+    if !is_full { s.used[k] = s.used[k] + 1 }
+    if used + 1 >= s.room { s.worst[k] = smallest(s.items[from..from + s.room]) }
+}
+
+/// The candidates of the `k`-th vector of the shelf, best first.
+priv fn best_first(s: Shelf, k: u64) -> Vec<u64> {
+    let from = k * s.room
+    let out = s.items[from..from + s.used[k].to_u64()].to_vec()
+    out.sort_u64()
+    out.reverse()
+    out
+}
+
+/// Offers sorted by shelf: those for shelf `s` are `offers[starts[s]..starts[s + 1]]`.
+priv struct Sorted { offers: Vec<Offer>, starts: Vec<u64> }
+
+priv fn sort_by_shelf(offers: [Offer], shelves: u64) -> Sorted {
+    let starts = Vec.filled<u64>(shelves + 1, 0u64)
+    for o in offers {
+        let s = o.to.to_u64() / SHELF + 1
+        starts[s] = starts[s] + 1
+    }
+    for s in 0..shelves { starts[s + 1] = starts[s + 1] + starts[s] }
+    let next = starts.clone()
+    let out = Vec.filled<Offer>(offers.len(), Offer { to: 0, direction: 0, item: 0 })
+    for o in offers {
+        let s = o.to.to_u64() / SHELF
+        out[next[s]] = o
+        next[s] = next[s] + 1
+    }
+    Sorted { offers: out, starts }
+}
+
+/// What finding candidates needs to know.
+priv struct Source { codes: view blooddb.codes.Codes, sides: view Sides, ids: [u32], near: u64 }
+
+/// Offers every member of `places` its `near` best others in the group, and itself to them.
+priv fn offer_within(s: Source, places: [u32], mut g: blooddb.codes.Group, mut out: Vec<Offer>) {
+    if places.len() < 2 { return }
+    let ids: Vec<u32> = [s.ids[place.to_u64()] for place in places]
+    g.fill(s.codes, ids)
+    let near = std.num.min<u64>(s.near, places.len() - 1)
+    let found = blooddb.codes.nearest_within(g, near)
+    for a in 0..places.len() {
+        let from = s.sides.of(ids[a])
+        for item in found[a * near..(a + 1) * near] {
+            if item == 0 { break }
+            let b = blooddb.math.packed_id(item).to_u64()
+            let to = s.sides.of(ids[b])
+            let score = blooddb.math.packed_score(item)
+            out.push(Offer { to: places[a], direction: direction(from, to).to_u32(), item: blooddb.math.pack(places[b], score) })
+            let is_mutual = false
+            for back in found[b * near..(b + 1) * near] {
+                if back != 0 && blooddb.math.packed_id(back).to_u64() == a { is_mutual = true }
+            }
+            if !is_mutual {
+                out.push(Offer { to: places[b], direction: direction(to, from).to_u32(), item: blooddb.math.pack(places[a], score) })
+            }
+        }
+    }
+}
+
+/// The candidates of every place of `s.ids`, `room` at most for each.
+priv fn collect(s: Source, groups: [Vec<u32>], room: u64) -> Vec<Shelf> needs { std.tasks.Tasks } {
+    let count = s.ids.len()
+    let numbers: Vec<u64> = [i for i in 0..(count + SHELF - 1) / SHELF]
+    let shelves = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> Shelf {
+        empty_shelf(std.num.min<u64>(SHELF, count - i * SHELF), room)
+    })
+    for round in ranges(groups.len(), GROUPS_PER_ROUND) {
+        let tasks: Vec<(u64, u64)> = [(round.0 + r.0, round.0 + r.1) for r in ranges(round.1 - round.0, GROUPS_PER_TASK)]
+        let found = std.tasks.par_map_dynamic(tasks, 1, |r: (u64, u64)| -> Sorted {
+            let g = blooddb.codes.Group.new(s.codes.stride())
+            let offers: Vec<Offer> = []
+            for i in r.0..r.1 { offer_within(s, groups[i], mut g, mut offers) }
+            sort_by_shelf(offers, numbers.len())
+        })
+        std.tasks.par_for_chunks_mut(mut shelves.view_of_mut(), 1, |i: u64, mut part: [Shelf]| -> () {
+            for sorted in found {
+                for o in sorted.offers[sorted.starts[i]..sorted.starts[i + 1]] {
+                    shelve(mut part[0], o.to.to_u64() - i * SHELF, o.direction.to_u16(), o.item)
+                }
+            }
+        })
+    }
+    shelves
+}

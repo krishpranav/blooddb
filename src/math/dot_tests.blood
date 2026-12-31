@@ -1,0 +1,69 @@
+namespace blooddb.math
+
+/// The definition, one number at a time, in double precision.
+priv fn plain_dot(a: [f32], b: [f32]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..a.len() { sum = sum + a[i].to_f64() * b[i].to_f64() }
+    sum
+}
+
+/// Repeatable numbers between -1 and 1.
+priv fn numbers(seed: u64, count: u64) -> Vec<f32> {
+    let state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) | 1
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push(((state >> 40).to_f64() / 8388608.0f64 - 1.0f64).to_f32())
+    }
+    out
+}
+
+priv fn is_close(got: f32, want: f64) -> bool { (got.to_f64() - want).abs() < 0.0001f64 }
+
+test "dot matches the definition at every length around the block sizes" (seed: u64) {
+    for n in 0u64..100 {
+        let a = numbers(seed * 2 + 1, n)
+        let b = numbers(seed * 2 + 2, n)
+        assert is_close(dot(a, b), plain_dot(a, b))
+    }
+}
+
+test "dot matches the definition at the sizes embedding models use" (seed: u64) {
+    for n in [128u64, 384, 768, 1024, 1536, 3072] {
+        let a = numbers(seed + 10, n)
+        let b = numbers(seed + 20, n)
+        assert is_close(dot(a, b), plain_dot(a, b))
+    }
+}
+
+test "dot_each scores every row, whatever the count and length" (seed: u64) {
+    for dim in [1u64, 7, 8, 9, 31, 64, 100] {
+        let rows = numbers(seed + 1, dim * 20)
+        let query = numbers(seed + 2, dim)
+        for count in 0u64..20 {
+            let ids: Vec<u32> = [((k * 7) % 20).to_u32() for k in 0..count]
+            let out = Vec.filled<f32>(count, 0.0f32)
+            dot_each(query, rows, ids, mut out)
+            for k in 0..count {
+                assert is_close(out[k], plain_dot(query, row(rows, dim, ids[k])))
+            }
+        }
+    }
+}
+
+test "normalize gives length one and keeps the direction" (seed: u64) {
+    let v = numbers(seed + 3, 768)
+    let before = v.clone()
+    normalize(mut v)
+    assert is_close(dot(v, v), 1.0f64)
+    let ratio = v[0].to_f64() / before[0].to_f64()
+    for i in 0..v.len() { assert (v[i].to_f64() - before[i].to_f64() * ratio).abs() < 0.0001f64 }
+}
+
+test "normalize leaves a zero vector alone" {
+    let v = Vec.filled<f32>(16, 0.0f32)
+    normalize(mut v)
+    for x in v { assert x == 0.0f32 }
+}

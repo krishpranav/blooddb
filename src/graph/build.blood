@@ -1,0 +1,126 @@
+/// Building the graph on every processor, with the same result every time.
+///
+/// 1. Split the vectors into small overlapping groups ([[split_into_groups]]).
+/// 2. Compare every pair within each group and keep each vector's best candidates in every
+///    direction ([[collect]]).
+/// 3. Choose each vector's links from its candidates ([[choose]]).
+/// 4. Fill free links with links back ([[add_backlinks]]).
+///
+/// Nothing is searched, so the parts don't depend on each other and most of the time goes into
+/// multiplying small matrices. Each layer is built this way on its own.
+namespace blooddb.graph
+
+/// How to build a graph.
+@derive(Eq, Show, Copy)
+pub struct BuildOptions {
+    /// The most links a node may have in the bottom layer. Upper layers have half.
+    pub degree: u64 = 32,
+    /// How many leaders a vector follows in the first and in the second split. More means more
+    /// groups per vector: a slower build and a better graph.
+    pub first_spread: u64 = 10,
+    pub second_spread: u64 = 3,
+    /// The best others each vector takes from every group.
+    pub near: u64 = 4,
+    /// Candidates kept per vector, as a multiple of `degree`.
+    pub reserve: u64 = 2,
+    /// How much longer a detour may be than a direct link before the link is kept anyway, as a
+    /// ratio of squared distances. Above 1 keeps some long links, which make walks shorter.
+    pub slack: f32 = 1.0,
+    pub seed: u64 = 0x6264_7261_6E74,
+}
+
+/// Each layer has this many times fewer nodes than the one below it.
+priv const LAYER_RATIO: u64 = 16
+/// The fewest nodes worth a layer of their own.
+priv const LAYER_LEAST: u64 = 128
+
+/// What every layer is built from.
+priv struct Material {
+    codes: view blooddb.codes.Codes,
+    sides: view Sides,
+    rows: [f32],
+    dim: u64,
+    /// The score of a vector with itself, from which distances are measured.
+    top: f32,
+}
+
+/// The links between the rows `ids`, by their places in `ids`.
+priv fn link_all(m: Material, ids: [u32], degree: u64, options: BuildOptions, seed: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let copies = find_copies(m.codes, m.rows, m.dim, ids)
+    let places = without_copies(ids.len(), copies)
+    let kept: Vec<u32> = [ids[place.to_u64()] for place in places]
+    let groups = split_into_groups(m.codes, kept, [options.first_spread, options.second_spread], seed)
+    let room = degree * options.reserve
+    // With a single group, every candidate a vector can get comes from there.
+    let near = if groups.len() == 1 { room } else { options.near }
+    let source = Source { codes: m.codes, sides: m.sides, ids: kept.view_of(), near }
+    let shelves = collect(source, groups, room)
+    let links = choose_all(m.codes, kept, shelves, degree, options.slack, m.top)
+    links = add_backlinks(links, degree)
+    link_strays(mut links, degree)
+    if copies.len() == 0 { return links }
+    let out = Vec.filled<u32>(ids.len() * degree, NO_LINK)
+    for i in 0..places.len() {
+        for k in 0..degree {
+            let n = links[i * degree + k]
+            if n != NO_LINK { out[places[i].to_u64() * degree + k] = places[n.to_u64()] }
+        }
+    }
+    chain_copies(mut out, degree, copies)
+    out
+}
+
+/// The members of each layer, the bottom one first, as places in the layer below. The bottom layer
+/// has all `count` vectors and isn't listed.
+priv fn choose_layers(count: u64, seed: u64) -> Vec<Vec<u32>> {
+    let random = std.rand.seeded(seed)
+    let out: Vec<Vec<u32>> = []
+    let size = count / LAYER_RATIO
+    let from = count
+    while size >= LAYER_LEAST {
+        // One from each of `size` equal runs: spread evenly, in rising order, never twice.
+        let members: Vec<u32> = []
+        for i in 0..size {
+            let (a, b) = (from * i / size, from * (i + 1) / size)
+            members.push((a + random.below(b - a)).to_u32())
+        }
+        out.push(members)
+        from = size
+        size = size / LAYER_RATIO
+    }
+    out
+}
+
+/// The place of the row nearest to `centre` among `ids`.
+priv fn nearest_to(rows: [f32], dim: u64, ids: [u32], centre: [f32]) -> u32 {
+    let best = 0u64
+    for place in 0..ids.len() {
+        best = std.num.max<u64>(best, blooddb.math.pack(place.to_u32(), blooddb.math.dot(centre, blooddb.math.row(rows, dim, ids[place]))))
+    }
+    if best == 0 { 0u32 } else { blooddb.math.packed_id(best) }
+}
+
+/// Builds the graph of `rows`, `dim` floats each. For `Dot` over vectors of length 1, `is_unit`
+/// tells the builder that a score of 1 is a perfect match.
+pub fn build(rows: [f32], dim: u64, metric: blooddb.math.Metric, is_unit: bool, centre: [f32], options: BuildOptions) -> Graph needs { std.tasks.Tasks }
+    requires dim > 0 && rows.len() % dim == 0 && rows.len() / dim <= MAX_NODES && options.degree >= 2 && options.near > 0 && options.reserve > 0 {
+    let count = rows.len() / dim
+    if count == 0 { return Graph { bottom: Layer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0 } }
+    let codes = blooddb.codes.Codes.from_rows(rows, dim, metric)
+    let sides = sides_of(rows, dim)
+    let m = Material { codes, sides, rows, dim, top: if is_unit { 1.0f32 } else { 0.0f32 } }
+    // Distances to the best possible score only make sense when there is one.
+    let slack = if metric == .Dot && !is_unit { 1.0f32 } else { options.slack }
+    let options = BuildOptions { slack, ..options }
+    let random = std.rand.seeded(options.seed)
+    let ids: Vec<u32> = [i.to_u32() for i in 0..count]
+    let bottom = Layer { degree: options.degree, links: link_all(m, ids, options.degree, options, random.next()), below: [] }
+    let upper: Vec<Layer> = []
+    let degree = options.degree / 2
+    for members in choose_layers(count, random.next()) {
+        ids = [ids[place.to_u64()] for place in members]
+        upper.push(Layer { degree, links: link_all(m, ids, degree, options, random.next()), below: members.clone() })
+    }
+    upper.reverse()
+    Graph { bottom, upper, entry: nearest_to(rows, dim, ids, centre) }
+}
