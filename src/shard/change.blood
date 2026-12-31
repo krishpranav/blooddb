@@ -1,0 +1,154 @@
+/// What can be done to the points of a shard.
+namespace blooddb.shard
+
+/// The points that a change is about.
+pub enum Which { Ids(Vec<blooddb.api.PointId>), Matching(blooddb.api.Filter) }
+
+/// Which points may be put in.
+@derive(Copy, Eq, Show)
+pub enum Mode { All, OnlyNew, OnlyOld }
+
+pub enum Change {
+    /// Puts points in, in the place of those with the same ids. Of those, only the ones that `only`
+    /// lets through are replaced.
+    Put { points: Vec<blooddb.segment.NewPoint>, only: Option<blooddb.api.Filter>, mode: Mode },
+    Delete(Which),
+    /// Gives points new vectors. Those with other names stay. The payloads don't count.
+    PutVectors { points: Vec<blooddb.segment.NewPoint>, only: Option<blooddb.api.Filter> },
+    /// Takes away the vectors with these numbers.
+    DropVectors { of: Which, numbers: Vec<u32> },
+    /// Adds the keys of an object to payloads, or to what is at a path in them.
+    SetPayload { of: Which, with: Vec<u8>, at: Option<blooddb.api.Path> },
+    ReplacePayload { of: Which, with: Vec<u8> },
+    DropKeys { of: Which, keys: Vec<blooddb.api.Path> },
+    ClearPayload(Which),
+    /// New indexes or vectors, or fewer of them.
+    SetSchema(blooddb.segment.Schema),
+}
+
+/// There is no point with this id. What the change did to other points stays.
+@derive(Eq, Show)
+pub struct Missing { pub id: blooddb.api.PointId }
+
+/// Points are changed in groups of this many. Whether one is missing shows after each group.
+priv const GROUP: u64 = 32
+
+/// What a change comes to: rows that are gone, and points that are new.
+pub struct Effect { pub gone: Vec<Spot>, pub points: Vec<blooddb.segment.NewPoint>, pub missing: Option<blooddb.api.PointId> }
+
+/// The rows of points, each only once. Stops after the first group in which a point is missing.
+priv fn rows_of(o: Opened, which: Which) -> (Vec<Spot>, Option<blooddb.api.PointId>) {
+    let ids = match which { .Matching(filter) => return (o.matching(filter), .None), .Ids(ids) => ids.clone() }
+    let out: Vec<Spot> = Vec.with_capacity<Spot>(ids.len())
+    let seen: std.Set<blooddb.api.PointId> = std.Set.new<blooddb.api.PointId>()
+    let missing: Option<blooddb.api.PointId> = .None
+    for i in 0..ids.len() {
+        if i % GROUP == 0 && missing is .Some(_) { break }
+        match o.find(ids[i]) {
+            .Some(spot) => if ids.len() == 1 || seen.insert(ids[i]) { out.push(spot) },
+            .None => if missing is .None { missing = .Some(ids[i]) },
+        }
+    }
+    (out, missing)
+}
+
+/// Copies the rows that `which` tells of and changes the copies.
+priv fn rewrite(o: Opened, which: Which, f: |mut blooddb.segment.NewPoint| -> ()) -> Effect {
+    let (gone, missing) = rows_of(o, which)
+    let points: Vec<blooddb.segment.NewPoint> = Vec.with_capacity<blooddb.segment.NewPoint>(gone.len())
+    for spot in gone {
+        let p = o.parts[spot.part.to_u64()].table.copy_row(spot.row, o.schema.vectors)
+        f(mut p)
+        points.push(p)
+    }
+    Effect { gone, points, missing }
+}
+
+/// What `c` does to the points in `o`. Changes nothing itself.
+pub fn Change.effect(move c: Change, o: Opened) -> Effect {
+    match move c {
+        .Put { points, only, mode } => put(o, points, only, mode),
+        .Delete(which) => Effect { gone: existing(o, which), points: [], missing: .None },
+        .PutVectors { points, only } => put_vectors(o, points, only),
+        .DropVectors { of, numbers } => rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { drop_vectors(mut p, numbers) }),
+        .SetPayload { of, with, at } => {
+            let route: Option<blooddb.payload.Route> = match at { .Some(path) => .Some(blooddb.payload.Route.of(path)), .None => .None }
+            rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { p.payload = blooddb.payload.set(p.payload, route, with) })
+        }
+        .ReplacePayload { of, with } => rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { p.payload = with.clone() }),
+        .DropKeys { of, keys } => {
+            let routes: Vec<blooddb.payload.Route> = [blooddb.payload.Route.of(k) for k in keys]
+            rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { for r in routes { p.payload = blooddb.payload.remove(p.payload, r) } })
+        }
+        .ClearPayload(of) => rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { p.payload = [] }),
+        .SetSchema(_) => Effect { gone: [], points: [], missing: .None },
+    }
+}
+
+/// The rows of those points that are there. Deleting others is no mistake.
+priv fn existing(o: Opened, which: Which) -> Vec<Spot> {
+    let ids = match which { .Matching(filter) => return o.matching(filter), .Ids(ids) => ids.clone() }
+    let out: Vec<Spot> = []
+    for id in ids { if o.find(id) is .Some(spot) { out.push(spot) } }
+    out
+}
+
+priv fn drop_vectors(mut p: blooddb.segment.NewPoint, numbers: [u32]) {
+    let kept: Vec<blooddb.segment.NewVector> = []
+    for v in p.vectors {
+        let is_dropped = false
+        for n in numbers { if n == v.number { is_dropped = true } }
+        if !is_dropped { kept.push(v.clone()) }
+    }
+    p.vectors = kept
+}
+
+/// Whether a row is let through, for each of the parts.
+priv struct Gate { rule: blooddb.filter.Rule }
+
+priv fn Gate.of(only: Option<blooddb.api.Filter>, o: Opened) -> Gate {
+    Gate { rule: match only { .Some(f) => blooddb.filter.Rule.of(f, o.schema), .None => blooddb.filter.Rule.all() } }
+}
+
+priv fn Gate.lets(g: Gate, o: Opened, spot: Spot) -> bool {
+    g.rule.is_all() || blooddb.filter.Matcher.new(g.rule, o.parts[spot.part.to_u64()].table, o.schema).has(spot.row)
+}
+
+priv fn put(o: Opened, move points: Vec<blooddb.segment.NewPoint>, only: Option<blooddb.api.Filter>, mode: Mode) -> Effect {
+    let gate = Gate.of(only, o)
+    let gone: Vec<Spot> = []
+    let kept: Vec<blooddb.segment.NewPoint> = Vec.with_capacity<blooddb.segment.NewPoint>(points.len())
+    for p in move points {
+        match o.find(p.id) {
+            .Some(spot) => {
+                if mode == .OnlyNew || !gate.lets(o, spot) { continue }
+                gone.push(spot)
+            }
+            .None => if mode == .OnlyOld { continue },
+        }
+        kept.push(move p)
+    }
+    Effect { gone, points: kept, missing: .None }
+}
+
+priv fn put_vectors(o: Opened, move points: Vec<blooddb.segment.NewPoint>, only: Option<blooddb.api.Filter>) -> Effect {
+    let gate = Gate.of(only, o)
+    let order: Vec<blooddb.api.PointId> = []
+    let wanted: std.Map<blooddb.api.PointId, Vec<blooddb.segment.NewVector>> = std.Map.new<blooddb.api.PointId, Vec<blooddb.segment.NewVector>>()
+    for p in move points {
+        if o.find(p.id) is .Some(spot) { if !gate.lets(o, spot) { continue } }
+        if !wanted.contains(p.id) { order.push(p.id) }
+        let merged = wanted.get(p.id) ?? []
+        for v in p.vectors { put_vector(mut merged, v) }
+        wanted.insert(p.id, merged)
+    }
+    rewrite(o, .Ids(order), |mut p: blooddb.segment.NewPoint| -> () {
+        for v in wanted.get(p.id) ?? [] { put_vector(mut p.vectors, v) }
+    })
+}
+
+/// Puts a vector in the place of the one with the same number, or adds it.
+priv fn put_vector(mut into: Vec<blooddb.segment.NewVector>, v: blooddb.segment.NewVector) {
+    for i in 0..into.len() { if into[i].number == v.number { into[i] = v.clone(); return } }
+    into.push(v.clone())
+}

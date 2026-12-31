@@ -1,0 +1,32 @@
+/// Reading many shared values at once.
+namespace blooddb.shard
+
+/// A shared value to be opened.
+pub struct Closed<T> { pub it: view std.sync.Shared<T> }
+
+/// An opened one.
+pub struct Seen<T> { pub it: view T }
+
+/// Calls `f` with all values of `list`, in order. They stay open for as long as `f` runs.
+pub fn with_all<T: ?Discard + std.Portable + std.Shareable>(list: [Closed<T>], f: |[Seen<T>]| -> ()) { open_rest<T>(list, [], f) }
+
+priv fn open_rest<T: ?Discard + std.Portable + std.Shareable>(list: [Closed<T>], opened: [Seen<T>], f: |[Seen<T>]| -> ()) {
+    if opened.len() == list.len() { f(opened); return }
+    std.sync.Shared.with<T, ()>(list[opened.len()].it, |x: T| -> () {
+        let more: Vec<Seen<T>> = Vec.with_capacity<Seen<T>>(opened.len() + 1)
+        for o in opened { more.push(Seen<T> { it: o.it }) }
+        more.push(Seen<T> { it: x })
+        open_rest<T>(list, more, f)
+    })
+}
+
+test "all shared values are open at the same time" {
+    let shared: Vec<std.sync.Shared<str>> = Vec.new_linear<std.sync.Shared<str>>()
+    for i in 0u64..20 { shared.push_linear(std.sync.Shared.new<str>("$i")) }
+    let refs: Vec<Closed<str>> = []
+    for i in 0..shared.len() { refs.push(Closed<str> { it: shared[i] }) }
+    let all = ""
+    with_all<str>(refs, |seen: [Seen<str>]| -> () { for s in seen { all = "$all ${s.it}" } })
+    assert all == " 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19"
+    std.Vec.drain_with(move shared) { move s => s.release() }
+}

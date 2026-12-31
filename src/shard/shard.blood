@@ -1,0 +1,182 @@
+/// One shard: a share of a collection's points. Any number of threads read it while one changes it.
+namespace blooddb.shard
+
+priv struct Writer {
+    /// The number of the last change.
+    op: u64,
+    next_piece: u64,
+    /// Pieces that a worker is making something of, so nobody else may.
+    busy: Vec<u64>,
+}
+
+pub struct Shard {
+    priv now: std.sync.Mutex<std.sync.Shared<View>>,
+    priv writer: std.sync.Mutex<Writer>,
+}
+
+pub fn Shard.new(schema: blooddb.segment.Schema) -> Shard {
+    let pieces: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+    let view = View { op: 0, schema: std.sync.Shared.new<blooddb.segment.Schema>(schema.clone()), pieces }
+    Shard {
+        now: std.sync.Mutex.new<std.sync.Shared<View>>(std.sync.Shared.new<View>(move view)),
+        writer: std.sync.Mutex.new<Writer>(Writer { op: 0, next_piece: 0, busy: [] }),
+    }
+}
+
+/// Frees everything. Views that are still being read stay.
+pub fn Shard.close(move s: Shard) {
+    let Shard { now, writer } = move s
+    let _ = std.sync.Mutex.into_inner<Writer>(move writer)
+    let_go(std.sync.Mutex.into_inner<std.sync.Shared<View>>(move now))
+}
+
+/// The points as they are now. Has to be let go of, see [[let_go]].
+pub fn Shard.view_now(s: Shard) -> std.sync.Shared<View> {
+    std.sync.Mutex.with<std.sync.Shared<View>, std.sync.Shared<View>>(s.now, |mut v: std.sync.Shared<View>| -> std.sync.Shared<View> { v.share() })
+}
+
+/// Lets `f` read the points as they are now.
+pub fn Shard.read(s: Shard, f: |Opened| -> ()) {
+    let v = s.view_now()
+    open(v, f)
+    let_go(move v)
+}
+
+priv fn Shard.publish(s: Shard, move next: View) {
+    let fresh = std.sync.Shared.new<View>(move next)
+    let old = std.sync.Mutex.with<std.sync.Shared<View>, std.sync.Shared<View>>(s.now, |mut v: std.sync.Shared<View>| -> std.sync.Shared<View> {
+        std.mem.replace<std.sync.Shared<View>>(mut v, fresh.share())
+    })
+    let_go(move fresh)
+    let_go(move old)
+}
+
+/// Something that only happens if the machine is in trouble: no memory, a full disk, a damaged file.
+@derive(Eq, Show)
+pub struct Trouble { pub why: str }
+
+/// Makes a segment in memory.
+priv fn make<O: blooddb.segment.Origin>(o: O, specs: [blooddb.segment.VectorSpec]) -> blooddb.segment.Segment needs { std.sys.Fs, blooddb.disk.Pages } fails { Trouble } {
+    try { blooddb.segment.Segment.in_memory<O>(o, specs)? } catch {
+        std.sys.IoError { kind, path } => fail Trouble { why: "${kind.message()}: $path" },
+        blooddb.disk.Damaged { why } => fail Trouble { why },
+    }
+}
+
+/// What came of a change.
+pub struct Done { pub op: u64, pub missing: Option<blooddb.api.PointId> }
+
+/// Changes points. If one is missing, those in later groups aren't changed, see [[Done.missing]].
+pub fn Shard.apply(s: Shard, move c: Change) -> Done needs { std.sys.Fs, blooddb.disk.Pages } fails { Trouble } {
+    let held: Option<Change> = .Some(move c)
+    std.sync.Mutex.with<Writer, Result<Done, Trouble>>(s.writer, |mut w: Writer| -> Result<Done, Trouble> { try s.apply_locked(mut w, mut held) })?
+}
+
+priv fn Shard.apply_locked(s: Shard, mut w: Writer, mut held: Option<Change>) -> Done needs { std.sys.Fs, blooddb.disk.Pages } fails { Trouble } {
+    w.op = w.op + 1
+    let view = s.view_now()
+    let effect = Effect { gone: [], points: [], missing: .None }
+    let schema: Option<blooddb.segment.Schema> = .None
+    let specs: Vec<blooddb.segment.VectorSpec> = []
+    open(view, |o: Opened| -> () {
+        specs = o.schema.vectors.clone()
+        let taken = std.mem.replace<Option<Change>>(mut held, .None)
+        if taken is .Some(change) {
+            if change is .SetSchema(next) { schema = .Some(next.clone()) }
+            effect = change.effect(o)
+        }
+    })
+    let Effect { gone, points, missing } = effect
+    let done = try s.carry_out(mut w, view, gone, move points, specs, schema)
+    let_go(move view)
+    done?
+    s.tidy(mut w)?
+    Done { op: w.op, missing }
+}
+
+/// Writes the new points, marks the rows that are gone, and shows both to the readers at once.
+priv fn Shard.carry_out(s: Shard, mut w: Writer, view: std.sync.Shared<View>, gone: [Spot], move points: Vec<blooddb.segment.NewPoint>, specs: [blooddb.segment.VectorSpec], schema: Option<blooddb.segment.Schema>) needs { std.sys.Fs, blooddb.disk.Pages } fails { Trouble } {
+    let segment: Option<blooddb.segment.Segment> = if points.len() == 0 { .None } else { .Some(make<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, w.op), specs)?) }
+    let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+    if move segment is .Some(x) { added.push_linear(w.new_piece(move x)) }
+    mark(view, gone, w.op)
+    s.publish(next_view(view, w.op, move added, [], schema))
+}
+
+/// Marks rows of a view as gone.
+priv fn mark(view: std.sync.Shared<View>, gone: [Spot], op: u64) {
+    if gone.len() == 0 { return }
+    open(view, |o: Opened| -> () { for spot in gone { o.parts[spot.part.to_u64()].table.segment.mark_gone(spot.row, op) } })
+}
+
+priv fn Writer.new_piece(mut w: Writer, move segment: blooddb.segment.Segment) -> std.sync.Shared<Piece> {
+    w.next_piece = w.next_piece + 1
+    std.sync.Shared.new<Piece>(Piece { number: w.next_piece, segment: std.sync.Shared.new<blooddb.segment.Segment>(move segment) })
+}
+
+/// The view that follows `view`: without the pieces that have the numbers `without`, and with new ones.
+priv fn next_view(view: std.sync.Shared<View>, op: u64, move added: Vec<std.sync.Shared<Piece>>, without: [u64], schema: Option<blooddb.segment.Schema>) -> View {
+    let pieces: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+    std.sync.Shared.with<View, ()>(view, |v: View| -> () {
+        for i in 0..v.pieces.len() {
+            let number = std.sync.Shared.with<Piece, u64>(v.pieces[i], |p: Piece| -> u64 { p.number })
+            if !has_number(without, number) { pieces.push_linear(v.pieces[i].share()) }
+        }
+    })
+    std.Vec.drain_with(move added) { move p => pieces.push_linear(move p) }
+    let kept = match schema {
+        .Some(x) => std.sync.Shared.new<blooddb.segment.Schema>(x.clone()),
+        .None => std.sync.Shared.with<View, std.sync.Shared<blooddb.segment.Schema>>(view, |v: View| -> std.sync.Shared<blooddb.segment.Schema> { v.schema.share() }),
+    }
+    View { op, schema: move kept, pieces }
+}
+
+priv fn has_number(list: [u64], n: u64) -> bool { for x in list { if x == n { return true } }; false }
+
+/// Pieces of up to this many bytes are merged at once by whoever made the last of them.
+priv const SMALL: u64 = 262144
+/// So many pieces of about the same size become one.
+priv const GROUP_OF_PIECES: u64 = 8
+
+/// Merges small pieces if there are too many of them.
+priv fn Shard.tidy(s: Shard, mut w: Writer) needs { std.sys.Fs, blooddb.disk.Pages } fails { Trouble } {
+    loop {
+        let view = s.view_now()
+        let group = small_group(view, w.busy)
+        if group.len() == 0 { let_go(move view); return }
+        let merged = try merge(view, group)
+        match move merged {
+            .Err(e) => { let_go(move view); fail e }
+            .Ok(segment) => {
+                let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+                added.push_linear(w.new_piece(move segment))
+                s.publish(next_view(view, w.op, move added, group, .None))
+                let_go(move view)
+            }
+        }
+    }
+}
+
+/// The numbers of pieces to be merged now, none if there's nothing to do.
+priv fn small_group(view: std.sync.Shared<View>, busy: [u64]) -> Vec<u64> {
+    let groups: Vec<Vec<u64>> = [[], []]
+    open(view, |o: Opened| -> () {
+        for p in o.parts {
+            let size = p.table.segment.parts().len()
+            if size <= SMALL && !has_number(busy, p.piece.number) { groups[if size <= SMALL / 8 { 0u64 } else { 1u64 }].push(p.piece.number) }
+        }
+    })
+    for g in groups { if g.len() >= GROUP_OF_PIECES { return g.clone() } }
+    []
+}
+
+/// The rows of some pieces of a view as one segment.
+priv fn merge(view: std.sync.Shared<View>, numbers: [u64]) -> blooddb.segment.Segment needs { std.sys.Fs, blooddb.disk.Pages } fails { Trouble } {
+    let made: Result<blooddb.segment.Segment, Trouble> = .Err(Trouble { why: "nothing to merge" })
+    open(view, |o: Opened| -> () {
+        let tables: Vec<Seen<blooddb.segment.Table>> = []
+        for i in 0..o.parts.len() { if has_number(numbers, o.parts[i].piece.number) { tables.push(Seen<blooddb.segment.Table> { it: o.parts[i].table }) } }
+        made = try make<Merged>(Merged.of(tables, o.schema.vectors), o.schema.vectors)
+    })
+    made?
+}

@@ -52,6 +52,26 @@ pub fn Parts.get(p: Parts, key: Key) -> [u8] {
     p.block.view_of()[0..0]
 }
 
+/// Where a part is. Looking that up once makes reading it again and again cheap.
+@derive(Copy, Eq, Show)
+pub struct Place { from: u64, len: u64 }
+
+pub fn Parts.place(p: Parts, key: Key) -> Place {
+    let wanted = packed(key)
+    for e in p.table { if e.0 == wanted { return Place { from: e.1, len: e.2 } } }
+    Place { from: 0, len: 0 }
+}
+
+@inline
+pub fn Parts.at(p: Parts, there: Place) -> [u8] { p.block.view_of()[there.from..there.from + there.len] }
+
+/// The indexes of all parts of a kind, in the order they were written.
+pub fn Parts.indexes(p: Parts, kind: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in p.table { if (e.0 >> 32) == kind.to_u64() { out.push(e.0.to_u32()) } }
+    out
+}
+
 pub fn Parts.has(p: Parts, key: Key) -> bool { p.table.any(|e: (u64, u64, u64)| e.0 == packed(key)) }
 pub fn Parts.len(p: Parts) -> u64 { p.block.len() }
 
