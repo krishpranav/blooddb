@@ -1,0 +1,163 @@
+/// Formulas that make new scores out of old ones and of payloads.
+namespace blooddb.api
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct GeoDistanceParams {
+    /// The origin geo point to measure from
+    pub origin: GeoPoint,
+    /// Payload field with the destination geo point. If the field holds several geo points, the
+    /// distance to the nearest one is used
+    pub to: Path,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct GeoDistance {
+    pub geo_distance: GeoDistanceParams,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct DatetimeExpression {
+    pub datetime: str,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct DatetimeKeyExpression {
+    pub datetime_key: Path,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct MultExpression {
+    pub mult: Vec<Expression>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct SumExpression {
+    pub sum: Vec<Expression>,
+}
+
+/// Largest of the given expressions. Requires at least one operand.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct MaxExpression {
+    pub max: Vec<Expression>,
+}
+
+/// Smallest of the given expressions. Requires at least one operand.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct MinExpression {
+    pub min: Vec<Expression>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct NegExpression {
+    pub neg: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct AbsExpression {
+    pub abs: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DivParams {
+    pub left: Expression,
+    pub right: Expression,
+    pub by_zero_default: Option<f32>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DivExpression {
+    pub div: DivParams,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct SqrtExpression {
+    pub sqrt: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct PowParams {
+    pub base: Expression,
+    pub exponent: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct PowExpression {
+    @blooddb.json.Read(unchecked: true)
+    pub pow: PowParams,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ExpExpression {
+    pub exp: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Log10Expression {
+    pub log10: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct LnExpression {
+    pub ln: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct AcoshExpression {
+    pub acosh: Expression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DecayParamsExpression {
+    /// The variable to decay.
+    pub x: Expression,
+    /// The target value to start decaying from. Defaults to 0.
+    pub target: Option<Expression>,
+    /// The scale factor of the decay, in terms of `x`. Defaults to 1.0. Must be a non-zero positive
+    /// number.
+    pub scale: Option<f32>,
+    /// The midpoint of the decay. Should be between 0 and 1.Defaults to 0.5. Output will be this
+    /// value when `|x - target| == scale`.
+    pub midpoint: Option<f32>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct LinDecayExpression {
+    pub lin_decay: DecayParamsExpression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ExpDecayExpression {
+    pub exp_decay: DecayParamsExpression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct GaussDecayExpression {
+    pub gauss_decay: DecayParamsExpression,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum Expression {
+    Constant(f32),
+    Variable(str),
+    Condition(Condition),
+    GeoDistance(GeoDistance),
+    Datetime(DatetimeExpression),
+    DatetimeKey(DatetimeKeyExpression),
+    Mult(MultExpression),
+    Sum(SumExpression),
+    Max(MaxExpression),
+    Min(MinExpression),
+    Neg(NegExpression),
+    Abs(AbsExpression),
+    Div(DivExpression),
+    Sqrt(SqrtExpression),
+    Pow(PowExpression),
+    Exp(ExpExpression),
+    Log10(Log10Expression),
+    Ln(LnExpression),
+    Acosh(AcoshExpression),
+    LinDecay(LinDecayExpression),
+    ExpDecay(ExpDecayExpression),
+    GaussDecay(GaussDecayExpression),
+}

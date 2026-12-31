@@ -1,0 +1,76 @@
+namespace blooddb.api
+
+/// The body as BloodDB writes it after reading it, or what is wrong with it.
+priv fn look<T: blooddb.json.Read + blooddb.json.Write + blooddb.json.Check>(body: str) -> str {
+    let x = try { blooddb.json.parse<T>(body)? } catch { e => return e.describe(body) }
+    let problems = blooddb.json.problems_of(x)
+    if problems.len() > 0 { blooddb.json.list_problems(problems) } else { blooddb.json.to_text(x) }
+}
+
+test "conditions are told apart by their fields" {
+    let kinds = blooddb.json.parse<Filter>(r#"{"must":[{"key":"a","match":{"value":1}},{"is_empty":{"key":"a"}},{"is_null":{"key":"a"}},{"has_id":[1]},{"has_vector":"v"},{"slice":{"total":2,"index":1}},{"nested":{"key":"a","filter":{}}},{"must_not":[]},{}]}"#)?
+    let names: Vec<str> = []
+    for c in kinds.must ?? [] {
+        names.push(match c {
+            .Field(_) => "field", .IsEmpty(_) => "empty", .IsNull(_) => "null", .HasId(_) => "id", .HasVector(_) => "vector",
+            .Slice(_) => "slice", .Nested(_) => "nested", .Filter(_) => "filter"
+        })
+    }
+    assert std.text.join(names, " ") == "field empty null id vector slice nested filter filter"
+}
+
+test "a single condition needs no list" {
+    assert look<Filter>(r#"{"must":{"key":"a","match":{"value":"x"}}}"#) == look<Filter>(r#"{"must":[{"key":"a","match":{"value":"x"}}]}"#)
+}
+
+test "mistakes in a condition on a field have the words of serde_value" {
+    assert look<Filter>(r#"{"must":[{"key":"a","is_null":5}]}"#) == "Invalid type integer `5`. Expected a boolean at line 1 column 33"
+    assert look<Filter>(r#"{"must":[{"key":"a","geo_radius":{"center":{"lon":0},"radius":1}}]}"#).starts_with("Missing field lat")
+}
+
+test "points come in a list or in columns" {
+    let list = blooddb.json.parse<PointInsertOperations>(r#"{"points":[{"id":1,"vector":[1,2]}],"update_mode":"insert_only"}"#)?
+    let columns = blooddb.json.parse<PointInsertOperations>(r#"{"batch":{"ids":[1,2],"vectors":[[1],[2]]}}"#)?
+    assert (match list { .PointsList(x) => x.points.len(), .PointsBatch(_) => 0 }) == 1
+    assert (match columns { .PointsBatch(x) => x.batch.ids.len(), .PointsList(_) => 0 }) == 2
+    assert look<PointInsertOperations>(r#"{"points":[{"id":1}]}"#) == "missing field `vector`"
+    assert look<PointInsertOperations>("[") == "EOF while parsing a list at line 1 column 1"
+    assert look<PointInsertOperations>("{}") == "Invalid PointInsertOperations format"
+}
+
+test "whole numbers in two lists are a multivector" {
+    let q = blooddb.json.parse<VectorInput>("[[1,2],[3,4]]")?
+    assert q is .MultiDenseVector(_)
+}
+
+test "vectors are checked before they are used" {
+    assert look<PointStruct>(r#"{"id":1,"vector":[]}"#) == "vector.vector: dense vector must not be empty"
+    assert look<PointStruct>(r#"{"id":1,"vector":{"a":[1e39]}}"#) == "vector.?.vector: vector values must be finite numbers within the f32 range"
+    assert look<PointStruct>(r#"{"id":1,"vector":[[1],[]]}"#) == "vector.data: all vectors must be non-empty"
+    assert look<SparseVector>(r#"{"indices":[3,1,3],"values":[1,2]}"#)
+        == "values: Validation error: must be the same length as indices [{}]; indices: Validation error: must be unique [{}]"
+}
+
+test "variables of formulas" {
+    assert Variable.parse("a.b[0]") is .Ok(.Payload(_))
+    assert Variable.parse("$$score") is .Ok(.Score(0))
+    assert Variable.parse("$$score[3]") is .Ok(.Score(3))
+    assert Variable.parse("$$score.a") is .Err(_)
+    assert Variable.parse("$$nope") is .Err(_)
+    assert Variable.parse("a[") is .Err(_)
+}
+
+test "text indexes can rank with one word" {
+    let on = blooddb.json.parse<TextIndexParams>(r#"{"type":"text","scoring":true}"#)?
+    assert on.scoring.params is .Some(_)
+    assert blooddb.json.to_text(on).contains(r#""scoring":{"type":"bm25"}"#)
+    assert blooddb.json.parse<TextIndexParams>(r#"{"type":"text","scoring":false}"#)?.scoring.params is .None
+    assert blooddb.json.parse<TextIndexParams>(r#"{"type":"text"}"#)?.scoring.params is .None
+}
+
+test "a configuration survives being written and read" {
+    let text = r#"{"vectors":{"a":{"size":4,"distance":"Cosine","hnsw_config":{"m":8}},"b":{"size":2,"distance":"Dot","memory":"cached"}},"sparse_vectors":{"s":{"modifier":"idf"}},"shard_number":2}"#
+    let x = blooddb.json.parse<CreateCollection>(text)?
+    assert blooddb.json.parse<CreateCollection>(blooddb.json.to_text(x))? == x
+    assert blooddb.json.problems_of(x).len() == 0
+}

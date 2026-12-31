@@ -41,3 +41,34 @@ impl blooddb.json.Write for Payload {
     fn write_to(x: Payload, mut out: std.bytes.Bytes) { out.push_bytes(x.text) }
     fn is_nothing(_x: Payload) -> bool { false }
 }
+
+/// An address such as `http://example.com/a` or `file:///a`.
+@derive(Eq, Show)
+pub struct Url { pub text: str }
+
+impl blooddb.json.Read for Url {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Url fails { blooddb.json.Bad } {
+        let text = r.text(src)?
+        if scheme_length(text) == 0 { fail r.bad("relative URL without a base: ${blooddb.json.in_quotes(text)}") }
+        Url { text }
+    }
+    fn absent() -> Option<Url> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Url> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for Url {
+    fn write_to(x: Url, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, x.text) }
+    fn is_nothing(_x: Url) -> bool { false }
+}
+
+/// How long the scheme of an address is. 0 if it has none.
+priv fn scheme_length(text: str) -> u64 {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if c == ':' { return i }
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && (i == 0 || !((c >= '0' && c <= '9') || c is '+' | '-' | '.')) { return 0 }
+    }
+    0
+}

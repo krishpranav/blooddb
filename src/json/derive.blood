@@ -5,10 +5,25 @@ namespace blooddb.json
 
 priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
 
+/// `CamelCase` as serde makes it `camel_case`: every capital letter starts a word.
+priv fn snake_case(name: str) -> str {
+    let bytes: [u8] = name
+    let words: Vec<str> = []
+    let from = 0u64
+    for i in 1..bytes.len() {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' {
+            words.push(std.text.lower(name[from..i]))
+            from = i
+        }
+    }
+    words.push(std.text.lower(name[from..]))
+    std.text.join(words, "_")
+}
+
 /// `CamelCase` in the wanted case.
 priv fn in_case(name: str, case: str) -> str {
     match case {
-        "snake_case" => std.text.camel_case(name, '_'),
+        "snake_case" => snake_case(name),
         "lowercase" => std.text.lower(name),
         _ => name.clone(),
     }
@@ -65,7 +80,8 @@ priv fn add_field(mut b: std.meta.Builder, s: std.meta.Schema, mut to: Steps, f:
     let call = fill_call(mut b, f, got, name)?
     to.arms.push(std.meta.arm(mut b, pat, call))
     if f.default is .Required {
-        to.after.push(.Let { name: "field$i", ty: f.ty, value: quote { filled(move $got, $name)? } })
+        let value = if std.meta.attr_bool(f.attrs, "needed")? { quote { demanded(move $got, $name)? } } else { quote { filled(move $got, $name)? } }
+        to.after.push(.Let { name: "field$i", ty: f.ty, value })
         to.inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "field$i") })
         return
     }
@@ -93,10 +109,23 @@ priv fn read_struct(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std
     let all = std.meta.seq(mut b, before, inner)
     let expected = "struct ${called(s)?}"
     if std.meta.attr_str(attrs, "flat", "")?.len() > 0 { return in_flat_object(mut b, all, expected) }
+    if std.meta.attr_bool(attrs, "sound")? { return in_sound_object(mut b, all, expected) }
     quote {
         Reader.open_object(mut $r, $src, $expected)?
         let out: Self = try { $all } catch { e => fail Reader.fail_object(mut $r, $src, move e) }
         Reader.close_object(mut $r, $src)?
+        out
+    }
+}
+
+/// Reads the fields of a type with `sound` with `all`.
+priv fn in_sound_object(mut b: std.meta.Builder, all: std.meta.Expr, expected: str) -> std.meta.Expr {
+    let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    quote {
+        Reader.open_object(mut $r, $src, $expected)?
+        let out: Self = try { $all } catch { e => fail Reader.fail_object(mut $r, $src, move e) }
+        Reader.close_object(mut $r, $src)?
+        ensure_sound(out)?
         out
     }
 }
@@ -269,13 +298,27 @@ priv fn check_field(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Fie
     let within = std.meta.attr_str(f.attrs, "within", "")?
     let is_own = std.meta.attr_bool(f.attrs, "own")?
     let outer = if is_own || flat.len() == 0 { "" } else { "$flat." }
-    let name = if within.len() == 0 { "$outer${f.name}" } else { "$outer$within.${f.name}" }
+    let given = std.meta.attr_str(f.attrs, "path", "")?
+    let own = if given.len() > 0 { given } else { f.name.clone() }
+    let name = if within.len() == 0 { "$outer$own" } else { "$outer$within.$own" }
     let (min, max) = (std.meta.attr_str(f.attrs, "min", "")?, std.meta.attr_str(f.attrs, "max", "")?)
     let why = std.meta.attr_str(f.attrs, "why", "")?
     let least = std.meta.attr_int(f.attrs, "min_length", 0)?.to_u64()
     if min.len() + max.len() > 0 { steps.push(.Do { expr: quote { check_range($value, $name, $min, $max, $why, mut $found) } }) }
     if least > 0 { steps.push(.Do { expr: quote { check_length($value, $name, $least, $why, mut $found) } }) }
+    if std.meta.attr_bool(f.attrs, "unchecked")? { return }
     if std.meta.has_impl(s, f.ty) { steps.push(.Do { expr: quote { check_inside($value, $name, mut $found) } }) }
+}
+
+/// Checks the fields with `steps`, and then calls the type's [[CheckMore]].
+priv fn check_the_rest(mut b: std.meta.Builder, steps: Vec<std.meta.Step>) -> std.meta.Expr {
+    let (x, found) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let fields = std.meta.seq(mut b, steps, quote { () })
+    quote {
+        let before: u64 = Problems.count($found)
+        $fields
+        check_rest($x, before, mut $found)
+    }
 }
 
 priv fn check_variants(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.Expr {
@@ -300,10 +343,11 @@ pub fn derive_check(s: std.meta.Schema) -> std.meta.DerivePlan {
         let b = std.meta.builder(s)
         let body = match std.meta.def_info(s, s.target).shape {
             .Struct { linear: false, fields } => {
-                let flat = std.meta.attr_str(std.meta.def_attrs(s, s.target), "flat", "")?
+                let attrs = std.meta.def_attrs(s, s.target)
+                let flat = std.meta.attr_str(attrs, "flat", "")?
                 let steps: Vec<std.meta.Step> = []
                 for f in fields { check_field(mut b, s, f, flat, mut steps)? }
-                std.meta.seq(mut b, steps, quote { () })
+                if std.meta.attr_bool(attrs, "more")? { check_the_rest(mut b, steps) } else { std.meta.seq(mut b, steps, quote { () }) }
             }
             .Enum { linear: false, variants } => check_variants(mut b, s, variants),
             _ => fail refuse("", "only structs and enums can be checked"),

@@ -1,0 +1,64 @@
+/// Says what is wrong with the bodies of requests, to compare it with Qdrant's answers.
+///
+///     request_echo QUESTIONS_FILE
+///
+/// Each line is the name of a type and a body, as a JSON text. See `tests/twin_bodies.py`.
+namespace blooddb.tools.requests
+
+/// The error for a body, or its text as BloodDB would write it.
+priv fn look<T: blooddb.json.Read + blooddb.json.Write + blooddb.json.Check>(body: [u8]) -> str {
+    let x = try { blooddb.json.parse<T>(body)? } catch { e => return "Format error in JSON body: ${e.describe(body)}" }
+    let problems = blooddb.json.problems_of(x)
+    if problems.len() > 0 { "Validation error in JSON body: [${blooddb.json.list_problems(problems)}]" } else { "fine ${blooddb.json.to_text(x)}" }
+}
+
+priv fn answer(kind: str, body: [u8]) -> str {
+    match kind {
+        "query" => look<blooddb.api.QueryRequest>(body),
+        "query/batch" => look<blooddb.api.QueryRequestBatch>(body),
+        "query/groups" => look<blooddb.api.QueryGroupsRequest>(body),
+        "scroll" => look<blooddb.api.ScrollRequest>(body),
+        "count" => look<blooddb.api.CountRequest>(body),
+        "facet" => look<blooddb.api.FacetRequest>(body),
+        "matrix" => look<blooddb.api.SearchMatrixRequest>(body),
+        "search" => look<blooddb.api.SearchRequest>(body),
+        "search/batch" => look<blooddb.api.SearchRequestBatch>(body),
+        "search/groups" => look<blooddb.api.SearchGroupsRequest>(body),
+        "recommend" => look<blooddb.api.RecommendRequest>(body),
+        "recommend/groups" => look<blooddb.api.RecommendGroupsRequest>(body),
+        "discover" => look<blooddb.api.DiscoverRequest>(body),
+        "upsert" => look<blooddb.api.PointInsertOperations>(body),
+        "points" => look<blooddb.api.PointRequest>(body),
+        "selector" => look<blooddb.api.PointsSelector>(body),
+        "payload" => look<blooddb.api.SetPayload>(body),
+        "payload/delete" => look<blooddb.api.DeletePayload>(body),
+        "batch" => look<blooddb.api.UpdateOperations>(body),
+        "vectors" => look<blooddb.api.UpdateVectors>(body),
+        "vectors/delete" => look<blooddb.api.DeleteVectors>(body),
+        "index" => look<blooddb.api.CreateFieldIndex>(body),
+        "create" => look<blooddb.api.CreateCollection>(body),
+        "update" => look<blooddb.api.UpdateCollection>(body),
+        "aliases" => look<blooddb.api.ChangeAliasesOperation>(body),
+        "shards" => look<blooddb.api.CreateShardingKey>(body),
+        "cluster" => look<blooddb.api.ClusterOperations>(body),
+        "recover" => look<blooddb.api.SnapshotRecover>(body),
+        "vector" => look<blooddb.api.VectorNameConfig>(body),
+        _ => "unknown kind $kind",
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, blooddb.json.Bad } {
+    let questions = std.sys.Fs.read(blooddb.tools.argument(0, ""))?
+    let out = std.bytes.Bytes.with_capacity(questions.len() * 2)
+    let from = 0u64
+    while from < questions.len() {
+        let to = std.bytes.find(questions, from, questions.len(), "\n")
+        let line = questions[from..to]
+        let space = std.bytes.find(line, 0, line.len(), " ")
+        let body = blooddb.json.parse<str>(line[space + 1..])?
+        blooddb.json.write(mut out, answer(std.bytes.to_str(line[..space]) ?? "", body))
+        out.push_byte('\n')
+        from = to + 1
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

@@ -1,0 +1,246 @@
+/// The search, recommend and discover requests from before the universal query.
+namespace blooddb.api
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "search_request")
+pub struct SearchRequest {
+    /// Look for vectors closest to this
+    pub vector: NamedVectorStruct,
+    /// Look only for points which satisfies this conditions
+    pub filter: Option<Filter>,
+    /// Additional search params
+    pub params: Option<SearchParams>,
+    /// Max number of result to return
+    @blooddb.json.Read(alias: "top", min: "1")
+    pub limit: u64,
+    /// Offset of the first result to return.
+    /// May be used to paginate results.
+    /// Note: large offset values may cause performance issues.
+    pub offset: Option<u64>,
+    /// Select which payload to return with the response. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// Options for specifying which vectors to include into response. Default is false.
+    @blooddb.json.Read(alias: "with_vectors")
+    pub with_vector: Option<WithVector>,
+    /// Define a minimal score threshold for the result.
+    /// If defined, less similar results will not be returned.
+    /// Score of the returned result might be higher or smaller than the threshold depending on the
+    /// Distance function used. E.g. for cosine similarity only higher scores will be returned.
+    pub score_threshold: Option<f32>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true, own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct SearchRequestBatch {
+    pub searches: Vec<SearchRequest>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "search_group_request")
+pub struct SearchGroupsRequest {
+    /// Look for vectors closest to this
+    pub vector: NamedVectorStruct,
+    /// Look only for points which satisfies this conditions
+    pub filter: Option<Filter>,
+    /// Additional search params
+    pub params: Option<SearchParams>,
+    /// Select which payload to return with the response. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// Options for specifying which vectors to include into response. Default is false.
+    @blooddb.json.Read(alias: "with_vectors")
+    pub with_vector: Option<WithVector>,
+    /// Define a minimal score threshold for the result.
+    /// If defined, less similar results will not be returned.
+    /// Score of the returned result might be higher or smaller than the threshold depending on the
+    /// Distance function used. E.g. for cosine similarity only higher scores will be returned.
+    pub score_threshold: Option<f32>,
+    /// Payload field to group by, must be a string or number field.
+    /// If the field contains more than 1 value, all values will be used for grouping.
+    /// One point can be in multiple groups.
+    @blooddb.json.Read(within: "group_request")
+    pub group_by: Path,
+    /// Maximum amount of points to return per group
+    @blooddb.json.Read(min: "1", within: "group_request")
+    pub group_size: u32,
+    /// Maximum amount of groups to return
+    @blooddb.json.Read(min: "1", within: "group_request")
+    pub limit: u32,
+    /// Look for points in another collection using the group ids
+    @blooddb.json.Read(within: "group_request")
+    pub with_lookup: Option<WithLookupInterface>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true, own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum RecommendExample {
+    PointId(PointId),
+    Dense(Vec<f32>),
+    Sparse(SparseVector),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum UsingVector {
+    Name(str),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "recommend_request")
+pub struct RecommendRequest {
+    /// Look for vectors closest to those
+    pub positive: Vec<RecommendExample> = [],
+    /// Try to avoid vectors like this
+    pub negative: Vec<RecommendExample> = [],
+    /// How to use positive and negative examples to find the results
+    pub strategy: Option<RecommendStrategy>,
+    /// Look only for points which satisfies this conditions
+    pub filter: Option<Filter>,
+    /// Additional search params
+    pub params: Option<SearchParams>,
+    /// Max number of result to return
+    @blooddb.json.Read(alias: "top", min: "1")
+    pub limit: u64,
+    /// Offset of the first result to return.
+    /// May be used to paginate results.
+    /// Note: large offset values may cause performance issues.
+    pub offset: Option<u64>,
+    /// Select which payload to return with the response. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// Options for specifying which vectors to include into response. Default is false.
+    @blooddb.json.Read(alias: "with_vectors")
+    pub with_vector: Option<WithVector>,
+    /// Define a minimal score threshold for the result.
+    /// If defined, less similar results will not be returned.
+    /// Score of the returned result might be higher or smaller than the threshold depending on the
+    /// Distance function used. E.g. for cosine similarity only higher scores will be returned.
+    pub score_threshold: Option<f32>,
+    /// Define which vector to use for recommendation, if not specified - try to use default vector
+    pub using: Option<UsingVector>,
+    /// The location used to lookup vectors. If not specified - use current collection.
+    /// Note: the other collection should have the same vector size as the current collection
+    pub lookup_from: Option<LookupLocation>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true, own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct RecommendRequestBatch {
+    pub searches: Vec<RecommendRequest>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "recommend_group_request")
+pub struct RecommendGroupsRequest {
+    /// Look for vectors closest to those
+    @blooddb.json.Read(unchecked: true)
+    pub positive: Vec<RecommendExample> = [],
+    /// Try to avoid vectors like this
+    @blooddb.json.Read(unchecked: true)
+    pub negative: Vec<RecommendExample> = [],
+    /// How to use positive and negative examples to find the results
+    pub strategy: Option<RecommendStrategy>,
+    /// Look only for points which satisfies this conditions
+    pub filter: Option<Filter>,
+    /// Additional search params
+    pub params: Option<SearchParams>,
+    /// Select which payload to return with the response. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// Options for specifying which vectors to include into response. Default is false.
+    @blooddb.json.Read(alias: "with_vectors")
+    pub with_vector: Option<WithVector>,
+    /// Define a minimal score threshold for the result.
+    /// If defined, less similar results will not be returned.
+    /// Score of the returned result might be higher or smaller than the threshold depending on the
+    /// Distance function used. E.g. for cosine similarity only higher scores will be returned.
+    pub score_threshold: Option<f32>,
+    /// Define which vector to use for recommendation, if not specified - try to use default vector
+    pub using: Option<UsingVector>,
+    /// The location used to lookup vectors. If not specified - use current collection.
+    /// Note: the other collection should have the same vector size as the current collection
+    pub lookup_from: Option<LookupLocation>,
+    /// Payload field to group by, must be a string or number field.
+    /// If the field contains more than 1 value, all values will be used for grouping.
+    /// One point can be in multiple groups.
+    @blooddb.json.Read(within: "group_request")
+    pub group_by: Path,
+    /// Maximum amount of points to return per group
+    @blooddb.json.Read(within: "group_request")
+    pub group_size: u32,
+    /// Maximum amount of groups to return
+    @blooddb.json.Read(within: "group_request")
+    pub limit: u32,
+    /// Look for points in another collection using the group ids
+    @blooddb.json.Read(within: "group_request")
+    pub with_lookup: Option<WithLookupInterface>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true, own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ContextExamplePair {
+    pub positive: RecommendExample,
+    pub negative: RecommendExample,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "discover_request")
+pub struct DiscoverRequest {
+    /// Look for vectors closest to this.
+    ///
+    /// When using the target (with or without context), the integer part of the score represents
+    /// the rank with respect to the context, while the decimal part of the score relates to the
+    /// distance to the target.
+    pub target: Option<RecommendExample>,
+    /// Pairs of { positive, negative } examples to constrain the search.
+    ///
+    /// When using only the context (without a target), a special search - called context search -
+    /// is
+    /// performed where pairs of points are used to generate a loss that guides the search towards
+    /// the
+    /// zone where most positive examples overlap. This means that the score minimizes the scenario
+    /// of
+    /// finding a point closer to a negative than to a positive part of a pair.
+    ///
+    /// Since the score of a context relates to loss, the maximum score a point can get is 0.0,
+    /// and it becomes normal that many points can have a score of 0.0.
+    ///
+    /// For discovery search (when including a target), the context part of the score for each pair
+    /// is calculated +1 if the point is closer to a positive than to a negative part of a pair,
+    /// and -1 otherwise.
+    pub context: Option<Vec<ContextExamplePair>>,
+    /// Look only for points which satisfies this conditions
+    pub filter: Option<Filter>,
+    /// Additional search params
+    pub params: Option<SearchParams>,
+    /// Max number of result to return
+    @blooddb.json.Read(alias: "top", min: "1")
+    pub limit: u64,
+    /// Offset of the first result to return.
+    /// May be used to paginate results.
+    /// Note: large offset values may cause performance issues.
+    pub offset: Option<u64>,
+    /// Select which payload to return with the response. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// Options for specifying which vectors to include into response. Default is false.
+    pub with_vector: Option<WithVector>,
+    /// Define which vector to use for recommendation, if not specified - try to use default vector
+    pub using: Option<UsingVector>,
+    /// The location used to lookup vectors. If not specified - use current collection.
+    /// Note: the other collection should have the same vector size as the current collection
+    pub lookup_from: Option<LookupLocation>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true, own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DiscoverRequestBatch {
+    pub searches: Vec<DiscoverRequest>,
+}

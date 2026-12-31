@@ -1,0 +1,316 @@
+/// The checks of requests that take more than one field at a time.
+namespace blooddb.api
+
+/// How many numbers all vectors of a multivector can have together.
+const MOST_NUMBERS: u64 = 1048576
+/// How many examples can be given as feedback.
+const MOST_FEEDBACK: u64 = 100
+
+/// Adds a problem that has only a code and no text of its own.
+@cold
+priv fn add_code(mut found: blooddb.json.Problems, field: str, code: str) { found.add(field, "Validation error: $code [{}]") }
+
+priv fn is_finite(numbers: Vec<f32>) -> bool {
+    let sum: f32 = 0.0
+    // Anything times zero is zero, unless it is infinite or not a number.
+    for x in numbers { sum += x * 0.0 }
+    sum == 0.0
+}
+
+priv fn check_finite(numbers: Vec<f32>, mut found: blooddb.json.Problems) -> bool {
+    if is_finite(numbers) { return true }
+    found.add("vector", "vector values must be finite numbers within the f32 range")
+    false
+}
+
+priv fn check_dense(numbers: Vec<f32>, mut found: blooddb.json.Problems) -> bool {
+    if numbers.len() == 0 { found.add("vector", "dense vector must not be empty"); return false }
+    check_finite(numbers, mut found)
+}
+
+/// Checks the shape of a multivector.
+pub fn check_shape(rows: Vec<Vec<f32>>, mut found: blooddb.json.Problems) -> bool {
+    let size = 0u64
+    let is_hollow = false
+    for row in rows {
+        size += row.len()
+        if row.len() == 0 { is_hollow = true }
+    }
+    if rows.len() == 0 { found.add("data", "multi vector must not be empty"); return false }
+    if is_hollow { found.add("data", "all vectors must be non-empty"); return false }
+    if size >= MOST_NUMBERS { found.add("data", "Total size of all vectors ($size) must be less than $MOST_NUMBERS"); return false }
+    for row in rows {
+        if row.len() == rows[0].len() { continue }
+        found.add("data", "all vectors must have the same dimension, found vector with dimension ${row.len()}")
+        return false
+    }
+    true
+}
+
+priv fn check_multi(rows: Vec<Vec<f32>>, mut found: blooddb.json.Problems) -> bool {
+    if !check_shape(rows, mut found) { return false }
+    for row in rows { if !check_finite(row, mut found) { return false } }
+    true
+}
+
+/// Whether no number is in the list twice.
+priv fn is_unique(numbers: Vec<u32>) -> bool {
+    let is_rising = true
+    for i in 1..numbers.len() { if numbers[i] <= numbers[i - 1] { is_rising = false } }
+    if is_rising { return true }
+    let sorted = numbers.clone()
+    sorted.sort()
+    for i in 1..sorted.len() { if sorted[i] == sorted[i - 1] { return false } }
+    true
+}
+
+impl blooddb.json.Check for SparseVector {
+    fn check(x: SparseVector, mut found: blooddb.json.Problems) {
+        if x.indices.len() != x.values.len() { add_code(mut found, "values", "must be the same length as indices") }
+        if !is_unique(x.indices) { add_code(mut found, "indices", "must be unique") }
+    }
+}
+
+impl blooddb.json.Check for Vector {
+    fn check(x: Vector, mut found: blooddb.json.Problems) {
+        match x {
+            .Dense(v) => { let _ = check_dense(v, mut found) }
+            .Sparse(v) => {
+                let before = found.count()
+                blooddb.json.Check.check(v, mut found)
+                if found.count() == before { let _ = check_finite(v.values, mut found) }
+            }
+            .MultiDense(v) => { let _ = check_multi(v, mut found) }
+            .Document(_) | .Image(_) | .Object(_) => ()
+        }
+    }
+}
+
+impl blooddb.json.Check for VectorStruct {
+    fn check(x: VectorStruct, mut found: blooddb.json.Problems) {
+        match x {
+            .Single(v) => { let _ = check_dense(v, mut found) }
+            .MultiDense(v) => { let _ = check_multi(v, mut found) }
+            .Named(v) => blooddb.json.check_unnamed(v, mut found),
+            .Document(_) | .Image(_) | .Object(_) => ()
+        }
+    }
+}
+
+/// Whether there is no vector at all in it.
+pub fn VectorStruct.is_empty(x: VectorStruct) -> bool {
+    match x {
+        .Single(v) => v.len() == 0,
+        .MultiDense(v) => v.len() == 0,
+        .Named(v) => {
+            for (_, one) in v.items { if !one.is_empty() { return false } }
+            true
+        }
+        .Document(_) | .Image(_) | .Object(_) => false
+    }
+}
+
+pub fn Vector.is_empty(x: Vector) -> bool {
+    match x {
+        .Dense(v) => v.len() == 0,
+        .Sparse(v) => v.indices.len() == 0,
+        .MultiDense(v) => v.len() == 0,
+        .Document(_) | .Image(_) | .Object(_) => false
+    }
+}
+
+impl blooddb.json.Check for PointVectors {
+    fn check(x: PointVectors, mut found: blooddb.json.Problems) {
+        if x.vector.is_empty() { found.add("vector", "must specify vectors to update for point"); return }
+        blooddb.json.Check.check(x.vector, mut found)
+    }
+}
+
+impl blooddb.json.Check for BatchVectorStruct {
+    fn check(x: BatchVectorStruct, mut found: blooddb.json.Problems) {
+        match x {
+            .Single(all) => { for v in all { if !check_dense(v, mut found) { return } } }
+            .MultiDense(all) => { for v in all { if !check_multi(v, mut found) { return } } }
+            .Named(all) => check_columns(all, mut found),
+            .Document(_) | .Image(_) | .Object(_) => ()
+        }
+    }
+}
+
+/// Checks the vectors of a batch, which are in one list per name. The answer doesn't say which name.
+priv fn check_columns(all: blooddb.json.Named<Vec<Vector>>, mut found: blooddb.json.Problems) {
+    let bad: Vec<Vec<blooddb.json.Problem>> = []
+    for (_, column) in all.items {
+        for v in column {
+            let problems = blooddb.json.problems_of(v)
+            if problems.len() > 0 { bad.push(problems) }
+        }
+    }
+    blooddb.json.add_unnamed(bad, mut found)
+}
+
+/// How many vectors a batch has, for each of its names.
+priv fn batch_sizes(x: BatchVectorStruct) -> Vec<u64> {
+    match x {
+        .Single(all) => [all.len()],
+        .MultiDense(all) => [all.len()],
+        .Named(all) => {
+            let sizes: Vec<u64> = []
+            for (_, column) in all.items { sizes.push(column.len()) }
+            sizes
+        }
+        .Document(_) | .Image(_) | .Object(_) => [],
+    }
+}
+
+impl blooddb.json.Check for Batch {
+    fn check(x: Batch, mut found: blooddb.json.Problems) {
+        let before = found.count()
+        blooddb.json.Check.check(x.vectors, mut found)
+        if found.count() > before { return }
+        for n in batch_sizes(x.vectors) {
+            if n == x.ids.len() { continue }
+            found.add("batch", "number of ids and vectors must be equal (${x.ids.len()} != $n)")
+            return
+        }
+        if x.payloads is .Some(payloads) && payloads.len() != x.ids.len() {
+            found.add("batch", "number of ids and payloads must be equal (${x.ids.len()} != ${payloads.len()})")
+        }
+    }
+}
+
+impl blooddb.json.Check for VectorInput {
+    fn check(x: VectorInput, mut found: blooddb.json.Problems) {
+        match x {
+            .Id(_) | .DenseVector(_) => ()
+            .SparseVector(v) => blooddb.json.Check.check(v, mut found),
+            .MultiDenseVector(v) => { let _ = check_shape(v, mut found) }
+            .Document(v) => blooddb.json.Check.check(v, mut found),
+            .Image(v) => blooddb.json.Check.check(v, mut found),
+            .Object(v) => blooddb.json.Check.check(v, mut found),
+        }
+    }
+}
+
+/// Checks one value after the other, until one is wrong. The answer doesn't say which one.
+priv fn check_until_bad<T: blooddb.json.Check>(all: Vec<T>, mut found: blooddb.json.Problems) -> bool {
+    let before = found.count()
+    for x in all {
+        blooddb.json.Check.check(x, mut found)
+        if found.count() > before { return false }
+    }
+    true
+}
+
+priv fn is_missing(examples: Option<Vec<VectorInput>>) -> bool { if examples is .Some(all) { all.len() == 0 } else { true } }
+
+impl blooddb.json.Check for RecommendInput {
+    fn check(x: RecommendInput, mut found: blooddb.json.Problems) {
+        if is_missing(x.positive) && is_missing(x.negative) {
+            add_code(mut found, "positives, negatives", "At least one positive or negative vector/id must be provided")
+            return
+        }
+        let is_fine = if x.positive is .Some(all) { check_until_bad(all, mut found) } else { true }
+        if is_fine && x.negative is .Some(all) { let _ = check_until_bad(all, mut found) }
+    }
+}
+
+impl blooddb.json.Read for ContextInput {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> ContextInput fails { blooddb.json.Bad } {
+        let pairs: Option<Vec<ContextPair>> = match r.kind(src)? {
+            .Null => { let _ = r.is_null(src)?; .None }
+            .Object => .Some([blooddb.json.Read.read<ContextPair>(mut r, src)?]),
+            .List => .Some(blooddb.json.Read.read<Vec<ContextPair>>(mut r, src)?),
+            _ => fail r.wrong(src, "null, an array or a map")?,
+        }
+        ContextInput { pairs }
+    }
+    fn absent() -> Option<ContextInput> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<ContextInput> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for ContextInput {
+    fn write_to(x: ContextInput, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, x.pairs) }
+    fn is_nothing(_x: ContextInput) -> bool { false }
+}
+
+impl blooddb.json.Check for ContextInput {
+    fn check(x: ContextInput, mut found: blooddb.json.Problems) {
+        let before = found.count()
+        if x.pairs is .Some(all) {
+            for pair in all {
+                blooddb.json.Check.check(pair.positive, mut found)
+                if found.count() == before { blooddb.json.Check.check(pair.negative, mut found) }
+                if found.count() > before { return }
+            }
+        }
+    }
+}
+
+/// What a variable of a formula stands for.
+@derive(Eq, Show)
+pub enum Variable {
+    /// The score of the prefetch with this number.
+    Score(u64),
+    /// A value of the payload.
+    Payload(Path),
+}
+
+/// Reads the name of a variable, or says what is wrong with it.
+pub fn Variable.parse(name: str) -> Result<Variable, str> {
+    if !name.starts_with("$$") {
+        let path = Path.parse(name) ?? { return .Err("Invalid payload variable: $name") }
+        return .Ok(.Payload(path))
+    }
+    let path = Path.parse(name[1..]) ?? { return .Err("Invalid reserved variable: $name") }
+    if path.first != "score" { return .Err("Invalid reserved word: $name") }
+    if path.rest.len() == 0 { return .Ok(.Score(0)) }
+    if path.rest.len() == 1 && path.rest[0] is .Index(i) { return .Ok(.Score(i)) }
+    .Err("Invalid reserved variable: $name")
+}
+
+/// Whether a JSON value is a number.
+pub fn is_number(value: Json) -> bool { value.text[0] == '-' || (value.text[0] >= '0' && value.text[0] <= '9') }
+
+impl blooddb.json.Check for FormulaQuery {
+    fn check(x: FormulaQuery, mut found: blooddb.json.Problems) {
+        let before = found.count()
+        blooddb.json.Check.check(x.formula, mut found)
+        if found.count() > before { return }
+        for (name, value) in x.defaults.items {
+            match Variable.parse(name) {
+                .Err(why) => found.add("defaults", why),
+                .Ok(.Score(_)) => { if !is_number(value) { add_code(mut found, "defaults", "Score default must be a number") } }
+                .Ok(.Payload(_)) => ()
+            }
+        }
+    }
+}
+
+impl blooddb.json.CheckMore for FieldCondition {
+    fn check_more(x: FieldCondition, is_clean: bool, mut found: blooddb.json.Problems) {
+        let has_match = x.r#match is .Some(_) || x.range is .Some(_) || x.values_count is .Some(_) || x.is_empty is .Some(_) || x.is_null is .Some(_)
+        let has_place = x.geo_bounding_box is .Some(_) || x.geo_radius is .Some(_) || x.geo_polygon is .Some(_)
+        if is_clean && !has_match && !has_place { add_code(mut found, "__all__", "At least one field condition must be specified") }
+    }
+}
+
+impl blooddb.json.CheckMore for SliceCondition {
+    fn check_more(x: SliceCondition, is_clean: bool, mut found: blooddb.json.Problems) {
+        if is_clean && x.slice.index >= x.slice.total { add_code(mut found, "__all__", "Slice index must be less than the total number of slices") }
+    }
+}
+
+impl blooddb.json.CheckMore for SearchParams {
+    fn check_more(x: SearchParams, is_clean: bool, mut found: blooddb.json.Problems) {
+        if is_clean && x.exact && x.max_sparse_dims is .Some(_) { found.add("__all__", "`max_sparse_dims` cannot be used together with `exact`") }
+    }
+}
+
+impl blooddb.json.CheckMore for RelevanceFeedbackInput {
+    fn check_more(x: RelevanceFeedbackInput, is_clean: bool, mut found: blooddb.json.Problems) {
+        if !is_clean { return }
+        if x.feedback.len() == 0 { found.add("__all__", "feedback elements must be non-empty") }
+        if x.feedback.len() > MOST_FEEDBACK { found.add("__all__", "feedback elements must not exceed $MOST_FEEDBACK items") }
+    }
+}

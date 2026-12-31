@@ -1,0 +1,679 @@
+/// The configuration of collections.
+namespace blooddb.api
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum ShardingMethod {
+    Auto,
+    Custom,
+}
+
+/// Params of the payload storage
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct PayloadStorageParams {
+    /// Memory placement of the payload storage. Overrides the deprecated `on_disk_payload` flag
+    /// if both are set. `pinned` is not supported for payload storage.
+    /// Default: `cold` (`cached` if `on_disk_payload` is set to false).
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+}
+
+/// Params of the point id tracker
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct IdTrackerParams {
+    /// Memory placement of the point id mapping in indexed segments: `cold` keeps it on disk and
+    /// reads it on demand, `cached` keeps it on disk but primes the page cache with it on load,
+    /// `pinned` keeps it in RAM.
+    /// Default: `pinned`.
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+}
+
+/// How a search that rescores quantized results with the original vectors splits the rescoring
+/// work across the segments of a shard.
+///
+/// Transitional setting: it lets existing collections keep their search results while new
+/// collections use `by_shard`. It is expected to be deprecated in a future release.
+///
+/// * `auto` - Not chosen by the user: the strategy recommended by this Qdrant version.
+/// `by_shard`, except that a segment whose original vectors are kept in RAM (not `memory:
+/// cold`) rescores by itself its probabilistic share of `oversampling * limit`, when the search
+/// is sampled over several segments. Default for new collections. Not shown in collection info.
+///
+/// * `by_segment` - Each segment returns up to `limit` points, raised to `hnsw_ef`, and
+/// rescores `oversampling` times that many candidates. A shard with many segments reads many
+/// more original vectors than `oversampling * limit`. Collections created before this setting
+/// existed use it.
+///
+/// * `by_shard` - `oversampling` applies to the shard: segments return their best candidates by
+/// quantized score, the shard keeps the best `oversampling * limit` of them and rescores only
+/// those with the original vectors.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum RescoringStrategy {
+    Auto,
+    BySegment,
+    ByShard,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct WalConfigDiff {
+    /// Size of a single WAL segment in MB
+    @blooddb.json.Read(min: "1")
+    pub wal_capacity_mb: Option<u64>,
+    /// Number of WAL segments to create ahead of actually used ones
+    pub wal_segments_ahead: Option<u64>,
+    /// Number of closed WAL segments to retain
+    pub wal_retain_closed: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct WalConfig {
+    /// Size of a single WAL segment in MB
+    @blooddb.json.Read(min: "1")
+    pub wal_capacity_mb: u64,
+    /// Number of WAL segments to create ahead of actually used ones
+    pub wal_segments_ahead: u64,
+    /// Number of closed WAL segments to keep
+    @blooddb.json.Read(min: "1")
+    pub wal_retain_closed: u64 = 1,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum MaxOptimizationThreadsSetting {
+    Auto,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum MaxOptimizationThreads {
+    Setting(MaxOptimizationThreadsSetting),
+    Threads(u64),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct OptimizersConfigDiff {
+    /// The minimal fraction of deleted vectors in a segment, required to perform segment
+    /// optimization
+    @blooddb.json.Read(min: "0.0", max: "1.0")
+    pub deleted_threshold: Option<f64>,
+    /// The minimal number of vectors in a segment, required to perform segment optimization
+    @blooddb.json.Read(min: "100")
+    pub vacuum_min_vector_number: Option<u64>,
+    /// Target amount of segments optimizer will try to keep.
+    /// Real amount of segments may vary depending on multiple parameters:
+    /// - Amount of stored points
+    /// - Current write RPS
+    ///
+    /// It is recommended to select default number of segments as a factor of the number of search
+    /// threads,
+    /// so that each segment would be handled evenly by one of the threads
+    /// If `default_segment_number = 0`, will be automatically selected by the number of available
+    /// CPUs
+    pub default_segment_number: Option<u64>,
+    /// Do not create segments larger than this size (in kilobytes).
+    /// Large segments might require disproportionately long indexation times,
+    /// therefore it makes sense to limit the size of segments.
+    ///
+    /// If indexation speed have more priority for your - make this parameter lower.
+    /// If search speed is more important - make this parameter higher.
+    /// Note: 1Kb = 1 vector of size 256
+    @blooddb.json.Read(alias: "max_segment_size_kb", min: "1")
+    pub max_segment_size: Option<u64>,
+    /// Maximum size (in kilobytes) of vectors to store in-memory per segment.
+    /// Segments larger than this threshold will be stored as read-only memmapped file.
+    ///
+    /// Memmap storage is disabled by default, to enable it, set this threshold to a reasonable
+    /// value.
+    ///
+    /// To disable memmap storage, set this to `0`.
+    ///
+    /// Note: 1Kb = 1 vector of size 256
+    ///
+    /// Deprecated since Qdrant 1.15.0
+    @blooddb.json.Read(alias: "memmap_threshold_kb")
+    pub memmap_threshold: Option<u64>,
+    /// Maximum size (in kilobytes) of vectors allowed for plain index, exceeding this threshold
+    /// will enable vector indexing
+    ///
+    /// Default value is 20,000, based on
+    /// <https://github.com/google-research/google-research/blob/master/scann/docs/algorithms.md>.
+    ///
+    /// To disable vector indexing, set to `0`.
+    ///
+    /// Note: 1kB = 1 vector of size 256.
+    @blooddb.json.Read(alias: "indexing_threshold_kb")
+    pub indexing_threshold: Option<u64>,
+    /// Minimum interval between forced flushes.
+    @blooddb.json.Read(is: "u64")
+    pub flush_interval_sec: Option<u64>,
+    /// Max number of threads (jobs) for running optimizations per shard.
+    /// Note: each optimization job will also use `max_indexing_threads` threads by itself for index
+    /// building.
+    /// If "auto" - have no limit and choose dynamically to saturate CPU.
+    /// If 0 - no optimization threads, optimizations will be disabled.
+    pub max_optimization_threads: Option<MaxOptimizationThreads>,
+    /// If enabled, the service will try to prevent the creation of large unoptimized segments.
+    /// When enabled, new points written to segments larger than the indexing threshold are stored
+    /// as "deferred points": they are persisted in the WAL and segments, but excluded from
+    /// read/search results until the corresponding segments are optimized (e.g. indexed,
+    /// quantized, or moved to mmap storage).
+    /// Update requests with `wait=true` will only return after the deferred points become visible,
+    /// which may significantly increase the perceived latency between submitting an update and its
+    /// completion. Update requests with `wait=false` are not affected.
+    /// Default is disabled.
+    pub prevent_unoptimized: Option<bool>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct OptimizersConfig {
+    /// The minimal fraction of deleted vectors in a segment, required to perform segment
+    /// optimization
+    @blooddb.json.Read(min: "0.0", max: "1.0")
+    pub deleted_threshold: f64 = 0.2,
+    /// The minimal number of vectors in a segment, required to perform segment optimization
+    @blooddb.json.Read(min: "100")
+    pub vacuum_min_vector_number: u64 = 1000,
+    /// Target amount of segments optimizer will try to keep.
+    /// Real amount of segments may vary depending on multiple parameters:
+    /// - Amount of stored points
+    /// - Current write RPS
+    ///
+    /// It is recommended to select default number of segments as a factor of the number of search
+    /// threads,
+    /// so that each segment would be handled evenly by one of the threads.
+    /// If `default_segment_number = 0`, will be automatically selected by the number of available
+    /// CPUs.
+    pub default_segment_number: u64,
+    /// Do not create segments larger than this size (in kilobytes).
+    /// Large segments might require disproportionately long indexation times,
+    /// therefore it makes sense to limit the size of segments.
+    ///
+    /// If indexing speed is more important - make this parameter lower.
+    /// If search speed is more important - make this parameter higher.
+    /// Note: 1Kb = 1 vector of size 256
+    /// If not set, will be automatically selected considering the number of available CPUs.
+    @blooddb.json.Read(alias: "max_segment_size_kb", min: "1")
+    pub max_segment_size: Option<u64>,
+    /// Maximum size (in kilobytes) of vectors to store in-memory per segment.
+    /// Segments larger than this threshold will be stored as read-only memmapped file.
+    ///
+    /// Memmap storage is disabled by default, to enable it, set this threshold to a reasonable
+    /// value.
+    ///
+    /// To disable memmap storage, set this to `0`. Internally it will use the largest threshold
+    /// possible.
+    ///
+    /// Note: 1Kb = 1 vector of size 256
+    @blooddb.json.Read(alias: "memmap_threshold_kb")
+    pub memmap_threshold: Option<u64>,
+    /// Maximum size (in kilobytes) of vectors allowed for plain index, exceeding this threshold
+    /// will enable vector indexing
+    ///
+    /// Default value is 10,000, based on experiments and observations.
+    ///
+    /// To disable vector indexing, set to `0`.
+    ///
+    /// Note: 1kB = 1 vector of size 256.
+    @blooddb.json.Read(alias: "indexing_threshold_kb")
+    pub indexing_threshold: Option<u64>,
+    /// Minimum interval between forced flushes.
+    @blooddb.json.Read(is: "u64")
+    pub flush_interval_sec: u64,
+    /// Max number of threads (jobs) for running optimizations per shard.
+    /// Note: each optimization job will also use `max_indexing_threads` threads by itself for index
+    /// building.
+    /// If null - have no limit and choose dynamically to saturate CPU.
+    /// If 0 - no optimization threads, optimizations will be disabled.
+    pub max_optimization_threads: Option<u64>,
+    /// If enabled, the service will try to prevent the creation of large unoptimized segments.
+    /// When enabled, new points written to segments larger than the indexing threshold are stored
+    /// as "deferred points": they are persisted in the WAL and segments, but excluded from
+    /// read/search results until the corresponding segments are optimized (e.g. indexed,
+    /// quantized, or moved to mmap storage).
+    /// Update requests with `wait=true` will only return after the deferred points become visible,
+    /// which may significantly increase the perceived latency between submitting an update and its
+    /// completion. Update requests with `wait=false` are not affected.
+    /// Default is disabled.
+    pub prevent_unoptimized: Option<bool>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct StrictModeMultivector {
+    /// Max number of vectors in a multivector
+    @blooddb.json.Read(omit: true, min: "1")
+    pub max_vectors: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct StrictModeSparse {
+    /// Max length of sparse vector
+    @blooddb.json.Read(omit: true, min: "1")
+    pub max_length: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct StrictModeConfig {
+    /// Whether strict mode is enabled for a collection or not.
+    @blooddb.json.Read(omit: true)
+    pub enabled: Option<bool>,
+    /// Max allowed `limit` parameter for all APIs that don't have their own max limit.
+    @blooddb.json.Read(omit: true, min: "1")
+    pub max_query_limit: Option<u64>,
+    /// Max allowed `timeout` parameter.
+    @blooddb.json.Read(omit: true, min: "1")
+    pub max_timeout: Option<u64>,
+    /// Allow usage of unindexed fields in retrieval based (e.g. search) filters.
+    @blooddb.json.Read(omit: true)
+    pub unindexed_filtering_retrieve: Option<bool>,
+    /// Allow usage of unindexed fields in filtered updates (e.g. delete by payload).
+    @blooddb.json.Read(omit: true)
+    pub unindexed_filtering_update: Option<bool>,
+    /// Require filter-based reads (e.g. search, scroll, count, facet) to restrict results to
+    /// tenants. Applies only when the collection has a payload index with `is_tenant: true`:
+    /// the top-level `must` of the request filter must then contain a `match` (`value` or `any`)
+    /// condition on one of the tenant keys. Reads by point id are not affected.
+    @blooddb.json.Read(omit: true)
+    pub require_tenant_filter: Option<bool>,
+    /// Max HNSW ef value allowed in search parameters.
+    @blooddb.json.Read(omit: true)
+    pub search_max_hnsw_ef: Option<u64>,
+    /// Whether exact search is allowed.
+    @blooddb.json.Read(omit: true)
+    pub search_allow_exact: Option<bool>,
+    /// Max oversampling value allowed in search.
+    @blooddb.json.Read(omit: true)
+    pub search_max_oversampling: Option<f64>,
+    /// Max batchsize when upserting
+    @blooddb.json.Read(omit: true)
+    pub upsert_max_batchsize: Option<u64>,
+    /// Max batchsize when searching
+    @blooddb.json.Read(omit: true)
+    pub search_max_batchsize: Option<u64>,
+    /// Max size of a collections vector storage in bytes, ignoring replicas.
+    @blooddb.json.Read(omit: true)
+    pub max_collection_vector_size_bytes: Option<u64>,
+    /// Max number of read operations per minute per replica
+    @blooddb.json.Read(omit: true, min: "1")
+    pub read_rate_limit: Option<u64>,
+    /// Max number of write operations per minute per replica
+    @blooddb.json.Read(omit: true, min: "1")
+    pub write_rate_limit: Option<u64>,
+    /// Max size of a collections payload storage in bytes
+    @blooddb.json.Read(omit: true)
+    pub max_collection_payload_size_bytes: Option<u64>,
+    /// Max number of points estimated in a collection
+    @blooddb.json.Read(omit: true, min: "1")
+    pub max_points_count: Option<u64>,
+    /// Max conditions a filter can have.
+    @blooddb.json.Read(omit: true)
+    pub filter_max_conditions: Option<u64>,
+    /// Max size of a condition, eg. items in `MatchAny`.
+    @blooddb.json.Read(omit: true)
+    pub condition_max_size: Option<u64>,
+    /// Multivector strict mode configuration
+    @blooddb.json.Read(omit: true, path: "multivector_config.config")
+    pub multivector_config: Option<blooddb.json.Named<StrictModeMultivector>>,
+    /// Sparse vector strict mode configuration
+    @blooddb.json.Read(omit: true, path: "sparse_config.config")
+    pub sparse_config: Option<blooddb.json.Named<StrictModeSparse>>,
+    /// Max number of payload indexes in a collection
+    @blooddb.json.Read(omit: true, min: "0")
+    pub max_payload_index_count: Option<u64>,
+    /// Deprecated: use the node-wide quota config (`PUT /quotas`) instead, which
+    /// caps the same resource for every collection. Scheduled for removal in
+    /// 1.21.
+    ///
+    /// Reject memory-consuming update operations (e.g. upsert, set payload)
+    /// when the process resident memory exceeds this percentage of total system
+    /// memory (or cgroup limit). Value in [1, 100]. Memory is a node-wide
+    /// resource, so this only tightens the quota for one collection; it cannot
+    /// lift it. Delete operations are not affected, so callers can still free
+    /// memory.
+    @blooddb.json.Read(omit: true, min: "1", max: "100")
+    pub max_resident_memory_percent: Option<u8>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct StrictModeMultivectorOutput {
+    /// Max number of vectors in a multivector
+    @blooddb.json.Read(omit: true)
+    pub max_vectors: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct StrictModeSparseOutput {
+    /// Max length of sparse vector
+    @blooddb.json.Read(omit: true)
+    pub max_length: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct StrictModeConfigOutput {
+    /// Whether strict mode is enabled for a collection or not.
+    @blooddb.json.Read(omit: true)
+    pub enabled: Option<bool>,
+    /// Max allowed `limit` parameter for all APIs that don't have their own max limit.
+    @blooddb.json.Read(omit: true)
+    pub max_query_limit: Option<u64>,
+    /// Max allowed `timeout` parameter.
+    @blooddb.json.Read(omit: true)
+    pub max_timeout: Option<u64>,
+    /// Allow usage of unindexed fields in retrieval based (e.g. search) filters.
+    @blooddb.json.Read(omit: true)
+    pub unindexed_filtering_retrieve: Option<bool>,
+    /// Allow usage of unindexed fields in filtered updates (e.g. delete by payload).
+    @blooddb.json.Read(omit: true)
+    pub unindexed_filtering_update: Option<bool>,
+    /// Require filter-based reads (e.g. search, scroll, count, facet) to restrict results to
+    /// tenants. Applies only when the collection has a payload index with `is_tenant: true`:
+    /// the top-level `must` of the request filter must then contain a `match` (`value` or `any`)
+    /// condition on one of the tenant keys. Reads by point id are not affected.
+    @blooddb.json.Read(omit: true)
+    pub require_tenant_filter: Option<bool>,
+    /// Max HNSW value allowed in search parameters.
+    @blooddb.json.Read(omit: true)
+    pub search_max_hnsw_ef: Option<u64>,
+    /// Whether exact search is allowed or not.
+    @blooddb.json.Read(omit: true)
+    pub search_allow_exact: Option<bool>,
+    /// Max oversampling value allowed in search.
+    @blooddb.json.Read(omit: true)
+    pub search_max_oversampling: Option<f64>,
+    /// Max batchsize when upserting
+    @blooddb.json.Read(omit: true)
+    pub upsert_max_batchsize: Option<u64>,
+    /// Max batchsize when searching
+    @blooddb.json.Read(omit: true)
+    pub search_max_batchsize: Option<u64>,
+    /// Max size of a collections vector storage in bytes, ignoring replicas.
+    @blooddb.json.Read(omit: true)
+    pub max_collection_vector_size_bytes: Option<u64>,
+    /// Max number of read operations per minute per replica
+    @blooddb.json.Read(omit: true)
+    pub read_rate_limit: Option<u64>,
+    /// Max number of write operations per minute per replica
+    @blooddb.json.Read(omit: true)
+    pub write_rate_limit: Option<u64>,
+    /// Max size of a collections payload storage in bytes
+    @blooddb.json.Read(omit: true)
+    pub max_collection_payload_size_bytes: Option<u64>,
+    /// Max number of points estimated in a collection
+    @blooddb.json.Read(omit: true)
+    pub max_points_count: Option<u64>,
+    /// Max conditions a filter can have.
+    @blooddb.json.Read(omit: true)
+    pub filter_max_conditions: Option<u64>,
+    /// Max size of a condition, eg. items in `MatchAny`.
+    @blooddb.json.Read(omit: true)
+    pub condition_max_size: Option<u64>,
+    /// Multivector configuration
+    @blooddb.json.Read(omit: true)
+    pub multivector_config: Option<blooddb.json.Named<StrictModeMultivectorOutput>>,
+    /// Sparse vector configuration
+    @blooddb.json.Read(omit: true)
+    pub sparse_config: Option<blooddb.json.Named<StrictModeSparseOutput>>,
+    /// Max number of payload indexes in a collection
+    @blooddb.json.Read(omit: true)
+    pub max_payload_index_count: Option<u64>,
+    /// Deprecated: use the node-wide quota config instead. Reject memory-consuming update
+    /// operations when resident memory exceeds this percentage of total RAM (1-100)
+    @blooddb.json.Read(omit: true)
+    pub max_resident_memory_percent: Option<u8>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CollectionParams {
+    /// Configuration of the vector storage
+    pub vectors: VectorsConfig = .Multi(blooddb.json.Named.none()),
+    /// Number of shards the collection has
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub shard_number: u32 = 1,
+    /// Sharding method
+    /// Default is Auto - points are distributed across all available shards
+    /// Custom - points are distributed across shards according to shard key
+    @blooddb.json.Read(omit: true)
+    pub sharding_method: Option<ShardingMethod>,
+    /// Number of replicas for each shard
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub replication_factor: u32 = 1,
+    /// Defines how many replicas should apply the operation for us to consider it successful.
+    /// Increasing this number will make the collection more resilient to inconsistencies, but will
+    /// also make it fail if not enough replicas are available.
+    /// Does not have any performance impact.
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub write_consistency_factor: u32 = 1,
+    /// Defines how many additional replicas should be processing read request at the same time.
+    /// Default value is Auto, which means that fan-out will be determined automatically based on
+    /// the busyness of the local replica.
+    /// Having more than 0 might be useful to smooth latency spikes of individual nodes.
+    @blooddb.json.Read(omit: true)
+    pub read_fan_out_factor: Option<u32>,
+    /// Define number of milliseconds to wait before attempting to read from another replica.
+    /// This setting can help to reduce latency spikes in case of occasional slow replicas.
+    /// Default is 0, which means delayed fan out request is disabled.
+    @blooddb.json.Read(omit: true, is: "u64")
+    pub read_fan_out_delay_ms: Option<u64>,
+    /// Deprecated: use `payload.memory` instead.
+    /// If true - point's payload will not be stored in memory.
+    /// It will be read from the disk every time it is requested.
+    /// This setting saves RAM by (slightly) increasing the response time.
+    /// Note: those payload values that are involved in filtering and are indexed - remain in RAM.
+    ///
+    /// Default: true
+    pub on_disk_payload: Option<bool> = .Some(true),
+    /// Configuration of the payload storage
+    @blooddb.json.Read(omit: true)
+    pub payload: Option<PayloadStorageParams>,
+    /// Configuration of the point id tracker
+    @blooddb.json.Read(omit: true)
+    pub id_tracker: Option<IdTrackerParams>,
+    /// Configuration of the sparse vector storage
+    @blooddb.json.Read(omit: true)
+    pub sparse_vectors: Option<blooddb.json.Named<SparseVectorParams>>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CollectionParamsDiff {
+    /// Number of replicas for each shard
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub replication_factor: Option<u32>,
+    /// Minimal number successful responses from replicas to consider operation successful
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub write_consistency_factor: Option<u32>,
+    /// Fan-out every read request to these many additional remote nodes (and return first available
+    /// response)
+    pub read_fan_out_factor: Option<u32>,
+    /// Delay in milliseconds before sending read requests to remote nodes
+    @blooddb.json.Read(is: "u64")
+    pub read_fan_out_delay_ms: Option<u64>,
+    /// Deprecated: use `payload.memory` instead.
+    /// If true - point's payload will not be stored in memory.
+    /// It will be read from the disk every time it is requested.
+    /// This setting saves RAM by (slightly) increasing the response time.
+    /// Note: those payload values that are involved in filtering and are indexed - remain in RAM.
+    pub on_disk_payload: Option<bool>,
+    /// Update params of the payload storage. If none - it is left unchanged.
+    @blooddb.json.Read(omit: true)
+    pub payload: Option<PayloadStorageParams>,
+    /// Update params of the point id tracker. If none - it is left unchanged.
+    @blooddb.json.Read(omit: true)
+    pub id_tracker: Option<IdTrackerParams>,
+}
+
+/// Operation for creating new collection and (optionally) specify index params
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CreateCollection {
+    /// Vector data config.
+    /// It is possible to provide one config for single vector mode and list of configs for multiple
+    /// vectors mode.
+    pub vectors: VectorsConfig = .Multi(blooddb.json.Named.none()),
+    /// For auto sharding:
+    /// Number of shards in collection.
+    /// - If not specified, selected automatically
+    /// - Minimum is 1
+    ///
+    /// For custom sharding:
+    /// Number of shards in collection per shard group.
+    /// - Default is 1, meaning that each shard key will be mapped to a single shard
+    /// - Minimum is 1
+    @blooddb.json.Read(min: "1")
+    pub shard_number: Option<u32>,
+    /// Sharding method
+    /// Default is Auto - points are distributed across all available shards
+    /// Custom - points are distributed across shards according to shard key
+    pub sharding_method: Option<ShardingMethod>,
+    /// Number of shards replicas.
+    /// Default is 1
+    /// Minimum is 1
+    @blooddb.json.Read(min: "1")
+    pub replication_factor: Option<u32>,
+    /// Defines how many replicas should apply the operation for us to consider it successful.
+    /// Increasing this number will make the collection more resilient to inconsistencies, but will
+    /// also make it fail if not enough replicas are available.
+    /// Does not have any performance impact.
+    @blooddb.json.Read(min: "1")
+    pub write_consistency_factor: Option<u32>,
+    /// Deprecated: use `payload.memory` instead.
+    /// If true - point's payload will not be stored in memory.
+    /// It will be read from the disk every time it is requested.
+    /// This setting saves RAM by (slightly) increasing the response time.
+    /// Note: those payload values that are involved in filtering and are indexed - remain in RAM.
+    ///
+    /// Default: true
+    pub on_disk_payload: Option<bool>,
+    /// Configuration of the payload storage
+    pub payload: Option<PayloadStorageParams>,
+    /// Configuration of the point id tracker
+    pub id_tracker: Option<IdTrackerParams>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Default: `auto`, the strategy recommended by this version (`by_shard`).
+    @blooddb.json.Read(omit: true)
+    pub rescoring_strategy: Option<RescoringStrategy>,
+    /// Custom params for HNSW index. If none - values from service configuration file are used.
+    pub hnsw_config: Option<HnswConfigDiff>,
+    /// Custom params for WAL. If none - values from service configuration file are used.
+    pub wal_config: Option<WalConfigDiff>,
+    /// Custom params for Optimizers.  If none - values from service configuration file are used.
+    @blooddb.json.Read(alias: "optimizer_config")
+    pub optimizers_config: Option<OptimizersConfigDiff>,
+    /// Quantization parameters. If none - quantization is disabled.
+    @blooddb.json.Read(alias: "quantization")
+    pub quantization_config: Option<QuantizationConfig>,
+    /// Sparse vector data config.
+    pub sparse_vectors: Option<blooddb.json.Named<SparseVectorParams>>,
+    /// Strict-mode config.
+    pub strict_mode_config: Option<StrictModeConfig>,
+    pub uuid: Option<str>,
+    /// Arbitrary JSON metadata for the collection
+    /// This can be used to store application-specific information
+    /// such as creation time, migration data, inference model info, etc.
+    @blooddb.json.Read(omit: true)
+    pub metadata: Option<Payload>,
+    @blooddb.json.Read(omit: true)
+    pub created_at: Option<Moment>,
+}
+
+/// Operation for updating parameters of the existing collection
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct UpdateCollection {
+    /// Map of vector data parameters to update for each named vector.
+    /// To update parameters in a collection having a single unnamed vector, use an empty string as
+    /// name.
+    pub vectors: Option<VectorsConfigDiff>,
+    /// Custom params for Optimizers.  If none - it is left unchanged.
+    /// This operation is blocking, it will only proceed once all current optimizations are complete
+    @blooddb.json.Read(alias: "optimizer_config")
+    pub optimizers_config: Option<OptimizersConfigDiff>,
+    /// Collection base params. If none - it is left unchanged.
+    pub params: Option<CollectionParamsDiff>,
+    /// HNSW parameters to update for the collection index. If none - it is left unchanged.
+    pub hnsw_config: Option<HnswConfigDiff>,
+    /// Quantization parameters to update. If none - it is left unchanged.
+    @blooddb.json.Read(alias: "quantization")
+    pub quantization_config: Option<QuantizationConfigDiff>,
+    /// Map of sparse vector data parameters to update for each sparse vector.
+    pub sparse_vectors: Option<blooddb.json.Named<SparseVectorParams>>,
+    pub strict_mode_config: Option<StrictModeConfig>,
+    /// Metadata to update for the collection. If provided, this will merge with existing metadata.
+    /// Individual keys can be removed by setting their value to `null`.
+    @blooddb.json.Read(omit: true)
+    pub metadata: Option<Payload>,
+    /// How a search that rescores quantized results splits the rescoring across segments.
+    /// Takes effect on the next search; nothing is rebuilt. `auto` returns to the strategy
+    /// recommended by this version. If none - it is left unchanged.
+    @blooddb.json.Read(omit: true)
+    pub rescoring_strategy: Option<RescoringStrategy>,
+}
+
+/// Configuration for creating a new dense named vector.
+///
+/// Only includes properties that define the vector space and cannot be changed
+/// after creation. Storage type, index type, and quantization are inferred.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DenseVectorConfig {
+    /// Dimensionality of the vectors
+    @blooddb.json.Read(min: "1", max: "65536")
+    pub size: u64,
+    /// Distance function used for measuring distance between vectors
+    pub distance: Distance,
+    /// Configuration for multi-vector points (e.g., ColBERT)
+    @blooddb.json.Read(omit: true)
+    pub multivector_config: Option<MultiVectorConfig>,
+    /// Element storage type (Float32, Float16, Uint8, Turbo4, Turbo8, Turbo16)
+    @blooddb.json.Read(omit: true)
+    pub datatype: Option<Datatype>,
+}
+
+/// Wrapper for dense vector creation config.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DenseVectorNameConfig {
+    /// Dense vector parameters
+    pub dense: DenseVectorConfig,
+}
+
+/// Configuration for creating a new sparse named vector.
+///
+/// Only includes properties that define the vector space and cannot be changed
+/// after creation.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct SparseVectorConfig {
+    /// Value modifier for sparse vectors (e.g., IDF)
+    @blooddb.json.Read(omit: true)
+    pub modifier: Option<Modifier>,
+    /// Datatype used to store weights in the index
+    @blooddb.json.Read(omit: true)
+    pub datatype: Option<Datatype>,
+}
+
+/// Wrapper for sparse vector creation config.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct SparseVectorNameConfig {
+    /// Sparse vector parameters
+    pub sparse: SparseVectorConfig,
+}
+
+/// Configuration for creating a new named vector.
+///
+/// Contains only the immutable properties that define a vector space.
+/// Storage type, index, and quantization are determined automatically
+/// based on the segment type and can be configured separately later.
+///
+/// Example JSON for a dense vector:
+/// ```json
+/// { "dense": { "size": 768, "distance": "Cosine" } }
+/// ```
+///
+/// Example JSON for a sparse vector:
+/// ```json
+/// { "sparse": { "modifier": "Idf" } }
+/// ```
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum VectorNameConfig {
+    Dense(DenseVectorNameConfig),
+    Sparse(SparseVectorNameConfig),
+}

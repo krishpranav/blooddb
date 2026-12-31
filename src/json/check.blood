@@ -18,6 +18,12 @@ pub trait Check {
     fn check(x: Self, mut found: Problems)
 }
 
+/// What a type checks beyond the limits of its fields, if it has `more`.
+pub trait CheckMore {
+    /// `is_clean` says whether nothing was wrong with the fields.
+    fn check_more(x: Self, is_clean: bool, mut found: Problems)
+}
+
 pub fn no_problems() -> Problems { Problems { path: std.bytes.Bytes.new(), items: [] } }
 
 /// Everything that is wrong with `x`.
@@ -48,11 +54,14 @@ pub fn Problems.enter(mut p: Problems, name: str) -> u64 {
 
 pub fn Problems.leave(mut p: Problems, before: u64) { p.path.truncate(before) }
 
-/// Whether nothing was found since there were `before` problems.
-pub fn Problems.is_clean_since(p: Problems, before: u64) -> bool { p.items.len() == before }
+/// How many problems there are.
+pub fn Problems.count(p: Problems) -> u64 { p.items.len() }
 
 /// Checks a value where it is. For derived code, which can't call a trait directly.
 pub fn check_value<T: Check>(x: T, mut found: Problems) { Check.check(x, mut found) }
+
+/// Calls [[CheckMore]] for a value whose fields were checked when there were `before` problems.
+pub fn check_rest<T: CheckMore>(x: T, before: u64, mut found: Problems) { CheckMore.check_more(x, found.count() == before, mut found) }
 
 /// Checks the value of the field `name`.
 pub fn check_inside<T: Check>(x: T, name: str, mut found: Problems) {
@@ -78,6 +87,19 @@ impl<T: Check> Check for Vec<T> {
     }
 }
 
+impl<T: Check> Check for Named<T> {
+    fn check(x: Named<T>, mut found: Problems) {
+        let before = found.path.len()
+        for i in 0..x.items.len() {
+            found.path.push_byte('[')
+            found.path.push_u64(i)
+            found.path.push_byte(']')
+            Check.check(x.items[i].1, mut found)
+            found.leave(before)
+        }
+    }
+}
+
 /// Checks a list or a map the way Qdrant checks its maps: without saying which value is wrong.
 pub fn check_unnamed<T: Check>(values: Named<T>, mut found: Problems) {
     let bad: Vec<Vec<Problem>> = []
@@ -85,6 +107,11 @@ pub fn check_unnamed<T: Check>(values: Named<T>, mut found: Problems) {
         let problems = problems_of(values.items[i].1)
         if problems.len() > 0 { bad.push(problems) }
     }
+    add_unnamed(bad, mut found)
+}
+
+/// Adds the problems of several values without saying which ones they are.
+pub fn add_unnamed(bad: Vec<Vec<Problem>>, mut found: Problems) {
     for i in 0..bad.len() {
         let before = found.enter(if bad.len() == 1 { "?" } else { "?[$i]" })
         for p in bad[i] { found.add(p.field, p.why) }
@@ -104,6 +131,10 @@ priv fn is_outside(x: f64, min: str, max: str) -> bool {
 
 impl Ranged for u64 {
     fn outside(x: u64, min: str, max: str) -> Option<str> { if is_outside(x.to_f64(), min, max) { .Some("$x") } else { .None } }
+}
+
+impl Ranged for u8 {
+    fn outside(x: u8, min: str, max: str) -> Option<str> { if is_outside(x.to_f64(), min, max) { .Some("$x") } else { .None } }
 }
 
 impl Ranged for u32 {

@@ -39,6 +39,24 @@ struct Inner { limit: usize, name: Option<String>, small: Option<Small> }
 #[derive(Deserialize, Serialize, Debug)]
 struct Flat { #[serde(flatten)] internal: Inner, shard_key: Option<u32> }
 
+#[derive(Deserialize)]
+struct SpanText { a: usize, b: Option<usize> }
+
+/// A value whose fields can contradict each other.
+#[derive(Deserialize, Serialize, Debug)]
+#[serde(try_from = "SpanText")]
+struct Span { a: usize, b: Option<usize> }
+
+impl TryFrom<SpanText> for Span {
+    type Error = String;
+    fn try_from(s: SpanText) -> Result<Span, String> {
+        if s.b.is_some_and(|b| s.a > b) { Err(format!("{} is after {}", s.a, s.b.unwrap())) } else { Ok(Span { a: s.a, b: s.b }) }
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug)]
+struct Spans { names: Vec<Span>, small: Option<Vec<Vec<Span>>>, either: Option<Span> }
+
 fn say<'a, T: Deserialize<'a> + Serialize>(text: &'a str) -> String {
     match serde_json::from_str::<T>(text) {
         Ok(x) => format!("ok {}", serde_json::to_string(&x).unwrap()),
@@ -83,6 +101,8 @@ fn main() {
             "Big" => say::<Big>(&text),
             "Strict" => say::<Strict>(&text),
             "Either" => say::<Either>(&text),
+            "Spans" => say::<Spans>(&text),
+            "Span" => say::<Span>(&text),
             "Flat" => say::<Flat>(&text),
             "Date" => date(&text),
             "Id" => id(&text),

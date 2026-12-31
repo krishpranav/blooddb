@@ -67,3 +67,55 @@ test "maps don't say which value is wrong" {
     check_unnamed(two, mut both)
     assert list_problems(both.items) == "?[0].limit: value 0 invalid, must be 1 or larger; ?[1].count: must be greater than 0"
 }
+
+/// Names that are words of the language, as Qdrant's fields sometimes are.
+@derive(Read, Write, Check, Show)
+@Read(more: true)
+struct Raw {
+    r#match: Option<u64>,
+    r#type: Option<str>,
+    @Read(needed: true) must_be_there: Option<u64>,
+    @Read(unchecked: true) free: Option<Limits>,
+    @Read(needed: true, one_or_many: true) many: Option<Vec<u64>>,
+}
+
+impl CheckMore for Raw {
+    fn check_more(x: Raw, is_clean: bool, mut found: Problems) {
+        if is_clean && x.r#match is .None { found.add("__all__", "needs a match") }
+    }
+}
+
+/// Types that contain each other.
+@derive(Read, Write, Check, Show)
+struct Sum { sum: Vec<Term>, @Read(min: "1") times: Option<u64> }
+
+@derive(Read, Write, Check, Show)
+@Read(untagged: true)
+enum Term { Number(f64), Name(str), Sum(Sum), Limits(Limits) }
+
+test "raw names, needed and unchecked fields" {
+    let x = parse<Raw>(r#"{"match":1,"type":"a","must_be_there":null,"free":{"limit":0},"many":5}"#) catch { Bad { why, .. } => {
+        assert why == "invalid type: integer `5`, expected null, an array or a map"
+        return
+    } }
+    assert false
+}
+
+test "a needed field may be null but not absent" {
+    let text = r#"{"match":1,"type":"a","must_be_there":null,"free":{"limit":0},"many":null}"#
+    let x = parse<Raw>(text)?
+    assert to_text(x).starts_with(r#"{"match":1,"type":"a","must_be_there":null,"free":{"limit":0,"#)
+    assert problems_of(x) == []
+    assert wrong<Raw>(r#"{"many":null}"#) == "unreadable: missing field `must_be_there`"
+    assert wrong<Raw>(r#"{"must_be_there":1}"#) == "unreadable: missing field `many`"
+}
+
+test "a type can check more than its fields" {
+    assert wrong<Raw>(r#"{"must_be_there":1,"many":[]}"#) == "__all__: needs a match"
+}
+
+test "types that contain each other" {
+    let text = r#"{"sum":[1.0,"a",{"sum":[2.5,{"sum":[],"times":3}],"times":0}],"times":null}"#
+    assert to_text(parse<Sum>(text)?) == text
+    assert wrong<Sum>(text) == "sum[2].times: value 0 invalid, must be 1 or larger"
+}

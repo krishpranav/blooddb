@@ -1,0 +1,115 @@
+/// Reading the parts of filters that say more than their fields do.
+namespace blooddb.api
+
+const NO_CONDITION: str = "Expected some form of condition, which can be a field condition (like {\"key\": ..., \"match\": ... }), or some other mentioned in the documentation: https://qdrant.tech/documentation/concepts/filtering/#filtering-conditions"
+
+impl blooddb.json.Read for RangeInterface {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> RangeInterface fails { blooddb.json.Bad } {
+        if blooddb.json.attempt<NumberRange>(mut r, src) is .Some(x) { return .Float(x) }
+        if has_text_limit(mut r, src) { return .DateTime(blooddb.json.Read.read<DateRange>(mut r, src)?) }
+        fail r.no_variant(src, "data did not match any variant of untagged enum RangeInterfaceUntagged")
+    }
+    fn absent() -> Option<RangeInterface> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<RangeInterface> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+/// Whether a range has a limit that is a text, which can only be a date.
+priv fn has_text_limit(mut r: blooddb.json.Reader, src: [u8]) -> bool {
+    let (at, depth) = (r.at, r.level())
+    let fields = blooddb.json.attempt<blooddb.json.Named<Json>>(mut r, src) ?? { return false }
+    r.go_back(at, depth)
+    for (name, value) in fields.items {
+        if name is "lt" | "gt" | "gte" | "lte" && value.text[0] == '"' { return true }
+    }
+    false
+}
+
+/// The part of a condition on a field that says that it is one.
+@derive(blooddb.json.Read)
+priv struct KeyOfCondition { key: Json }
+
+/// Says it like `serde_value`, which Qdrant reads conditions on fields with.
+priv fn in_other_words(why: str) -> str {
+    let mark = ", expected "
+    for (start, other) in [("invalid type: ", "Invalid type "), ("invalid value: ", "Invalid value ")] {
+        if !why.starts_with(start) { continue }
+        let at = why.rfind(mark) ?? { return why.clone() }
+        return "$other${why[start.len()..at]}. Expected ${why[at + mark.len()..]}"
+    }
+    let missing = "missing field `"
+    if why.starts_with(missing) { return "Missing field ${why[missing.len()..why.len() - 1]}" }
+    why.clone()
+}
+
+/// Reads a condition that has a `key`.
+priv fn read_field_condition(mut r: blooddb.json.Reader, src: [u8], start: u64, depth: u64, key: Json) -> FieldCondition fails { blooddb.json.Bad } {
+    if key.text[0] != '"' { fail r.fail_whole(src, start, depth, blooddb.json.bad_value("Filter condition 'key' must be a string")) }
+    r.go_back(start, depth)
+    try { blooddb.json.Read.read<FieldCondition>(mut r, src)? }
+    catch { e => fail r.fail_whole(src, start, depth, blooddb.json.bad_value(in_other_words(e.why))) }
+}
+
+impl blooddb.json.Read for Condition {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Condition fails { blooddb.json.Bad } {
+        let _ = r.peek(src)
+        let (start, depth) = (r.at, r.level())
+        if blooddb.json.attempt<KeyOfCondition>(mut r, src) is .Some(found) {
+            return .Field(read_field_condition(mut r, src, start, depth, found.key)?)
+        }
+        if blooddb.json.attempt<IsEmptyCondition>(mut r, src) is .Some(x) { return .IsEmpty(x) }
+        if blooddb.json.attempt<IsNullCondition>(mut r, src) is .Some(x) { return .IsNull(x) }
+        if blooddb.json.attempt<HasIdCondition>(mut r, src) is .Some(x) { return .HasId(x) }
+        if blooddb.json.attempt<HasVectorCondition>(mut r, src) is .Some(x) { return .HasVector(x) }
+        if blooddb.json.attempt<SliceCondition>(mut r, src) is .Some(x) { return .Slice(x) }
+        if blooddb.json.attempt<NestedCondition>(mut r, src) is .Some(x) { return .Nested(x) }
+        if blooddb.json.attempt<Filter>(mut r, src) is .Some(x) { return .Filter(x) }
+        fail r.no_variant(src, NO_CONDITION)
+    }
+    fn absent() -> Option<Condition> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Condition> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+/// A number as Rust prints it: never with an exponent, and without a fraction if it has none.
+pub fn plain_number(x: f64) -> str {
+    let text = blooddb.json.to_text(x)
+    if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text }
+}
+
+impl blooddb.json.Sound for GeoPoint {
+    fn trouble(x: GeoPoint) -> Option<str> {
+        if x.lat >= -90.0 && x.lat <= 90.0 && x.lon >= -180.0 && x.lon <= 180.0 { return .None }
+        .Some("Wrong format of GeoPoint payload: expected `lat` = ${plain_number(x.lat)} within [-90;90] and `lon` = ${plain_number(x.lon)} within [-180;180]")
+    }
+}
+
+/// What is wrong with a closed line: it needs four points, and has to end where it starts.
+priv fn trouble_with_line(line: GeoLineString) -> Option<str> {
+    let n = line.points.len()
+    if n <= 3 { return .Some("Validation failed: polygon invalid, the size must be at least 4, got $n") }
+    let (first, last) = (line.points[0], line.points[n - 1])
+    if (first.lat - last.lat).abs() > std.f64.EPSILON || (first.lon - last.lon).abs() > std.f64.EPSILON {
+        return .Some("Validation failed: polygon invalid, the first and the last points should be the same to form a closed line")
+    }
+    .None
+}
+
+impl blooddb.json.Sound for GeoPolygon {
+    fn trouble(x: GeoPolygon) -> Option<str> {
+        if trouble_with_line(x.exterior) is .Some(why) { return .Some(why) }
+        for line in x.interiors ?? [] { if trouble_with_line(line) is .Some(why) { return .Some(why) } }
+        .None
+    }
+}
+
+/// Points or a filter have to say what an operation is about.
+priv fn trouble_with_selection(points: Option<Vec<PointId>>, filter: Option<Filter>) -> Option<str> {
+    if points is .None && filter is .None { .Some("Either list of point ids or filter must be provided") } else { .None }
+}
+
+impl blooddb.json.Sound for SetPayload {
+    fn trouble(x: SetPayload) -> Option<str> { trouble_with_selection(x.points, x.filter) }
+}
+
+impl blooddb.json.Sound for DeletePayload {
+    fn trouble(x: DeletePayload) -> Option<str> { trouble_with_selection(x.points, x.filter) }
+}

@@ -44,24 +44,45 @@ impl blooddb.json.Read for PointId {
     fn read(mut r: blooddb.json.Reader, src: [u8]) -> PointId fails { blooddb.json.Bad } {
         match r.kind(src)? {
             .Number => {
-                let start = r.at
                 if blooddb.json.attempt<u64>(mut r, src) is .Some(n) { return PointId.number(n) }
-                fail not_an_id(std.bytes.to_str(src[start..r.at]) ?? "")
             }
             .Text => {
                 let text = r.text(src)?
-                PointId.uuid(parse_uuid(text) ?? { fail not_an_id(text) })
+                return PointId.uuid(parse_uuid(text) ?? { fail not_an_id(text) })
             }
-            .Null => { let _ = r.is_null(src)?; fail not_an_id("Unit") }
-            _ => {
-                let out = std.bytes.Bytes.new()
-                r.copy_to(src, mut out)?
-                fail not_an_id(out.into_str_lossy())
-            }
+            _ => ()
         }
+        fail not_an_id(as_rust_shows(blooddb.json.Read.read<Json>(mut r, src)?.text, true))
     }
     fn absent() -> Option<PointId> { .None }
     fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<PointId> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+/// A JSON value as Rust's `serde_value` shows it to programmers, which is what Qdrant's error has.
+priv fn as_rust_shows(json: [u8], is_outside: bool) -> str {
+    let text = std.bytes.to_str(json) ?? ""
+    match json[0] {
+        'n' => "Unit",
+        't' | 'f' => if is_outside { text } else { "Bool($text)" },
+        '"' => "String(${blooddb.json.in_quotes(blooddb.json.unquote(json) ?? "")})",
+        '[' => {
+            let items = try { [as_rust_shows(x.text, false) for x in blooddb.json.parse<Vec<Json>>(json)?] } catch { _ => [] }
+            let all = "[${std.text.join(items, ", ")}]"
+            if is_outside { all } else { "Seq($all)" }
+        }
+        '{' => {
+            let pairs: Vec<str> = []
+            let all = try { blooddb.json.parse<blooddb.json.Named<Json>>(json)? } catch { _ => blooddb.json.Named.none() }
+            for (name, x) in all.items { pairs.push("String(${blooddb.json.in_quotes(name)}): ${as_rust_shows(x.text, false)}") }
+            let all = "{${std.text.join(pairs, ", ")}}"
+            if is_outside { all } else { "Map($all)" }
+        }
+        _ => {
+            if is_outside { return text }
+            let kind = if text.contains(".") || text.contains("e") { "F64" } else if json[0] == '-' { "I64" } else { "U64" }
+            "$kind($text)"
+        }
+    }
 }
 
 priv fn not_an_id(value: str) -> blooddb.json.Bad {

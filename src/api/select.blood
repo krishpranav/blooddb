@@ -1,0 +1,176 @@
+/// What to return, where to look and in which order.
+namespace blooddb.api
+
+/// Options for specifying which payload to include or not
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected a boolean, an array of strings, or an object with an include/exclude field")
+pub enum WithPayloadInterface {
+    /// If `true` - return all payload,
+    /// If `false` - do not return payload
+    Bool(bool),
+    /// Specify which fields to return
+    Fields(Vec<Path>),
+    /// Specify included or excluded fields
+    Selector(PayloadSelector),
+}
+
+/// Specifies how to treat payload selector
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum PayloadSelector {
+    /// Include only this fields into response payload
+    Include(PayloadSelectorInclude),
+    /// Exclude this fields from result payload. Keep all other fields.
+    Exclude(PayloadSelectorExclude),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(strict: true)
+pub struct PayloadSelectorInclude {
+    /// Only include this payload keys
+    pub include: Vec<Path>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(strict: true)
+pub struct PayloadSelectorExclude {
+    /// Exclude this fields from returning payload
+    pub exclude: Vec<Path>,
+}
+
+/// Options for specifying which vector to include
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected a boolean, or an array of strings")
+pub enum WithVector {
+    /// If `true` - return all vector,
+    /// If `false` - do not return vector
+    Bool(bool),
+    /// Specify which vector to return
+    Selector(Vec<str>),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected a boolean")
+pub enum WithPrefetchScores {
+    /// If `true` - return the scores of each prefetch,
+    /// If `false` - do not return them
+    Bool(bool),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum ShardKey {
+    Keyword(str),
+    Number(u64),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct ShardKeyWithFallback {
+    pub target: ShardKey,
+    /// Fallback shard key will be used if target shard key is not created or active
+    pub fallback: ShardKey,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected a string or an integer")
+pub enum ShardKeySelector {
+    ShardKey(ShardKey),
+    ShardKeys(Vec<ShardKey>),
+    ShardKeyWithFallback(ShardKeyWithFallback),
+}
+
+/// Defines write ordering guarantees for collection operations
+///
+/// * `weak` - write operations may be reordered, works faster, default
+///
+/// * `medium` - write operations go through dynamically selected leader, may be inconsistent for a
+/// short period of time in case of leader change
+///
+/// * `strong` - Write operations go through the permanent leader, consistent, but may be
+/// unavailable if leader is down
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum WriteOrdering {
+    Weak,
+    Medium,
+    Strong,
+}
+
+/// * `majority` - send N/2+1 random request and return points, which present on all of them
+///
+/// * `quorum` - send requests to all nodes and return points which present on majority of nodes
+///
+/// * `all` - send requests to all nodes and return points which present on all nodes
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum ReadConsistencyType {
+    Majority,
+    Quorum,
+    All,
+}
+
+/// Defines a location to use for looking up the vector.
+/// Specifies collection and vector field name.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct LookupLocation {
+    /// Name of the collection used for lookup
+    pub collection: str,
+    /// Optional name of the vector field within the collection.
+    /// If not provided, the default vector field will be used.
+    pub vector: Option<str>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct WithLookup {
+    /// Name of the collection to use for points lookup
+    @blooddb.json.Read(rename: "collection")
+    pub collection_name: str,
+    /// Options for specifying which payload to include (or not)
+    pub with_payload: Option<WithPayloadInterface> = .Some(.Bool(true)),
+    /// Options for specifying which vectors to include (or not)
+    @blooddb.json.Read(alias: "with_vector")
+    pub with_vectors: Option<WithVector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum WithLookupInterface {
+    Collection(str),
+    WithLookup(WithLookup),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Direction {
+    Asc,
+    Desc,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum StartFrom {
+    Integer(i64),
+    Float(f64),
+    Datetime(Moment),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct OrderBy {
+    /// Payload key to order by
+    pub key: Path,
+    /// Direction of ordering: `asc` or `desc`. Default is ascending.
+    pub direction: Option<Direction>,
+    /// Which payload value to start scrolling from. Default is the lowest value for `asc` and the
+    /// highest for `desc`
+    pub start_from: Option<StartFrom>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected a string, or an object with a key, direction and/or start_from")
+pub enum OrderByInterface {
+    Key(Path),
+    Struct(OrderBy),
+}

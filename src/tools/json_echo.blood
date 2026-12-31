@@ -33,6 +33,19 @@ struct Strict { a: Option<u32>, b: Option<f32> }
 @blooddb.json.Read(flat: "internal")
 struct Flat { limit: u64, name: Option<str>, small: Option<Small>, @blooddb.json.Read(own: true) shard_key: Option<u32> }
 
+@derive(blooddb.json.Read, blooddb.json.Write)
+@blooddb.json.Read(sound: true, called: "SpanText")
+struct Span { a: u64, b: Option<u64> }
+
+impl blooddb.json.Sound for Span {
+    fn trouble(x: Span) -> Option<str> {
+        if x.b is .Some(b) && x.a > b { .Some("${x.a} is after $b") } else { .None }
+    }
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+struct Spans { names: Vec<Span>, small: Option<Vec<Vec<Span>>>, either: Option<Span> }
+
 priv fn echo<T: blooddb.json.Read + blooddb.json.Write>(text: [u8]) -> str {
     match try blooddb.json.parse<T>(text) {
         .Ok(x) => "ok ${blooddb.json.to_text(x)}",
@@ -61,6 +74,8 @@ priv fn answer(kind: str, text: str) -> str {
         "Date" => if blooddb.api.Moment.parse(text) is .Some(m) { "ok ${m.micros} \"${m.text()}\"" } else { "no" },
         "Id" => if blooddb.api.PointId.parse(text) is .Some(id) { "ok ${id.text()}" } else { "no" },
         "Either" => echo<Either>(text),
+        "Spans" => echo<Spans>(text),
+        "Span" => echo<Span>(text),
         "Flat" => echo<Flat>(text),
         "Any" => echo_any(text),
         "Bits64" => blooddb.json.to_text(std.f64.from_bits(std.num.parse_u64_radix(text, 16) ?? 0)),
