@@ -46,6 +46,34 @@ fn say<'a, T: Deserialize<'a> + Serialize>(text: &'a str) -> String {
     }
 }
 
+/// How Qdrant reads a date (`DateTimePayloadType::from_str` in `lib/segment/src/types.rs`).
+fn date(s: &str) -> String {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, SubsecRound, Utc};
+    let with_offset = DateTime::parse_from_rfc3339(s)
+        .or_else(|_| s.parse())
+        .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%#z"))
+        .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f%#z"));
+    let without = || {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+            .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+            .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M"))
+            .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
+            .or_else(|_| NaiveDate::parse_from_str(s, "%Y-%m-%d").map(Into::into))
+    };
+    let found: Option<DateTime<Utc>> = with_offset.map(DateTime::<Utc>::from).ok().or_else(|| without().ok().map(|d| d.and_utc()));
+    match found {
+        // As Qdrant's date index does, which makes 23:59:60 the start of the next minute.
+        Some(d) => { let d = DateTime::<Utc>::from_timestamp_micros(d.trunc_subsecs(6).timestamp_micros()).unwrap(); format!("ok {} {}", d.timestamp_micros(), serde_json::to_string(&d.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)).unwrap()) }
+        None => "no".into(),
+    }
+}
+
+/// How Qdrant reads an id in a path (`ExtendedPointId::from_str`).
+fn id(s: &str) -> String {
+    if let Ok(n) = s.parse::<u64>() { return format!("ok {n}"); }
+    match s.parse::<uuid::Uuid>() { Ok(u) => format!("ok {u}"), Err(_) => "no".into() }
+}
+
 fn main() {
     for line in std::io::stdin().lines() {
         let line = line.unwrap();
@@ -56,6 +84,8 @@ fn main() {
             "Strict" => say::<Strict>(&text),
             "Either" => say::<Either>(&text),
             "Flat" => say::<Flat>(&text),
+            "Date" => date(&text),
+            "Id" => id(&text),
             "Any" => say::<serde_json::Value>(&text),
             "Bits64" => serde_json::to_string(&f64::from_bits(u64::from_str_radix(&text, 16).unwrap())).unwrap(),
             "Bits32" => serde_json::to_string(&f32::from_bits(u32::from_str_radix(&text, 16).unwrap())).unwrap(),

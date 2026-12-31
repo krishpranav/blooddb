@@ -1,0 +1,69 @@
+namespace blooddb.json
+
+@derive(Read, Write, Check, Show)
+struct Limits {
+    @Read(min: "1") limit: Option<u64>,
+    @Read(min: "0.0", max: "1.0") share: Option<f32>,
+    @Read(max: "16384") most: u64 = 5,
+    @Read(min: "1", why: "must be greater than 0") count: u64 = 1,
+    @Read(min_length: 1) model: str = "m",
+    @Read(min_length: 1, why: "must have points") points: Option<Vec<u64>>,
+}
+
+@derive(Read, Write, Check, Show)
+struct Outer { inner: Limits, more: Vec<Limits> = [], maybe: Option<Limits> }
+
+@derive(Read, Write, Check, Show)
+@Read(untagged: true)
+enum Choice { Limits(Limits), Number(u64), Many(Vec<Limits>) }
+
+@derive(Read, Write, Check, Show)
+@Read(flat: "internal")
+struct Joined {
+    @Read(min: "1") limit: u64,
+    either: Option<Choice>,
+    @Read(min: "1", within: "group") group_size: u64 = 3,
+    @Read(own: true, min: "2") sample: Option<u64>,
+}
+
+priv fn wrong<T: Read + Check>(text: str) -> str {
+    let x = try { parse<T>(text)? } catch { Bad { why, .. } => return "unreadable: $why" }
+    list_problems(problems_of(x))
+}
+
+test "limits are checked with Qdrant's words" {
+    assert wrong<Limits>("{}") == ""
+    assert wrong<Limits>(r#"{"limit":0}"#) == "limit: value 0 invalid, must be 1 or larger"
+    assert wrong<Limits>(r#"{"share":1.5}"#) == "share: value 1.5 invalid, must be from 0.0 to 1.0"
+    assert wrong<Limits>(r#"{"most":16385}"#) == "most: value 16385 invalid, must be 16384 or smaller"
+    assert wrong<Limits>(r#"{"count":0}"#) == "count: must be greater than 0"
+    assert wrong<Limits>(r#"{"model":""}"#) == "model: value \"\" invalid, must be at least 1 characters"
+    assert wrong<Limits>(r#"{"points":[]}"#) == "points: must have points"
+    assert wrong<Limits>(r#"{"points":[1],"limit":1,"share":1,"most":16384}"#) == ""
+}
+
+test "problems have the path of their field" {
+    assert wrong<Outer>(r#"{"inner":{"limit":0}}"#) == "inner.limit: value 0 invalid, must be 1 or larger"
+    assert wrong<Outer>(r#"{"inner":{},"more":[{},{"count":0}],"maybe":{"limit":0}}"#)
+        == "more[1].count: must be greater than 0; maybe.limit: value 0 invalid, must be 1 or larger"
+}
+
+test "flattened structs are part of the path" {
+    assert wrong<Joined>(r#"{"limit":0}"#) == "internal.limit: value 0 invalid, must be 1 or larger"
+    assert wrong<Joined>(r#"{"limit":1,"group_size":0}"#) == "internal.group.group_size: value 0 invalid, must be 1 or larger"
+    assert wrong<Joined>(r#"{"limit":1,"sample":1}"#) == "sample: value 1 invalid, must be 2 or larger"
+    assert wrong<Joined>(r#"{"limit":1,"either":{"limit":0}}"#) == "internal.either.limit: value 0 invalid, must be 1 or larger"
+    assert wrong<Joined>(r#"{"limit":1,"either":[{"count":0}]}"#) == "internal.either[0].count: must be greater than 0"
+    assert wrong<Joined>(r#"{"limit":1,"either":7}"#) == ""
+}
+
+test "maps don't say which value is wrong" {
+    let one = parse<Named<Limits>>(r#"{"a":{},"b":{"count":0}}"#)?
+    let two = parse<Named<Limits>>(r#"{"a":{"limit":0},"b":{"count":0}}"#)?
+    let found = no_problems()
+    check_unnamed(one, mut found)
+    assert list_problems(found.items) == "?.count: must be greater than 0"
+    let both = no_problems()
+    check_unnamed(two, mut both)
+    assert list_problems(both.items) == "?[0].limit: value 0 invalid, must be 1 or larger; ?[1].count: must be greater than 0"
+}

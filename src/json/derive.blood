@@ -38,63 +38,80 @@ priv fn option_of(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) 
     std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [ty] })
 }
 
+/// The call that reads the value of a field into its variable.
+priv fn fill_call(mut b: std.meta.Builder, f: std.meta.Field, got: std.meta.Expr, name: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    if std.meta.attr_bool(f.attrs, "own")? { return quote { fill_own(mut $r, $src, mut $got, $name)? } }
+    if std.meta.attr_bool(f.attrs, "one_or_many")? { return quote { fill_many(mut $r, $src, mut $got, $name)? } }
+    let is = std.meta.attr_str(f.attrs, "is", "")?
+    if is.len() > 0 { return quote { fill_as(mut $r, $src, mut $got, $name, $is)? } }
+    quote { fill(mut $r, $src, mut $got, $name)? }
+}
+
+/// The steps of reading an object, and what they need.
+priv struct Steps { names: Vec<str>, arms: Vec<std.meta.MatchArm>, before: Vec<std.meta.Step>, after: Vec<std.meta.Step>, late: Vec<std.meta.Step>, inits: Vec<std.meta.FieldInit> }
+
+/// Adds what it takes to read one field: a variable, a match arm, and its place in the struct.
+/// Fields with a default are set after the struct is made, as only Blood knows all defaults.
+priv fn add_field(mut b: std.meta.Builder, s: std.meta.Schema, mut to: Steps, f: std.meta.Field, i: u64) fails { std.meta.Refused } {
+    if std.meta.attr_bool(f.attrs, "skip")? { return }
+    let name = json_name(f.name, f.attrs, "")?
+    let place = to.names.len()
+    to.names.push(read_names(f.name, f.attrs, "")?)
+    let got = std.meta.local(mut b, "got$i")
+    let ty = option_of(mut b, s, f.ty)?
+    to.before.push(.Let { name: "got$i", ty, value: quote { std.Option.None } })
+    let pat = u64_pat(mut b, place)
+    let call = fill_call(mut b, f, got, name)?
+    to.arms.push(std.meta.arm(mut b, pat, call))
+    if f.default is .Required {
+        to.after.push(.Let { name: "field$i", ty: f.ty, value: quote { filled(move $got, $name)? } })
+        to.inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "field$i") })
+        return
+    }
+    let made = std.meta.local(mut b, "made")
+    to.late.push(.Do { expr: quote { put(mut $made.$(f.name), move $got) } })
+}
+
 /// Reads an object: a variable per field, a loop over the keys that are there, and then the struct.
 priv fn read_struct(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
     let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
     let attrs = std.meta.def_attrs(s, s.target)
     let is_strict = std.meta.attr_bool(attrs, "strict")?
-    let is_flat = std.meta.attr_str(attrs, "flat", "")?.len() > 0
-    let names: Vec<str> = []
-    let arms: Vec<std.meta.MatchArm> = []
-    let before: Vec<std.meta.Step> = []
-    let after: Vec<std.meta.Step> = []
-    let inits: Vec<std.meta.FieldInit> = []
-    for i in 0..fields.len() {
-        let f = fields[i]
-        let name = json_name(f.name, f.attrs, "")?
-        names.push(read_names(f.name, f.attrs, "")?)
-        let got = std.meta.local(mut b, "got$i")
-        let ty = option_of(mut b, s, f.ty)?
-        before.push(.Let { name: "got$i", ty, value: quote { std.Option.None } })
-        let pat = u64_pat(mut b, i)
-        let fill = if std.meta.attr_bool(f.attrs, "own")? { quote { fill_own(mut $r, $src, mut $got, $name)? } }
-            else { quote { fill(mut $r, $src, mut $got, $name)? } }
-        arms.push(std.meta.arm(mut b, pat, fill))
-        let value = match f.default {
-            .Literal { value } => {
-                let lit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: value.clone() })
-                quote { filled_or(move $got, $lit) }
-            }
-            .Computed => fail refuse(f.name, "a default must be a literal"),
-            .Required => quote { filled(move $got, $name)? },
-        }
-        after.push(.Let { name: "field$i", ty: f.ty, value })
-        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "field$i") })
-    }
-    let table = "${std.text.join(names, ",")},"
-    let expected = "struct ${called(s)?}"
+    let to = Steps { names: [], arms: [], before: [], after: [], late: [], inits: [] }
+    for i in 0..fields.len() { add_field(mut b, s, mut to, fields[i], i)? }
+    let Steps { names, arms, before, after, late, inits } = to
+    let table = if names.len() == 0 { "" } else { "${std.text.join(names, ",")}," }
     let end = std.meta.wild_pat(mut b)
     arms.push(std.meta.arm(mut b, end, quote { break }))
     before.push(.Do { expr: quote { loop { match Reader.next_field(mut $r, $src, $table, $is_strict)? { ..$arms } } } })
-    let built = std.meta.quote_record(mut b, s.target, inits)
-    let inner = std.meta.seq(mut b, after, built)
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    after.push(.Let { name: "made", ty: self_ty, value: std.meta.quote_record(mut b, s.target, inits) })
+    after.append_move(move late)
+    let made = std.meta.local(mut b, "made")
+    let inner = std.meta.seq(mut b, after, made)
     let all = std.meta.seq(mut b, before, inner)
-    if is_flat {
-        return quote {
-            Reader.peek(mut $r, $src)
-            let start: u64 = $r.at
-            let depth: u64 = Reader.level($r)
-            let was_careful: bool = Reader.set_careful(mut $r, true)
-            Reader.open_object(mut $r, $src, $expected)?
-            let out: Self = try { $all } catch { e => fail Reader.fail_flat(mut $r, $src, start, depth, move e) }
-            Reader.set_careful(mut $r, was_careful)
-            Reader.close_object(mut $r, $src)?
-            out
-        }
-    }
+    let expected = "struct ${called(s)?}"
+    if std.meta.attr_str(attrs, "flat", "")?.len() > 0 { return in_flat_object(mut b, all, expected) }
     quote {
         Reader.open_object(mut $r, $src, $expected)?
         let out: Self = try { $all } catch { e => fail Reader.fail_object(mut $r, $src, move e) }
+        Reader.close_object(mut $r, $src)?
+        out
+    }
+}
+
+/// Reads the fields of a type with `flat` with `all`.
+priv fn in_flat_object(mut b: std.meta.Builder, all: std.meta.Expr, expected: str) -> std.meta.Expr {
+    let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    quote {
+        Reader.peek(mut $r, $src)
+        let start: u64 = $r.at
+        let depth: u64 = Reader.level($r)
+        let was_careful: bool = Reader.set_careful(mut $r, true)
+        Reader.open_object(mut $r, $src, $expected)?
+        let out: Self = try { $all } catch { e => fail Reader.fail_flat(mut $r, $src, start, depth, move e) }
+        Reader.set_careful(mut $r, was_careful)
         Reader.close_object(mut $r, $src)?
         out
     }
@@ -155,9 +172,11 @@ pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
             }
             _ => fail refuse("", "only structs and enums can be read"),
         }
+        let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
         std.meta.emit(b, [
             std.meta.ImplFn { name: "read", overflow: .Default, body: read },
             std.meta.ImplFn { name: "absent", overflow: .Default, body: quote { std.Option.None } },
+            std.meta.ImplFn { name: "read_list", overflow: .Default, body: quote { read_items(mut $r, $src)? } },
         ])
     } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }
@@ -167,6 +186,7 @@ priv fn write_fields(mut b: std.meta.Builder, fields: Vec<std.meta.Field>, value
     let out = std.meta.param(mut b, 1)
     for i in 0..fields.len() {
         let f = fields[i]
+        if std.meta.attr_bool(f.attrs, "skip")? { continue }
         let key = "\"${json_name(f.name, f.attrs, "")?}\":"
         let omit = omit_all || std.meta.attr_bool(f.attrs, "omit")?
         let value = values[i]
@@ -194,6 +214,11 @@ priv fn write_variant(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.V
         if v.fields.len() != 1 { fail refuse(v.name, "a variant has one value or named ones") }
         let value = std.meta.local(mut b, "v0")
         if std.meta.attr_bool(attrs, "untagged")? { return quote { write(mut $out, $value) } }
+        let content = std.meta.attr_str(attrs, "content", "")?
+        if tag.len() > 0 {
+            let start = "{\"$tag\":\"$name\",\"$content\":"
+            return quote { std.bytes.Bytes.push_str(mut $out, $start); write(mut $out, $value); std.bytes.Bytes.push_byte(mut $out, '}') }
+        }
         let key = "\"$name\":"
         return quote { std.bytes.Bytes.push_byte(mut $out, '{'); write_field(mut $out, $key, $value, false); std.bytes.Bytes.push_byte(mut $out, '}') }
     }
@@ -234,5 +259,55 @@ pub fn derive_write(s: std.meta.Schema) -> std.meta.DerivePlan {
             std.meta.ImplFn { name: "write_to", overflow: .Default, body },
             std.meta.ImplFn { name: "is_nothing", overflow: .Default, body: quote { false } },
         ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// Checks the limits of one field, and then what is inside of it.
+priv fn check_field(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field, flat: str, mut steps: Vec<std.meta.Step>) fails { std.meta.Refused } {
+    let (x, found) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let value = std.meta.field_expr(mut b, x, f.name)
+    let within = std.meta.attr_str(f.attrs, "within", "")?
+    let is_own = std.meta.attr_bool(f.attrs, "own")?
+    let outer = if is_own || flat.len() == 0 { "" } else { "$flat." }
+    let name = if within.len() == 0 { "$outer${f.name}" } else { "$outer$within.${f.name}" }
+    let (min, max) = (std.meta.attr_str(f.attrs, "min", "")?, std.meta.attr_str(f.attrs, "max", "")?)
+    let why = std.meta.attr_str(f.attrs, "why", "")?
+    let least = std.meta.attr_int(f.attrs, "min_length", 0)?.to_u64()
+    if min.len() + max.len() > 0 { steps.push(.Do { expr: quote { check_range($value, $name, $min, $max, $why, mut $found) } }) }
+    if least > 0 { steps.push(.Do { expr: quote { check_length($value, $name, $least, $why, mut $found) } }) }
+    if std.meta.has_impl(s, f.ty) { steps.push(.Do { expr: quote { check_inside($value, $name, mut $found) } }) }
+}
+
+priv fn check_variants(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.Expr {
+    let (x, found) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        if v.fields.len() != 1 || !std.meta.has_impl(s, v.fields[0].ty) { continue }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "v", v.fields.clone())
+        let value = std.meta.local(mut b, "v${v.fields[0].name}")
+        arms.push(std.meta.arm(mut b, pat, quote { check_value($value, mut $found) }))
+    }
+    if arms.len() < variants.len() {
+        let other = std.meta.wild_pat(mut b)
+        arms.push(std.meta.arm(mut b, other, quote { () }))
+    }
+    quote { match $x { ..$arms } }
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_check(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let body = match std.meta.def_info(s, s.target).shape {
+            .Struct { linear: false, fields } => {
+                let flat = std.meta.attr_str(std.meta.def_attrs(s, s.target), "flat", "")?
+                let steps: Vec<std.meta.Step> = []
+                for f in fields { check_field(mut b, s, f, flat, mut steps)? }
+                std.meta.seq(mut b, steps, quote { () })
+            }
+            .Enum { linear: false, variants } => check_variants(mut b, s, variants),
+            _ => fail refuse("", "only structs and enums can be checked"),
+        }
+        std.meta.emit(b, [std.meta.ImplFn { name: "check", overflow: .Default, body }])
     } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }

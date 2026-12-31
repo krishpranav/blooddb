@@ -6,3 +6,5 @@ edition = "2021"
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.157", features = ["preserve_order"] }
+chrono = "=0.4.45"
+uuid = "=1.29.3"

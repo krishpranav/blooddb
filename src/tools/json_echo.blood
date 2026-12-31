@@ -58,6 +58,8 @@ priv fn answer(kind: str, text: str) -> str {
     match kind {
         "Big" => echo<Big>(text),
         "Strict" => echo<Strict>(text),
+        "Date" => if blooddb.api.Moment.parse(text) is .Some(m) { "ok ${m.micros} \"${m.text()}\"" } else { "no" },
+        "Id" => if blooddb.api.PointId.parse(text) is .Some(id) { "ok ${id.text()}" } else { "no" },
         "Either" => echo<Either>(text),
         "Flat" => echo<Flat>(text),
         "Any" => echo_any(text),

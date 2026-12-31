@@ -11,8 +11,10 @@ pub struct Attrs {
     pub rename_all: str = "",
     /// On an enum: the value has no name of its own; the first variant that can be read is it.
     pub untagged: bool = false,
-    /// On an enum: the field that holds the variant's name.
+    /// On an enum that is only written: the field that holds the variant's name.
     pub tag: str = "",
+    /// With `tag`: the field that holds the variant's value.
+    pub content: str = "",
     /// On an untagged enum: what to say if no variant fits.
     pub expecting: str = "",
     /// On a type: refuse unknown fields.
@@ -26,6 +28,22 @@ pub struct Attrs {
     pub called: str = "",
     /// On a field: leave it out when there is nothing in it. On a type: do so for all fields.
     pub omit: bool = false,
+    /// On a field: neither read nor written. It keeps its default.
+    pub skip: bool = false,
+    /// On a field with an optional list: a single object is taken for a list of one.
+    pub one_or_many: bool = false,
+    /// On a field with a number: what Rust calls its type, for errors. Those that start with
+    /// `a nonzero` can't be 0.
+    pub is: str = "",
+    /// On a field: the smallest and the largest number that [[Check]] allows.
+    pub min: str = "",
+    pub max: str = "",
+    /// On a field: the shortest text or list that [[Check]] allows.
+    pub min_length: i64 = 0,
+    /// On a field: what [[Check]] says if it isn't within these limits.
+    pub why: str = "",
+    /// On a field of a type with `flat`: the struct inside of the flattened one that it is in.
+    pub within: str = "",
 }
 
 /// A type that can be read from JSON.
@@ -35,6 +53,23 @@ pub trait Read {
     fn read(mut r: Reader, src: [u8]) -> Self from {} fails { Bad }
     /// The value of a field that isn't there. Nothing if it has to be there.
     fn absent() -> Option<Self> from {}
+    /// Reads a list of values. [[read_items]] does it for most types.
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<Self> from {} fails { Bad }
+}
+
+/// Reads a list of numbers, the fast way.
+priv fn read_floats(mut r: Reader, src: [u8]) -> Vec<f32> fails { Bad } {
+    let out: Vec<f32> = []
+    r.floats(src, mut out)?
+    out
+}
+
+/// Reads a list one item after the other.
+pub fn read_items<T: Read>(mut r: Reader, src: [u8]) -> Vec<T> from {} fails { Bad } {
+    r.open_list(src, "a sequence")?
+    let out: Vec<T> = []
+    while r.has_next(src)? { out.push(Read.read<T>(mut r, src)?) }
+    out
 }
 
 /// Reads a whole text.
@@ -85,8 +120,36 @@ pub fn filled<T: Read>(move got: Option<T>, name: str) -> T fails { Bad } {
     }
 }
 
-/// What was read for a field that has a default.
-pub fn filled_or<T>(move got: Option<T>, move default: T) -> T { move got ?? default }
+/// Replaces the default in `into` if the field was there.
+pub fn put<T>(mut into: T, move got: Option<T>) { if move got is .Some(x) { into = x } }
+
+/// [[fill]] for a field with `one_or_many`.
+pub fn fill_many<T: Read>(mut r: Reader, src: [u8], mut into: Option<Option<Vec<T>>>, name: str) fails { Bad } {
+    if into is .Some(_) { fail bad_value("duplicate field `$name`") }
+    r.take_colon(src)?
+    into = match r.kind(src)? {
+        .Null => { let _ = r.is_null(src)?; .Some(.None) }
+        .Object => .Some(.Some([Read.read<T>(mut r, src)?])),
+        .List => .Some(.Some(Read.read<Vec<T>>(mut r, src)?)),
+        _ => fail r.wrong(src, "null, an array or a map")?,
+    }
+}
+
+/// [[fill]] for a field with `is`.
+pub fn fill_as<T: Read>(mut r: Reader, src: [u8], mut into: Option<T>, name: str, is: str) fails { Bad } {
+    if r.peek(src) == ':' && into is .None { r.take_colon(src)? } else { fill(mut r, src, mut into, name)? }
+    let _ = r.peek(src)
+    let from = r.at
+    into = try { .Some(Read.read<T>(mut r, src)?) } catch { e => fail Bad { why: with_kind(e.why, is), ..e } }
+    if is.starts_with("a nonzero") && is_key(src[from..r.at], "0") { fail r.bad("invalid value: integer `0`, expected $is") }
+}
+
+/// An error with another name for the kind of number that was expected.
+priv fn with_kind(why: str, is: str) -> str {
+    let mark = ", expected "
+    let at = why.find(mark) ?? { return why.clone() }
+    "${why[..at]}$mark$is"
+}
 
 /// An error inside an object gets the position after the object, as in serde_json.
 @cold
@@ -125,31 +188,37 @@ pub fn Reader.no_variant(mut r: Reader, src: [u8], why: str) -> Bad {
 impl Read for bool {
     fn read(mut r: Reader, src: [u8]) -> bool fails { Bad } { r.flag(src)? }
     fn absent() -> Option<bool> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<bool> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for u8 {
     fn read(mut r: Reader, src: [u8]) -> u8 fails { Bad } { r.whole(src, 255, "u8")?.to_u8() }
     fn absent() -> Option<u8> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<u8> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for u16 {
     fn read(mut r: Reader, src: [u8]) -> u16 fails { Bad } { r.whole(src, 65535, "u16")?.to_u16() }
     fn absent() -> Option<u16> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<u16> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for u32 {
     fn read(mut r: Reader, src: [u8]) -> u32 fails { Bad } { r.whole(src, std.u32.MAX.to_u64(), "u32")?.to_u32() }
     fn absent() -> Option<u32> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<u32> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for u64 {
     fn read(mut r: Reader, src: [u8]) -> u64 fails { Bad } { r.whole(src, std.u64.MAX, "usize")? }
     fn absent() -> Option<u64> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<u64> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for i64 {
     fn read(mut r: Reader, src: [u8]) -> i64 fails { Bad } { r.signed(src)? }
     fn absent() -> Option<i64> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<i64> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for f32 {
@@ -157,6 +226,7 @@ impl Read for f32 {
         r.float(src)?
     }
     fn absent() -> Option<f32> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<f32> fails { Bad } { read_floats(mut r, src)? }
 }
 
 impl Read for f64 {
@@ -165,26 +235,27 @@ impl Read for f64 {
         r.number(src)?
     }
     fn absent() -> Option<f64> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<f64> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl Read for str {
     fn read(mut r: Reader, src: [u8]) -> str fails { Bad } { r.text(src)? }
     fn absent() -> Option<str> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<str> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl<T: Read> Read for Option<T> {
     fn read(mut r: Reader, src: [u8]) -> Option<T> fails { Bad } { if r.is_null(src)? { .None } else { .Some(Read.read<T>(mut r, src)?) } }
     fn absent() -> Option<Option<T>> { .Some(.None) }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<Option<T>> fails { Bad } { read_items(mut r, src)? }
 }
 
 impl<T: Read> Read for Vec<T> {
     fn read(mut r: Reader, src: [u8]) -> Vec<T> fails { Bad } {
-        r.open_list(src, "a sequence")?
-        let out: Vec<T> = []
-        while r.has_next(src)? { out.push(Read.read<T>(mut r, src)?) }
-        out
+        Read.read_list<T>(mut r, src)?
     }
     fn absent() -> Option<Vec<T>> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<Vec<T>> fails { Bad } { read_items(mut r, src)? }
 }
 
 /// An object whose keys are names chosen by the user, in the order they were written.
@@ -229,4 +300,5 @@ impl<T: Read> Read for Named<T> {
         out
     }
     fn absent() -> Option<Named<T>> { .None }
+    fn read_list(mut r: Reader, src: [u8]) -> Vec<Named<T>> fails { Bad } { read_items(mut r, src)? }
 }

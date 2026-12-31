@@ -1,0 +1,155 @@
+/// Finding what could be read but isn't allowed, such as a limit of 0.
+///
+/// The answers have the paths and the words that Qdrant's have.
+namespace blooddb.json
+
+@derive(Eq, Show)
+pub struct Problem { pub field: str, pub why: str }
+
+/// The problems found so far, and the path of the field that is being checked.
+pub struct Problems {
+    priv path: std.bytes.Bytes,
+    pub items: Vec<Problem>,
+}
+
+/// A type whose values can be wrong.
+@deriver(blooddb.json.derive_check, attr_owner: blooddb.json.Read)
+pub trait Check {
+    fn check(x: Self, mut found: Problems)
+}
+
+pub fn no_problems() -> Problems { Problems { path: std.bytes.Bytes.new(), items: [] } }
+
+/// Everything that is wrong with `x`.
+pub fn problems_of<T: Check>(x: T) -> Vec<Problem> {
+    let found = no_problems()
+    Check.check(x, mut found)
+    found.items
+}
+
+/// The problems in one line, such as `limit: value 0 invalid, must be 1 or larger`.
+pub fn list_problems(problems: Vec<Problem>) -> str { std.text.join(["${p.field}: ${p.why}" for p in problems], "; ") }
+
+/// Adds a problem with the field `name` of what is being checked.
+@cold
+pub fn Problems.add(mut p: Problems, name: str, why: str) {
+    let before = p.enter(name)
+    p.items.push(Problem { field: std.bytes.to_str(p.path.view_of()) ?? "", why: why.clone() })
+    p.leave(before)
+}
+
+/// Goes into the field `name`. Returns what [[Problems.leave]] needs to come back.
+pub fn Problems.enter(mut p: Problems, name: str) -> u64 {
+    let before = p.path.len()
+    if before > 0 { p.path.push_byte('.') }
+    p.path.push_str(name)
+    before
+}
+
+pub fn Problems.leave(mut p: Problems, before: u64) { p.path.truncate(before) }
+
+/// Whether nothing was found since there were `before` problems.
+pub fn Problems.is_clean_since(p: Problems, before: u64) -> bool { p.items.len() == before }
+
+/// Checks a value where it is. For derived code, which can't call a trait directly.
+pub fn check_value<T: Check>(x: T, mut found: Problems) { Check.check(x, mut found) }
+
+/// Checks the value of the field `name`.
+pub fn check_inside<T: Check>(x: T, name: str, mut found: Problems) {
+    let before = found.enter(name)
+    Check.check(x, mut found)
+    found.leave(before)
+}
+
+impl<T: Check> Check for Option<T> {
+    fn check(x: Option<T>, mut found: Problems) { if x is .Some(v) { Check.check(v, mut found) } }
+}
+
+impl<T: Check> Check for Vec<T> {
+    fn check(x: Vec<T>, mut found: Problems) {
+        let before = found.path.len()
+        for i in 0..x.len() {
+            found.path.push_byte('[')
+            found.path.push_u64(i)
+            found.path.push_byte(']')
+            Check.check(x[i], mut found)
+            found.leave(before)
+        }
+    }
+}
+
+/// Checks a list or a map the way Qdrant checks its maps: without saying which value is wrong.
+pub fn check_unnamed<T: Check>(values: Named<T>, mut found: Problems) {
+    let bad: Vec<Vec<Problem>> = []
+    for i in 0..values.items.len() {
+        let problems = problems_of(values.items[i].1)
+        if problems.len() > 0 { bad.push(problems) }
+    }
+    for i in 0..bad.len() {
+        let before = found.enter(if bad.len() == 1 { "?" } else { "?[$i]" })
+        for p in bad[i] { found.add(p.field, p.why) }
+        found.leave(before)
+    }
+}
+
+/// A type that can have a smallest and a largest value.
+pub trait Ranged {
+    /// The value as text, if it is outside.
+    fn outside(x: Self, min: str, max: str) -> Option<str>
+}
+
+priv fn is_outside(x: f64, min: str, max: str) -> bool {
+    (min.len() > 0 && !(x >= (std.num.parse_f64(min) ?? 0.0))) || (max.len() > 0 && !(x <= (std.num.parse_f64(max) ?? 0.0)))
+}
+
+impl Ranged for u64 {
+    fn outside(x: u64, min: str, max: str) -> Option<str> { if is_outside(x.to_f64(), min, max) { .Some("$x") } else { .None } }
+}
+
+impl Ranged for u32 {
+    fn outside(x: u32, min: str, max: str) -> Option<str> { if is_outside(x.to_f64(), min, max) { .Some("$x") } else { .None } }
+}
+
+impl Ranged for f32 {
+    fn outside(x: f32, min: str, max: str) -> Option<str> { Ranged.outside(x.to_f64(), min, max) }
+}
+
+impl Ranged for f64 {
+    fn outside(x: f64, min: str, max: str) -> Option<str> { if is_outside(x, min, max) { .Some(to_text(x)) } else { .None } }
+}
+
+impl<T: Ranged> Ranged for Option<T> {
+    fn outside(x: Option<T>, min: str, max: str) -> Option<str> { if x is .Some(v) { Ranged.outside(v, min, max) } else { .None } }
+}
+
+/// Checks a number with `min` or `max`.
+pub fn check_range<T: Ranged>(x: T, name: str, min: str, max: str, why: str, mut found: Problems) {
+    let value = Ranged.outside(x, min, max) ?? { return }
+    if why.len() > 0 { found.add(name, why); return }
+    let must = if max.len() == 0 { "must be $min or larger" } else if min.len() == 0 { "must be $max or smaller" } else { "must be from $min to $max" }
+    found.add(name, "value $value invalid, $must")
+}
+
+/// A type that has a length.
+pub trait Sized {
+    /// The value as text, if it is shorter than `min`.
+    fn shorter(x: Self, min: u64) -> Option<str>
+}
+
+impl Sized for str {
+    fn shorter(x: str, min: u64) -> Option<str> { if std.text.char_count(x) < min { .Some(std.json.encode(x)) } else { .None } }
+}
+
+impl<T: Write> Sized for Vec<T> {
+    fn shorter(x: Vec<T>, min: u64) -> Option<str> { if x.len() < min { .Some(to_text(x)) } else { .None } }
+}
+
+impl<T: Sized> Sized for Option<T> {
+    fn shorter(x: Option<T>, min: u64) -> Option<str> { if x is .Some(v) { Sized.shorter(v, min) } else { .None } }
+}
+
+/// Checks a text or a list with `min_length`.
+pub fn check_length<T: Sized>(x: T, name: str, min: u64, why: str, mut found: Problems) {
+    let value = Sized.shorter(x, min) ?? { return }
+    found.add(name, if why.len() > 0 { why.clone() } else { "value $value invalid, must be at least $min characters" })
+}
