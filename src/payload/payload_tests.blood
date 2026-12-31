@@ -1,0 +1,122 @@
+namespace blooddb.payload
+
+priv fn route(path: str) -> Route { Route.of(blooddb.api.Path.parse(path) ?? blooddb.api.Path.key("?")) }
+
+/// JSON in its shortest form.
+priv fn short(json: str) -> Vec<u8> {
+    let r = blooddb.json.Reader.new()
+    let out = std.bytes.Bytes.new()
+    r.copy_to(json, mut out) ?? ()
+    out.into_vec()
+}
+
+priv fn as_text(b: [u8]) -> str { std.bytes.to_str(b) ?? "?" }
+
+priv fn found(json: str, path: str) -> str {
+    let src = short(json)
+    let spans: Vec<Span> = []
+    find(src, route(path), mut spans)
+    let all = ""
+    for s in spans {
+        if all.len() > 0 { all.push(" ") }
+        all.push(as_text(s.of(src)))
+    }
+    all
+}
+
+priv fn after_set(json: str, path: Option<str>, with: str) -> str {
+    let r: Option<Route> = if path is .Some(p) { .Some(route(p)) } else { .None }
+    as_text(set(short(json), r, short(with)))
+}
+
+priv fn after_remove(json: str, path: str) -> str { as_text(remove(short(json), route(path))) }
+
+priv fn shown(json: str, wanted: Wanted) -> str {
+    let out = std.bytes.Bytes.new()
+    write_wanted(short(json), wanted, mut out)
+    out.into_str_lossy()
+}
+
+priv const NESTED: str = r#"{"a": {"b": [{"c": 1}, {"c": 2}, {"d": {"e": 3}}]}, "f": 3, "g": ["g0", "g1", "g2"]}"#
+
+test "values are found the way Qdrant finds them" {
+    assert found(r#"{"a": {"b": {"c": 1}}, "d": 2}"#, "a.b") == r#"{"c":1}"#
+    assert found(r#"{"a": {"b": {"c": 1}}, "d": 2}"#, "a.b.c") == "1"
+    assert found(r#"{"a": {"b": {"c": 1}}, "d": 2}"#, "a.b.c.d") == ""
+    assert found(NESTED, "a.b") == r#"[{"c":1},{"c":2},{"d":{"e":3}}]"#
+    assert found(NESTED, "a.b[]") == r#"{"c":1} {"c":2} {"d":{"e":3}}"#
+    assert found(NESTED, "a.b[].c") == "1 2"
+    assert found(NESTED, "a.b[].d") == r#"{"e":3}"#
+    assert found(NESTED, "a.b[0]") == r#"{"c":1}"#
+    assert found(NESTED, "a.b[1].c") == "2"
+    assert found(NESTED, "g[2]") == r#""g2""#
+    assert found(NESTED, "a.b[3]") == ""
+    assert found(r#"{"arr1": [{"arr2": [{"a": 1, "b": 2}]}, {"arr2": [{"a": 3, "b": 4}, {"a": 5, "b": 6}]}]}"#, "arr1[].arr2[].a") == "1 3 5"
+    assert found(r#"{"arr": [{"a": [1, 2, 3]}, {"a": 4}, {"b": 5}]}"#, "arr[].a") == "[1,2,3] 4"
+    assert found(r#"{"arr": [{"a": [1, 2, 3]}, {"a": 4}, {"b": 5}]}"#, "arr[].a[]") == "1 2 3"
+    let nulls = r#"{"a": null, "b": [null, null], "c": []}"#
+    assert found(nulls, "a") == "null" && found(nulls, "a[]") == ""
+    assert found(nulls, "b") == "[null,null]" && found(nulls, "b[]") == "null null"
+    assert found(nulls, "c") == "[]" && found(nulls, "c[]") == "" && found(nulls, "d") == "" && found(nulls, "d[]") == ""
+    assert found("{}", "a") == ""
+}
+
+test "text with quotes, brackets and escapes doesn't confuse the search" {
+    let json = r#"{"x": "}\",\"a\":[1]", "y": ["]", "\\", {"a": "\"}"}], "a": true, "a b": "ä{"}"#
+    assert found(json, "a") == "true"
+    assert found(json, "y[2].a") == r#""\"}""#
+    assert found(json, r#""a b""#) == r#""ä{""#
+    assert found(r#"{"ab": 1, "a": 2}"#, "a") == "2"
+    assert found("{\"a\\nb\": 1}", "\"a\nb\"") == "1"
+}
+
+test "values are set the way Qdrant sets them" {
+    assert after_set(NESTED, .None, r#"{"c": 5}"#) == r#"{"a":{"b":[{"c":1},{"c":2},{"d":{"e":3}}]},"f":3,"g":["g0","g1","g2"],"c":5}"#
+    assert after_set(NESTED, .Some("a"), r#"{"b": 5}"#) == r#"{"a":{"b":5},"f":3,"g":["g0","g1","g2"]}"#
+    assert after_set(NESTED, .Some("a.b[1]"), r#"{"c": 5}"#) == r#"{"a":{"b":[{"c":1},{"c":5},{"d":{"e":3}}]},"f":3,"g":["g0","g1","g2"]}"#
+    assert after_set(NESTED, .Some("a.b[1]"), "{}") == r#"{"a":{"b":[{"c":1},{"c":2},{"d":{"e":3}}]},"f":3,"g":["g0","g1","g2"]}"#
+    assert after_set(r#"{"l": [1, {}]}"#, .Some("l[].x"), r#"{"y": 1}"#) == r#"{"l":[{"x":{"y":1}},{"x":{"y":1}}]}"#
+    assert after_set("{}", .None, r#"{"c": 1}"#) == r#"{"c":1}"#
+    assert after_set("{}", .Some("key1.key2"), r#"{"c": 1}"#) == r#"{"key1":{"key2":{"c":1}}}"#
+    assert after_set("{}", .Some("key1.key2[3]"), r#"{"c": 1}"#) == r#"{"key1":{"key2":[]}}"#
+    assert after_set("{}", .Some("key1.key2[0]"), r#"{"c": 1}"#) == r#"{"key1":{"key2":[]}}"#
+    assert after_set("{}", .Some("key1.key2[].key3"), r#"{"c": 1}"#) == r#"{"key1":{"key2":[]}}"#
+    assert after_set(r#"{"a": 10}"#, .Some("a.b.c"), r#"{"x": 1}"#) == r#"{"a":{"b":{"c":{"x":1}}}}"#
+}
+
+test "nulls remove their key, and the last member takes its place" {
+    assert after_set(r#"{"a": 1, "b": 2, "c": 3, "d": 4}"#, .None, r#"{"b": null}"#) == r#"{"a":1,"d":4,"c":3}"#
+    assert after_set(r#"{"a": 1, "b": 2}"#, .None, r#"{"x": 7, "a": null, "y": null}"#) == r#"{"x":7,"b":2}"#
+    assert after_set(r#"{"a": 1}"#, .None, r#"{"a": {"b": null}}"#) == r#"{"a":{"b":null}}"#
+}
+
+test "values are removed the way Qdrant removes them" {
+    let json = r#"{"a": 1, "b": {"c": 123, "e": {"f": [1,2,3], "g": 7, "i": [{"j": 1, "k": 2}, {"j": 3, "k": 4}]}}}"#
+    assert after_remove(json, "b.c") == r#"{"a":1,"b":{"e":{"f":[1,2,3],"g":7,"i":[{"j":1,"k":2},{"j":3,"k":4}]}}}"#
+    assert after_remove(json, "b.e.i[0].j") == r#"{"a":1,"b":{"c":123,"e":{"f":[1,2,3],"g":7,"i":[{"k":2},{"j":3,"k":4}]}}}"#
+    assert after_remove(json, "b.e.i[].k") == r#"{"a":1,"b":{"c":123,"e":{"f":[1,2,3],"g":7,"i":[{"j":1},{"j":3}]}}}"#
+    assert after_remove(json, "b.e.i[]") == r#"{"a":1,"b":{"c":123,"e":{"f":[1,2,3],"g":7,"i":[]}}}"#
+    assert after_remove(json, "b.e.f") == r#"{"a":1,"b":{"c":123,"e":{"i":[{"j":1,"k":2},{"j":3,"k":4}],"g":7}}}"#
+    for nowhere in ["k", "b.e.l", "a[]", "a.b", "b.e.f[0]", "b.e.f[9].a", "b[0].c"] { assert after_remove(json, nowhere) == as_text(short(json)) }
+    assert after_remove(r#"{"a": 1}"#, "a") == "{}"
+}
+
+priv fn only(paths: [str]) -> Wanted { .Only([route(p) for p in paths]) }
+priv fn all_but(paths: [str]) -> Wanted { .AllBut([route(p) for p in paths]) }
+
+test "answers have only the wanted parts" {
+    assert shown(NESTED, .Everything) == as_text(short(NESTED))
+    assert shown(NESTED, only(["a.b[].c"])) == r#"{"a":{"b":[{"c":1},{"c":2},{}]}}"#
+    assert shown(NESTED, only(["f", "a.b[].d"])) == r#"{"a":{"b":[{},{},{"d":{"e":3}}]},"f":3}"#
+    assert shown(NESTED, only(["g[0]"])) == r#"{"g":[]}"#
+    assert shown(NESTED, only(["f.x", "nope"])) == r#"{"f":3}"#
+    assert shown(NESTED, only([])) == "{}"
+    assert shown(NESTED, all_but(["a.b[].c", "f"])) == r#"{"a":{"b":[{},{},{"d":{"e":3}}]},"g":["g0","g1","g2"]}"#
+    assert shown(NESTED, all_but(["g[]", "a.b"])) == r#"{"a":{},"f":3,"g":[]}"#
+    assert shown(NESTED, all_but(["g[0]"])) == as_text(short(NESTED))
+}
+
+test "depth counts objects and lists" {
+    assert depth_of(short("{}")) == 1
+    assert depth_of(short(r#"{"a": [1, [2]], "b": "[[[["}"#)) == 3
+}

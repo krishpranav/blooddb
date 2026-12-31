@@ -1,0 +1,95 @@
+namespace blooddb.segment
+
+priv fn number(n: u64) -> blooddb.api.PointId { blooddb.api.PointId.number(n) }
+priv fn uuid(low: u64) -> blooddb.api.PointId { blooddb.api.PointId { is_uuid: true, high: 7, low } }
+
+priv fn dense(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    blooddb.math.encode(v, .F32, mut out)
+    out
+}
+
+priv fn specs() -> Vec<VectorSpec> {
+    [
+        VectorSpec { name: "", number: 0, form: .Dense { dim: 2, metric: .Dot, number: .F32, is_multi: false } },
+        VectorSpec { name: "many", number: 3, form: .Dense { dim: 2, metric: .Cosine, number: .F32, is_multi: true } },
+        VectorSpec { name: "words", number: 4, form: .Sparse { number: .F32 } },
+    ]
+}
+
+priv fn some_points() -> Vec<NewPoint> {
+    [
+        NewPoint { id: uuid(5), payload: std.bytes.of_str(r#"{"a":1}"#), vectors: [NewVector { number: 0, values: dense([1.0f32, 2.0f32]), dims: [] }] },
+        NewPoint { id: number(9), payload: [], vectors: [NewVector { number: 3, values: dense([1.0f32, 0.0f32, 0.0f32, 1.0f32]), dims: [] }] },
+        NewPoint { id: number(2), payload: std.bytes.of_str(r#"{"a":2}"#), vectors: [NewVector { number: 0, values: dense([3.0f32, 4.0f32]), dims: [] }, NewVector { number: 4, values: dense([0.5f32]), dims: [7u8, 0u8, 0u8, 0u8] }] },
+        NewPoint { id: number(9), payload: std.bytes.of_str(r#"{"a":3}"#), vectors: [NewVector { number: 3, values: dense([0.0f32, 1.0f32]), dims: [] }] },
+    ]
+}
+
+test "a segment has what was put in, sorted, and only the last of equal ids" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Segment.in_memory(NewPoints.new(some_points(), 12), specs())?
+        let t = s.table(100)
+        assert t.count() == 3 && t.visible_count() == 3
+        assert t.id(0) == number(2) && t.id(1) == number(9) && t.id(2) == uuid(5)
+        assert t.payload(0).to_vec() == std.bytes.of_str(r#"{"a":2}"#)
+        assert t.payload(1).to_vec() == std.bytes.of_str(r#"{"a":3}"#)
+        assert t.version(1) == 12
+        let all = specs()
+        let .Some(first) = t.vectors(all[0]) else { assert false; return }
+        assert first.count(t) == 2 && first.slot(1) == NOWHERE && first.slot(2) == 1 && first.row(1) == 2
+        assert first.values(1).to_vec() == dense([1.0f32, 2.0f32])
+        let .Some(many) = t.vectors(all[1]) else { assert false; return }
+        assert many.count(t) == 1 && many.span(0) == (0, 1)
+        let .Some(words) = t.vectors(all[2]) else { assert false; return }
+        assert words.dims_of(0).to_vec() == [7u8, 0u8, 0u8, 0u8].to_vec()
+        for row in 0u32..3 {
+            let again = Segment.in_memory(NewPoints.new([t.copy_row(row, all)], 12), all)?
+            assert again.table(100).copy_row(0, all) == t.copy_row(row, all)
+        }
+    }
+}
+
+test "points are found by id, whether ids are evenly spread or not" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        for spread in [1u64, 3, 1000000007] {
+            let points: Vec<NewPoint> = []
+            for i in 0u64..500 { points.push(NewPoint { id: number(random.below(500 * spread)), payload: [], vectors: [] }) }
+            for i in 0u64..100 { points.push(NewPoint { id: uuid(random.below(100 * spread)), payload: [], vectors: [] }) }
+            let s = Segment.in_memory(NewPoints.new(points, 1), [])?
+            let t = s.table(1)
+            let ids: Vec<blooddb.api.PointId> = [t.id(row) for row in 0u32..t.count().to_u32()]
+            for i in 1..ids.len() { assert ids[i - 1] < ids[i] }
+            for i in 0..ids.len() { assert t.find(ids[i]) == .Some(i.to_u32()) }
+            for _ in 0u64..300 {
+                let wanted = if random.below(2) == 0 { number(random.below(500 * spread)) } else { uuid(random.below(100 * spread)) }
+                let from = 0u64
+                while from < ids.len() && ids[from] < wanted { from = from + 1 }
+                assert t.first_from(wanted).to_u64() == from
+                assert (t.find(wanted) is .Some(_)) == ids.contains(wanted)
+            }
+        }
+    }
+}
+
+test "rows go at one change and stay visible for whoever looks from before it" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Segment.in_memory(NewPoints.new(some_points(), 1), specs())?
+        let before = s.table(4)
+        s.mark_gone(1, 5)
+        s.mark_gone(1, 9)
+        assert s.gone_at(1) == 5 && s.gone_count() == 1
+        assert before.is_visible(1) && s.table(4).is_visible(1) && !s.table(5).is_visible(1)
+        assert s.table(5).visible_count() == 2 && s.table(4).visible_count() == 3
+        assert s.table(5).may_have(number(9), number(9)) && !s.table(5).may_have(number(0), number(1)) && !s.table(5).may_have(uuid(6), uuid(9))
+    }
+}
+
+test "an empty segment is fine" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Segment.in_memory(NewPoints.new([], 1), specs())?
+        assert s.table(1).count() == 0 && s.table(1).find(number(1)) is .None && s.table(1).first_from(uuid(1)) == 0
+        assert !s.table(1).may_have(number(0), uuid(0))
+    }
+}

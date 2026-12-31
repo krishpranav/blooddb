@@ -1,0 +1,119 @@
+/// Writing rows as the parts of a segment.
+namespace blooddb.segment
+
+priv const NUMBERS: u32 = 1
+priv const UUIDS: u32 = 2
+priv const VERSIONS: u32 = 3
+priv const PAYLOAD_ENDS: u32 = 4
+priv const PAYLOADS: u32 = 5
+/// The counts of rows and of ids that are numbers, and the version of all rows if they share one.
+priv const HEAD: u32 = 6
+/// Parts of the vectors with the number that is the part's index.
+priv const VALUES: u32 = 10
+/// The row of every slot, and the slot of every row. Only if some rows have no vector: otherwise
+/// both are the same.
+priv const ROW_OF_SLOT: u32 = 11
+priv const SLOT_OF_ROW: u32 = 12
+/// Where the values of every slot end, counted in vectors or, for sparse ones, in values. Not
+/// there if every slot has exactly one vector.
+priv const ENDS: u32 = 13
+priv const DIMS: u32 = 14
+
+/// Stands for "no slot".
+pub const NOWHERE: u32 = 0xFFFF_FFFF
+
+/// Numbers that are collected and then written as one part.
+priv struct Column { bytes: Vec<u8> }
+priv fn column(rows: u64, size: u64) -> Column { Column { bytes: Vec.with_capacity_u8(rows * size) } }
+
+/// Writes all rows of `o` with the vectors that `specs` lists.
+pub fn write<O: Origin>(o: O, specs: [VectorSpec], mut w: blooddb.disk.PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = o.count()
+    let numbers = write_ids(o, mut w)?
+    let first = if count == 0 { 0u64 } else { o.version(0) }
+    let has_one_version = true
+    for row in 0..count { if o.version(row) != first { has_one_version = false; break } }
+    w.begin(blooddb.disk.Key { kind: HEAD })
+    w.add_u64s([count, numbers, if has_one_version { first } else { 0u64 }])?
+    if !has_one_version {
+        w.begin(blooddb.disk.Key { kind: VERSIONS })
+        let c = column(count, 8)
+        for row in 0..count { c.bytes.push_u64_le(o.version(row)) }
+        w.add(c.bytes)?
+    }
+    let ends = column(count, 8)
+    let end = 0u64
+    for row in 0..count { end = end + o.payload(row).len(); ends.bytes.push_u64_le(end) }
+    w.begin(blooddb.disk.Key { kind: PAYLOAD_ENDS })
+    w.add(ends.bytes)?
+    w.begin(blooddb.disk.Key { kind: PAYLOADS })
+    for row in 0..count { w.add(o.payload(row))? }
+    for spec in specs { write_vectors(o, spec, mut w)? }
+}
+
+/// Writes the ids and returns how many of them are numbers.
+priv fn write_ids<O: Origin>(o: O, mut w: blooddb.disk.PartsWriter) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = o.count()
+    let ids = column(count, 8)
+    let numbers = 0u64
+    while numbers < count {
+        let id = o.id(numbers)
+        if id.is_uuid { break }
+        ids.bytes.push_u64_le(id.low)
+        numbers = numbers + 1
+    }
+    w.begin(blooddb.disk.Key { kind: NUMBERS })
+    w.add(ids.bytes)?
+    if numbers < count {
+        let uuids = column(count - numbers, 16)
+        for row in numbers..count {
+            uuids.bytes.push_u64_le(o.id(row).high)
+            uuids.bytes.push_u64_le(o.id(row).low)
+        }
+        w.begin(blooddb.disk.Key { kind: UUIDS })
+        w.add(uuids.bytes)?
+    }
+    numbers
+}
+
+priv fn write_vectors<O: Origin>(o: O, spec: VectorSpec, mut w: blooddb.disk.PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let count = o.count()
+    let owners: Vec<u32> = []
+    for row in 0..count { if o.has(spec.number, row) { owners.push(row.to_u32()) } }
+    if owners.len() == 0 { return }
+    let index = spec.number
+    if owners.len() < count {
+        w.begin(blooddb.disk.Key { kind: ROW_OF_SLOT, index })
+        w.add_u32s(owners)?
+        let slots = Vec.filled<u32>(count, NOWHERE)
+        for s in 0..owners.len() { slots[owners[s].to_u64()] = s.to_u32() }
+        w.begin(blooddb.disk.Key { kind: SLOT_OF_ROW, index })
+        w.add_u32s(slots)?
+    }
+    w.begin(blooddb.disk.Key { kind: VALUES, index })
+    for row in owners { w.add(o.values(index, row.to_u64()))? }
+    let unit = match spec.form {
+        .Dense { is_multi: false, .. } => return,
+        .Dense { dim, number, .. } => dim * number.size(),
+        .Sparse { number } => number.size(),
+    }
+    let ends = column(owners.len(), 8)
+    let end = 0u64
+    for row in owners { end = end + o.values(index, row.to_u64()).len() / unit; ends.bytes.push_u64_le(end) }
+    w.begin(blooddb.disk.Key { kind: ENDS, index })
+    w.add(ends.bytes)?
+    if spec.form is .Sparse { .. } {
+        w.begin(blooddb.disk.Key { kind: DIMS, index })
+        for row in owners { w.add(o.dims(index, row.to_u64()))? }
+    }
+}
+
+/// About how many bytes the rows of `o` take.
+pub fn room_for<O: Origin>(o: O, specs: [VectorSpec]) -> u64 {
+    let total = 4096u64 + o.count() * 24
+    for row in 0..o.count() {
+        total = total + o.payload(row).len()
+        for spec in specs { if o.has(spec.number, row) { total = total + o.values(spec.number, row).len() + o.dims(spec.number, row).len() + 16 } }
+    }
+    total
+}

@@ -1,0 +1,243 @@
+/// Reading segments.
+namespace blooddb.segment
+
+pub struct Segment {
+    priv parts: blooddb.disk.Parts,
+    pub count: u64,
+    /// How many ids are numbers. The rows after them have UUIDs.
+    priv numbers: u64,
+    /// The version of all rows. 0 if every row has its own.
+    priv version: u64,
+    /// For every row the number of the change that replaced or deleted it, 0 if none did.
+    priv gone: Vec<std.sync.Atomic<u64>>,
+    priv gone_count: std.sync.Atomic<u64>,
+}
+
+pub fn Segment.new(move parts: blooddb.disk.Parts) -> Segment fails { blooddb.disk.Damaged } {
+    let head = parts.get(blooddb.disk.Key { kind: HEAD })
+    if head.len() != 24 { fail blooddb.disk.Damaged { why: "the segment has no head" } }
+    let (count, numbers, version) = (std.bytes.load_u64_le(head, 0), std.bytes.load_u64_le(head, 8), std.bytes.load_u64_le(head, 16))
+    if numbers > count || parts.get(blooddb.disk.Key { kind: NUMBERS }).len() != numbers * 8
+        || parts.get(blooddb.disk.Key { kind: UUIDS }).len() != (count - numbers) * 16
+        || parts.get(blooddb.disk.Key { kind: PAYLOAD_ENDS }).len() != count * 8 {
+        fail blooddb.disk.Damaged { why: "the segment's parts don't fit together" }
+    }
+    Segment { parts, count, numbers, version, gone: Vec.zeroed_atomic_u64(count), gone_count: std.sync.Atomic.new<u64>(0) }
+}
+
+/// A segment in memory.
+pub fn Segment.in_memory<O: Origin>(o: O, specs: [VectorSpec]) -> Segment needs { std.sys.Fs, blooddb.disk.Pages } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.in_memory(room_for(o, specs))
+    match try write(o, specs, mut w) {
+        .Ok(_) => Segment.new(w.finish(.Often)?)?,
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
+pub fn Segment.parts(s: Segment) -> view blooddb.disk.Parts from { s } { s.parts }
+
+/// How many rows are gone, whoever looks.
+pub fn Segment.gone_count(s: Segment) -> u64 { s.gone_count.load(.Relaxed) }
+
+/// The change that replaced or deleted the row, 0 if none did.
+@inline
+pub fn Segment.gone_at(s: Segment, row: u32) -> u64 { std.sync.Atomic.load<u64>(s.gone[row.to_u64()], .Acquire) }
+
+/// Marks a row as gone since the change `op`. Only the one writer of a collection may do so.
+pub fn Segment.mark_gone(s: Segment, row: u32, op: u64) {
+    if s.gone_at(row) != 0 { return }
+    std.sync.Atomic.store<u64>(s.gone[row.to_u64()], op, .Release)
+    let _ = std.sync.Atomic.fetch_add<u64>(s.gone_count, 1, .Relaxed)
+}
+
+/// A segment as it is after one change and before the next one.
+pub struct Table {
+    pub segment: view Segment,
+    /// Rows that are gone since this change or an earlier one can't be seen.
+    pub op: u64,
+    priv numbers: [u8],
+    priv uuids: [u8],
+    priv versions: [u8],
+    priv ends: [u8],
+    priv payloads: [u8],
+    priv is_whole: bool,
+}
+
+pub fn Segment.table(s: Segment, op: u64) -> Table {
+    Table {
+        segment: s,
+        op,
+        numbers: s.parts.get(blooddb.disk.Key { kind: NUMBERS }),
+        uuids: s.parts.get(blooddb.disk.Key { kind: UUIDS }),
+        versions: s.parts.get(blooddb.disk.Key { kind: VERSIONS }),
+        ends: s.parts.get(blooddb.disk.Key { kind: PAYLOAD_ENDS }),
+        payloads: s.parts.get(blooddb.disk.Key { kind: PAYLOADS }),
+        is_whole: s.gone_count() == 0,
+    }
+}
+
+pub fn Table.count(t: Table) -> u64 { t.segment.count }
+
+/// Whether the row still counts.
+@inline
+pub fn Table.is_visible(t: Table, row: u32) -> bool {
+    if t.is_whole { return true }
+    let gone = t.segment.gone_at(row)
+    gone == 0 || gone > t.op
+}
+
+/// How many rows can be seen.
+pub fn Table.visible_count(t: Table) -> u64 {
+    if t.is_whole { return t.segment.count }
+    let n = 0u64
+    for row in 0..t.segment.count.to_u32() { if t.is_visible(row) { n = n + 1 } }
+    n
+}
+
+@inline
+pub fn Table.id(t: Table, row: u32) -> blooddb.api.PointId {
+    let i = row.to_u64()
+    if i < t.segment.numbers { return blooddb.api.PointId.number(std.bytes.load_u64_le(t.numbers, i * 8)) }
+    let at = (i - t.segment.numbers) * 16
+    blooddb.api.PointId { is_uuid: true, high: std.bytes.load_u64_le(t.uuids, at), low: std.bytes.load_u64_le(t.uuids, at + 8) }
+}
+
+@inline
+pub fn Table.version(t: Table, row: u32) -> u64 { if t.versions.len() == 0 { t.segment.version } else { std.bytes.load_u64_le(t.versions, row.to_u64() * 8) } }
+
+/// The payload as JSON, nothing if the point has none.
+@inline
+pub fn Table.payload(t: Table, row: u32) -> [u8] {
+    let i = row.to_u64()
+    let from = if i == 0 { 0u64 } else { std.bytes.load_u64_le(t.ends, i * 8 - 8) }
+    t.payloads[from..std.bytes.load_u64_le(t.ends, i * 8)]
+}
+
+/// The first row whose id isn't less than `id`.
+pub fn Table.first_from(t: Table, id: blooddb.api.PointId) -> u32 {
+    if !id.is_uuid { return first_number_from(t.numbers, id.low).to_u32() }
+    let (low, high) = (0u64, t.uuids.len() / 16)
+    while low < high {
+        let middle = (low + high) / 2
+        let there = std.bytes.load_u64_le(t.uuids, middle * 16)
+        let is_less = there < id.high || (there == id.high && std.bytes.load_u64_le(t.uuids, middle * 16 + 8) < id.low)
+        if is_less { low = middle + 1 } else { high = middle }
+    }
+    (t.segment.numbers + low).to_u32()
+}
+
+/// The first of the sorted `numbers`, 8 bytes each, that isn't less than `wanted`. Tries the place
+/// where it would be if they were evenly spread, since ids are often 1, 2, 3 and so on.
+priv fn first_number_from(numbers: [u8], wanted: u64) -> u64 {
+    let count = numbers.len() / 8
+    if count == 0 { return 0 }
+    let (first, last) = (std.bytes.load_u64_le(numbers, 0), std.bytes.load_u64_le(numbers, count * 8 - 8))
+    if wanted <= first { return 0 }
+    if wanted > last { return count }
+    // From here on the number at `low` is less than `wanted`, and the one at `high` isn't.
+    let (low, high) = (0u64, count - 1)
+    let guess = ((wanted - first).to_f64() / (last - first).to_f64() * high.to_f64()).to_u64()
+    if guess > low && guess < high {
+        if std.bytes.load_u64_le(numbers, guess * 8) < wanted { low = guess } else {
+            high = guess
+            if std.bytes.load_u64_le(numbers, guess * 8 - 8) < wanted { return guess }
+        }
+    }
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if std.bytes.load_u64_le(numbers, middle * 8) < wanted { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// The row of a point, visible or not.
+pub fn Table.find(t: Table, id: blooddb.api.PointId) -> Option<u32> {
+    let row = t.first_from(id)
+    if row.to_u64() < t.segment.count && t.id(row) == id { .Some(row) } else { .None }
+}
+
+/// Whether some id between `first` and `last` could be here.
+pub fn Table.may_have(t: Table, first: blooddb.api.PointId, last: blooddb.api.PointId) -> bool {
+    let count = t.segment.count
+    count > 0 && t.id(0) <= last && first <= t.id((count - 1).to_u32())
+}
+
+/// The vectors with one number in a segment.
+pub struct Vectors {
+    pub number: u32,
+    /// All of them side by side. For sparse vectors their values, as rows of one number.
+    pub rows: blooddb.math.Rows,
+    priv owners: [u8],
+    priv slots: [u8],
+    priv ends: [u8],
+    pub dims: [u8],
+    pub metric: blooddb.math.Metric,
+    pub is_multi: bool,
+    pub is_sparse: bool,
+}
+
+/// The vectors that `spec` tells of, if any row has one.
+pub fn Table.vectors(t: Table, spec: VectorSpec) -> Option<Vectors> {
+    let index = spec.number
+    if !t.segment.parts.has(blooddb.disk.Key { kind: VALUES, index }) { return .None }
+    let (dim, metric, number, is_multi, is_sparse) = match spec.form {
+        .Dense { dim, metric, number, is_multi } => (dim, metric, number, is_multi, false),
+        .Sparse { number } => (1u64, blooddb.math.Metric.Dot, number, false, true),
+    }
+    .Some(Vectors {
+        number: index,
+        rows: blooddb.math.Rows { bytes: t.segment.parts.get(blooddb.disk.Key { kind: VALUES, index }), dim, number, is_scaled: metric == .Cosine && number != .U8 },
+        owners: t.segment.parts.get(blooddb.disk.Key { kind: ROW_OF_SLOT, index }),
+        slots: t.segment.parts.get(blooddb.disk.Key { kind: SLOT_OF_ROW, index }),
+        ends: t.segment.parts.get(blooddb.disk.Key { kind: ENDS, index }),
+        dims: t.segment.parts.get(blooddb.disk.Key { kind: DIMS, index }),
+        metric,
+        is_multi,
+        is_sparse,
+    })
+}
+
+/// How many points have such a vector.
+pub fn Vectors.count(v: Vectors, t: Table) -> u64 { if v.owners.len() == 0 { t.segment.count } else { v.owners.len() / 4 } }
+
+/// Where the vector of a row is among the vectors, or [[NOWHERE]].
+@inline
+pub fn Vectors.slot(v: Vectors, row: u32) -> u32 { if v.slots.len() == 0 { row } else { std.bytes.load_u32_le(v.slots, row.to_u64() * 4) } }
+
+/// The row that a vector belongs to.
+@inline
+pub fn Vectors.row(v: Vectors, slot: u32) -> u32 { if v.owners.len() == 0 { slot } else { std.bytes.load_u32_le(v.owners, slot.to_u64() * 4) } }
+
+/// Which of the stored rows belong to a slot: from the first up to but without the second.
+@inline
+pub fn Vectors.span(v: Vectors, slot: u32) -> (u64, u64) {
+    let i = slot.to_u64()
+    if v.ends.len() == 0 { return (i, i + 1) }
+    (if i == 0 { 0u64 } else { std.bytes.load_u64_le(v.ends, i * 8 - 8) }, std.bytes.load_u64_le(v.ends, i * 8))
+}
+
+/// The bytes of the vector of a slot, or of all its vectors.
+pub fn Vectors.values(v: Vectors, slot: u32) -> [u8] {
+    let (from, to) = v.span(slot)
+    v.rows.bytes[from * v.rows.stride()..to * v.rows.stride()]
+}
+
+/// The dimensions of a sparse vector.
+pub fn Vectors.dims_of(v: Vectors, slot: u32) -> [u8] {
+    let (from, to) = v.span(slot)
+    v.dims[from * 4..to * 4]
+}
+
+/// The vector of one row as it's stored, nothing if the row has none.
+pub fn Vectors.of(v: Vectors, row: u32) -> Option<NewVector> {
+    let slot = v.slot(row)
+    if slot == NOWHERE { return .None }
+    .Some(NewVector { number: v.number, values: v.values(slot).to_vec(), dims: if v.is_sparse { v.dims_of(slot).to_vec() } else { [] } })
+}
+
+/// A row as a new point, to be changed and written again.
+pub fn Table.copy_row(t: Table, row: u32, specs: [VectorSpec]) -> NewPoint {
+    let vectors: Vec<NewVector> = []
+    for spec in specs { if t.vectors(spec) is .Some(v) { if v.of(row) is .Some(x) { vectors.push(x) } } }
+    NewPoint { id: t.id(row), payload: t.payload(row).to_vec(), vectors }
+}
