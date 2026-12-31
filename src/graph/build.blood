@@ -38,15 +38,14 @@ priv const LAYER_LEAST: u64 = 128
 priv struct Material {
     codes: view blooddb.codes.Codes,
     sides: view Sides,
-    rows: [f32],
-    dim: u64,
+    rows: blooddb.math.Rows,
     /// The score of a vector with itself, from which distances are measured.
     top: f32,
 }
 
 /// The links between the rows `ids`, by their places in `ids`.
 priv fn link_all(m: Material, ids: [u32], degree: u64, options: BuildOptions, seed: u64) -> Vec<u32> needs { std.tasks.Tasks } {
-    let copies = find_copies(m.codes, m.rows, m.dim, ids)
+    let copies = find_copies(m.codes, m.rows, ids)
     let places = without_copies(ids.len(), copies)
     let kept: Vec<u32> = [ids[place.to_u64()] for place in places]
     let groups = split_into_groups(m.codes, kept, [options.first_spread, options.second_spread], seed)
@@ -92,35 +91,37 @@ priv fn choose_layers(count: u64, seed: u64) -> Vec<Vec<u32>> {
 }
 
 /// The place of the row nearest to `centre` among `ids`.
-priv fn nearest_to(rows: [f32], dim: u64, ids: [u32], centre: [f32]) -> u32 {
+priv fn nearest_to(rows: blooddb.math.Rows, ids: [u32], centre: [f32]) -> u32 {
     let best = 0u64
+    let v = Vec.filled<f32>(rows.dim, 0.0f32)
     for place in 0..ids.len() {
-        best = std.num.max<u64>(best, blooddb.math.pack(place.to_u32(), blooddb.math.dot(centre, blooddb.math.row(rows, dim, ids[place]))))
+        rows.read(ids[place], mut v)
+        best = std.num.max<u64>(best, blooddb.math.pack(place.to_u32(), blooddb.math.dot(centre, v)))
     }
     if best == 0 { 0u32 } else { blooddb.math.packed_id(best) }
 }
 
-/// Builds the graph of `rows`, `dim` floats each. For `Dot` over vectors of length 1, `is_unit`
-/// tells the builder that a score of 1 is a perfect match.
-pub fn build(rows: [f32], dim: u64, metric: blooddb.math.Metric, is_unit: bool, centre: [f32], options: BuildOptions) -> Graph needs { std.tasks.Tasks }
-    requires dim > 0 && rows.len() % dim == 0 && rows.len() / dim <= MAX_NODES && options.degree >= 2 && options.near > 0 && options.reserve > 0 {
-    let count = rows.len() / dim
-    if count == 0 { return Graph { bottom: Layer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0 } }
-    let codes = blooddb.codes.Codes.from_rows(rows, dim, metric)
-    let sides = sides_of(rows, dim)
-    let m = Material { codes, sides, rows, dim, top: if is_unit { 1.0f32 } else { 0.0f32 } }
+/// Builds the graph of `rows`. For `Dot` over vectors of length 1, `is_unit` tells the builder that a
+/// score of 1 is a perfect match.
+pub fn build(rows: blooddb.math.Rows, metric: blooddb.math.Metric, is_unit: bool, centre: [f32], options: BuildOptions) -> Built needs { std.tasks.Tasks }
+    requires rows.dim > 0 && rows.len() <= MAX_NODES && options.degree >= 2 && options.near > 0 && options.reserve > 0 {
+    let count = rows.len()
+    if count == 0 { return Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0 } }
+    let codes = blooddb.codes.Codes.from_rows(rows, metric)
+    let sides = sides_of(rows)
+    let m = Material { codes, sides, rows: rows.clone(), top: if is_unit { 1.0f32 } else { 0.0f32 } }
     // Distances to the best possible score only make sense when there is one.
     let slack = if metric == .Dot && !is_unit { 1.0f32 } else { options.slack }
     let options = BuildOptions { slack, ..options }
     let random = std.rand.seeded(options.seed)
     let ids: Vec<u32> = [i.to_u32() for i in 0..count]
-    let bottom = Layer { degree: options.degree, links: link_all(m, ids, options.degree, options, random.next()), below: [] }
-    let upper: Vec<Layer> = []
+    let bottom = BuiltLayer { degree: options.degree, links: link_all(m, ids, options.degree, options, random.next()), below: [] }
+    let upper: Vec<BuiltLayer> = []
     let degree = options.degree / 2
     for members in choose_layers(count, random.next()) {
         ids = [ids[place.to_u64()] for place in members]
-        upper.push(Layer { degree, links: link_all(m, ids, degree, options, random.next()), below: members.clone() })
+        upper.push(BuiltLayer { degree, links: link_all(m, ids, degree, options, random.next()), below: members.clone() })
     }
     upper.reverse()
-    Graph { bottom, upper, entry: nearest_to(rows, dim, ids, centre) }
+    Built { bottom, upper, entry: nearest_to(rows, ids, centre) }
 }

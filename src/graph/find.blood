@@ -1,12 +1,13 @@
-/// Answering queries: a walk guided by sketches, then an exact check of the best candidates.
+/// Finding candidates for a query: a walk down the layers of a graph, guided by sketches or, for short
+/// vectors, by the vectors themselves.
 namespace blooddb.graph
 
 /// How much work a search does.
 @derive(Eq, Show, Copy)
 pub struct Effort {
-    /// Candidates the walk keeps.
+    /// Candidates that lead the walk.
     pub walk: u64,
-    /// Candidates compared in full afterwards.
+    /// Candidates to return, for an exact comparison afterwards.
     pub check: u64,
     /// Candidates kept in each upper layer.
     pub above: u64 = 8,
@@ -17,63 +18,74 @@ pub struct Effort {
 /// How many of the best nodes of one layer the walk of the next layer starts from.
 priv const START_COUNT: u64 = 4
 
-/// A graph and the sketches that guide walks over it. The vectors themselves are kept elsewhere.
+/// What tells how near the nodes of a layer are.
+pub enum Guide { Sketched(blooddb.sketch.Sketches), Exact(blooddb.math.Rows) }
+
+/// A graph and its guides, in memory or in a file.
 pub struct Index {
-    priv graph: Graph,
-    priv sketches: blooddb.sketch.Sketches,
-    /// Sketches of the nodes of each upper layer, side by side so that walks stay in the cache.
-    priv above: Vec<blooddb.sketch.Sketches>,
+    pub bottom: Layer,
+    pub guide: Guide,
+    /// The layers above, the smallest first, with their nodes' own guides side by side, so that walks
+    /// stay in the processor's cache.
+    pub upper: Vec<(Layer, Guide)>,
+    /// Where searches start: a place in the smallest layer.
+    pub entry: u32,
 }
 
-/// Builds the index of `rows`, `dim` floats each. `is_unit` says that every row has length 1.
-pub fn Index.build(rows: [f32], dim: u64, metric: blooddb.math.Metric, is_unit: bool, options: BuildOptions) -> Index needs { std.tasks.Tasks }
-    requires dim > 0 && rows.len() % dim == 0 && rows.len() / dim <= MAX_NODES && options.degree >= 2 && options.near > 0 && options.reserve > 0 {
-    let sketches = blooddb.sketch.Sketches.new(blooddb.sketch.centre_of(rows, dim))
-    sketches.encode_all(rows)
-    let graph = build(rows, dim, metric, is_unit, sketches.centre(), options)
-    let above: Vec<blooddb.sketch.Sketches> = []
-    for i in 0..graph.upper.len() { above.push(sketches.part(ids_of(graph, i))) }
-    Index { graph, sketches, above }
+/// A query, prepared for walks.
+pub struct Aim {
+    /// For sketched graphs.
+    pub sketched: Option<blooddb.sketch.SketchQuery>,
+    /// The query, stored like the rows.
+    pub bytes: Vec<u8>,
+    pub metric: blooddb.math.Metric,
+    /// The best score there can be, from which distances are measured.
+    pub top: f32,
 }
 
-pub fn Index.graph(x: Index) -> view Graph { x.graph }
-
-/// The ids of the nodes of upper layer `level`.
-priv fn ids_of(g: Graph, level: u64) -> Vec<u32> {
-    let ids = g.upper[level].below.clone()
-    for l in level + 1..g.upper.len() { ids = [g.upper[l].below[id.to_u64()] for id in ids] }
-    ids
-}
-
-/// The best `limit` vectors for a query, best first. `rows` are the vectors the index was built from.
-pub fn Index.find(x: Index, mut walker: Walker, rows: [f32], query: [f32], limit: u64, effort: Effort) -> Vec<Hit> {
-    if x.graph.len() == 0 || limit == 0 { return [] }
-    let prepared = x.sketches.prepare(query)
-    let from: Vec<u32> = [x.graph.entry]
-    for level in 0..x.graph.upper.len() {
-        let layer: view Layer = x.graph.upper[level]
-        let sketches: view blooddb.sketch.Sketches = x.above[level]
-        walker.walk(layer, from, effort.above, Stop { after: 0, reach: 0.0, top: 0.0 }, |ids: [u32], mut scores: [f32]| -> () { sketches.estimate_each(prepared, ids, mut scores) })
-        from = [layer.below[walker.hit(i).id.to_u64()] for i in 0..std.num.min<u64>(START_COUNT, walker.found())]
+priv fn score_by(guide: Guide, aim: Aim, ids: [u32], mut scores: [f32]) {
+    match guide {
+        .Sketched(s) => if aim.sketched is .Some(q) { s.estimate_each(q, ids, mut scores) },
+        .Exact(rows) => blooddb.math.score_each(aim.metric, aim.bytes, rows, ids, mut scores)
     }
-    let sketches: view blooddb.sketch.Sketches = x.sketches
-    walker.walk(x.graph.bottom, from, std.num.max<u64>(effort.walk, limit), Stop { after: limit - 1, reach: effort.reach, top: 1.0 }, |ids: [u32], mut scores: [f32]| -> () {
-        sketches.estimate_each(prepared, ids, mut scores)
-    })
-    let count = std.num.min<u64>(std.num.max<u64>(effort.check, limit), walker.found())
-    check(rows, query, [walker.hit(i).id for i in 0..count], limit)
 }
 
-/// The best `limit` of `ids` by their true scores, best first. Equal scores go by the lower id, so
-/// that the same search always gives the same answer.
-pub fn check(rows: [f32], query: [f32], ids: [u32], limit: u64) -> Vec<Hit> {
-    let scores = Vec.filled<f32>(ids.len(), 0.0f32)
-    blooddb.math.dot_each(query, rows, ids, mut scores)
-    let order: Vec<u64> = [blooddb.math.pack(ids[i], scores[i]) for i in 0..ids.len()]
-    order.sort_u64()
-    order.reverse()
-    [
-        Hit { id: blooddb.math.packed_id(order[i]), score: blooddb.math.packed_score(order[i]) }
-        for i in 0..std.num.min<u64>(limit, order.len())
-    ]
+/// Where the walk of the bottom layer should start.
+priv fn Index.descend(x: Index, mut walker: Walker, aim: Aim, above: u64) -> Vec<u32> {
+    let from: Vec<u32> = [x.entry]
+    for (layer, guide) in x.upper {
+        walker.walk(layer, from, above, Stop { after: 0, reach: 0.0, top: 0.0 }, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+        from = [layer.place_below(walker.hit(i).id) for i in 0..std.num.min<u64>(START_COUNT, walker.found())]
+    }
+    from
+}
+
+/// The best `effort.check` nodes for a query by the guide, best first. `limit` of them are wanted in the
+/// end.
+pub fn Index.find(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort) -> Vec<Hit> {
+    if x.bottom.len() == 0 || limit == 0 { return [] }
+    let from = x.descend(mut walker, aim, effort.above)
+    let room = std.num.max<u64>(std.num.max<u64>(effort.walk, effort.check), limit)
+    let stop = Stop { after: limit - 1, reach: effort.reach, top: aim.top }
+    // One loop for each kind of guide: this is where the time goes.
+    match x.guide {
+        .Sketched(s) => if aim.sketched is .Some(q) {
+            walker.walk(x.bottom, from, room, stop, |ids: [u32], mut scores: [f32]| -> () { s.estimate_each(q, ids, mut scores) })
+        },
+        .Exact(rows) => walker.walk(x.bottom, from, room, stop, |ids: [u32], mut scores: [f32]| -> () {
+            blooddb.math.score_each(aim.metric, aim.bytes, rows, ids, mut scores)
+        })
+    }
+    [walker.hit(i) for i in 0..std.num.min<u64>(std.num.max<u64>(effort.check, limit), walker.found())]
+}
+
+/// [[Index.find]] among the nodes `accept` accepts. None if that takes scoring more than `most` nodes:
+/// then it is quicker to look at every acceptable node.
+pub fn Index.find_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort, most: u64, accept: A) -> Option<Vec<Hit>> {
+    if x.bottom.len() == 0 || limit == 0 { return .Some([]) }
+    let from = x.descend(mut walker, aim, effort.above)
+    let among = Among { walk: std.num.max<u64>(effort.walk, limit), keep: std.num.max<u64>(effort.check, limit), most }
+    let stop = Stop { after: limit - 1, reach: effort.reach, top: aim.top }
+    if !walker.walk_among<A>(x.bottom, from, among, stop, accept, |ids: [u32], mut scores: [f32]| -> () { score_by(x.guide, aim, ids, mut scores) }) { return .None }
+    .Some(walker.kept())
 }

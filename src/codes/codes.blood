@@ -52,37 +52,33 @@ priv fn round_into(v: [f32], unit: f32, mut out: [u8]) {
     }
 }
 
-/// Rounds `rows`, each `dim` floats. For `Manhattan` the scores are those of `Euclid`, which ranks
-/// neighbours almost the same way.
-pub fn Codes.from_rows(rows: [f32], dim: u64, metric: blooddb.math.Metric) -> Codes needs { std.tasks.Tasks }
-    requires dim > 0 && rows.len() % dim == 0 {
-    let count = rows.len() / dim
+/// Rounds `rows`. For `Manhattan` the scores are those of `Euclid`, which ranks neighbours almost
+/// the same way.
+pub fn Codes.from_rows(rows: blooddb.math.Rows, metric: blooddb.math.Metric) -> Codes needs { std.tasks.Tasks } requires rows.dim > 0 {
+    let dim = rows.dim
+    let count = rows.len()
     let stride = (dim + STEP - 1) / STEP * STEP
-    let units = Vec.filled<f32>(count, 0.0f32)
-    std.tasks.par_for_chunks_mut(mut units.view_of_mut(), TASK_ROWS, |task: u64, mut part: [f32]| -> () {
+    let is_distance = metric is .Euclid | .Manhattan
+    // For every row, what one step is worth and the offset.
+    let pairs = Vec.filled<(f32, f32)>(count, (0.0f32, 0.0f32))
+    std.tasks.par_for_chunks_mut(mut pairs.view_of_mut(), TASK_ROWS, |task: u64, mut part: [(f32, f32)]| -> () {
+        let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() {
-            let at = (task * TASK_ROWS + i) * dim
-            part[i] = reach(rows[at..at + dim]) / TOP
+            rows.read((task * TASK_ROWS + i).to_u32(), mut v)
+            part[i] = (reach(v) / TOP, if is_distance { -0.5f32 * blooddb.math.dot(v, v) } else { 0.0f32 })
         }
     })
-    let steps: view Vec<f32> = units
-    let numbers = Vec.filled<u8>(count * stride, 0u8)
+    let known: view Vec<(f32, f32)> = pairs
+    let numbers = Vec.zeroed_u8(count * stride)
     std.tasks.par_for_chunks_mut(mut numbers.view_of_mut(), TASK_ROWS * stride, |task: u64, mut part: [u8]| -> () {
+        let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() / stride {
             let id = task * TASK_ROWS + i
-            round_into(rows[id * dim..(id + 1) * dim], steps[id], mut part[i * stride..(i + 1) * stride])
+            rows.read(id.to_u32(), mut v)
+            round_into(v, known[id].0, mut part[i * stride..(i + 1) * stride])
         }
     })
-    let offsets = Vec.filled<f32>(count, 0.0f32)
-    if metric != .Dot {
-        std.tasks.par_for_chunks_mut(mut offsets.view_of_mut(), TASK_ROWS, |task: u64, mut part: [f32]| -> () {
-            for i in 0..part.len() {
-                let at = (task * TASK_ROWS + i) * dim
-                part[i] = -0.5f32 * blooddb.math.dot(rows[at..at + dim], rows[at..at + dim])
-            }
-        })
-    }
-    Codes { dim, stride, numbers, units, offsets }
+    Codes { dim, stride, numbers, units: [p.0 for p in pairs], offsets: [p.1 for p in pairs] }
 }
 
 /// Some of the rows, copied next to one another: comparing them with each other then reads memory

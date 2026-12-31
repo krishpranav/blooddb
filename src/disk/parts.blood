@@ -1,0 +1,165 @@
+/// Files made of numbered parts, and the same thing in memory.
+///
+/// The parts come one after another, each at a multiple of 64 bytes. A table at the end tells where
+/// they are, and the last 32 bytes tell where the table is:
+///
+///     parts | table: count x (key u64, from u64, length u64) | table from u64, count u64, checksum u64, magic
+namespace blooddb.disk
+
+priv const ALIGN: u64 = 64
+priv const ENTRY: u64 = 24
+priv const TAIL: u64 = 32
+priv const MAGIC: u64 = 0x3162_6464_6F6F_6C62
+/// Bytes collected before they are written to a file.
+priv const BUFFER: u64 = 4194304
+
+/// What a part holds, and for which of several alike things, such as the vectors of one name.
+@derive(Eq, Show, Copy)
+pub struct Key { pub kind: u32, pub index: u32 = 0 }
+
+@inline
+priv fn packed(k: Key) -> u64 { (k.kind.to_u64() << 32) | k.index.to_u64() }
+
+/// The file isn't one of ours, or is damaged.
+@derive(Eq, Show)
+pub struct Damaged { pub why: str }
+
+/// Parts for reading.
+pub struct Parts { priv block: Block, priv table: Vec<(u64, u64, u64)> }
+
+pub fn Parts.new(move block: Block) -> Parts fails { Damaged } {
+    let bytes = block.view_of()
+    if bytes.len() < TAIL { fail Damaged { why: "the file is too short" } }
+    let tail = bytes.len() - TAIL
+    let (from, count) = (std.bytes.load_u64_le(bytes, tail), std.bytes.load_u64_le(bytes, tail + 8))
+    if std.bytes.load_u64_le(bytes, tail + 24) != MAGIC { fail Damaged { why: "the file was not written by BloodDB, or not completely" } }
+    if from > tail || count != (tail - from) / ENTRY { fail Damaged { why: "the table of parts is damaged" } }
+    if std.hash.wyhash(bytes[from..tail], 0) != std.bytes.load_u64_le(bytes, tail + 16) { fail Damaged { why: "the table of parts is damaged" } }
+    let table: Vec<(u64, u64, u64)> = Vec.with_capacity<(u64, u64, u64)>(count)
+    for i in 0..count {
+        let at = from + i * ENTRY
+        let (start, len) = (std.bytes.load_u64_le(bytes, at + 8), std.bytes.load_u64_le(bytes, at + 16))
+        if start > from || len > from - start { fail Damaged { why: "a part is outside the file" } }
+        table.push((std.bytes.load_u64_le(bytes, at), start, len))
+    }
+    Parts { block, table }
+}
+
+/// The bytes of a part, none if there is no such part.
+pub fn Parts.get(p: Parts, key: Key) -> [u8] {
+    let wanted = packed(key)
+    for e in p.table { if e.0 == wanted { return p.block.view_of()[e.1..e.1 + e.2] } }
+    p.block.view_of()[0..0]
+}
+
+pub fn Parts.has(p: Parts, key: Key) -> bool { p.table.any(|e: (u64, u64, u64)| e.0 == packed(key)) }
+pub fn Parts.len(p: Parts) -> u64 { p.block.len() }
+
+priv enum Sink { Memory, File { fd: std.os.Fd, path: str } }
+
+/// Writes parts one after another.
+pub linear struct PartsWriter {
+    priv sink: Sink,
+    /// Everything in memory, or what the file doesn't have yet.
+    priv waiting: Vec<u8>,
+    /// Bytes the file has.
+    priv written: u64,
+    priv table: Vec<(u64, u64, u64)>,
+}
+
+/// A writer that keeps everything in memory. About `room` bytes are expected.
+pub fn PartsWriter.in_memory(room: u64) -> PartsWriter {
+    PartsWriter { sink: .Memory, waiting: Vec.with_capacity<u8>(room), written: 0, table: [] }
+}
+
+/// A writer to the new file `path`.
+pub fn PartsWriter.to_file(path: str) -> PartsWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    PartsWriter { sink: .File { fd, path: path.clone() }, waiting: Vec.with_capacity<u8>(BUFFER), written: 0, table: [] }
+}
+
+/// Starts the part `key`, which gets everything added from now on.
+pub fn PartsWriter.begin(mut w: PartsWriter, key: Key) {
+    w.end_part()
+    while (w.written + w.waiting.len()) % ALIGN != 0 { w.waiting.push(0u8) }
+    w.table.push((packed(key), w.written + w.waiting.len(), 0))
+}
+
+/// Notes how long the last part is.
+priv fn PartsWriter.end_part(mut w: PartsWriter) {
+    if w.table.len() == 0 { return }
+    let last = w.table.len() - 1
+    let (key, from, _) = w.table[last]
+    w.table[last] = (key, from, w.written + w.waiting.len() - from)
+}
+
+/// Appends to the current part.
+pub fn PartsWriter.add(mut w: PartsWriter, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.sink is .Memory || w.waiting.len() + bytes.len() <= BUFFER { w.waiting.push_bytes(bytes); return }
+    w.pass_on()?
+    if bytes.len() < BUFFER { w.waiting.push_bytes(bytes); return }
+    if w.sink is .File { fd, .. } { std.sys.Fs.write_all(fd, bytes)? }
+    w.written = w.written + bytes.len()
+}
+
+/// Appends whole numbers, 4 bytes each.
+pub fn PartsWriter.add_u32s(mut w: PartsWriter, numbers: [u32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.zeroed_u8(numbers.len() * 4)
+    for i in 0..numbers.len() { std.bytes.store_u32_le_slice(mut bytes, i * 4, numbers[i]) }
+    w.add(bytes)?
+}
+
+/// Appends whole numbers, 8 bytes each.
+pub fn PartsWriter.add_u64s(mut w: PartsWriter, numbers: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.zeroed_u8(numbers.len() * 8)
+    for i in 0..numbers.len() { std.bytes.store_u64_le_slice(mut bytes, i * 8, numbers[i]) }
+    w.add(bytes)?
+}
+
+priv fn PartsWriter.pass_on(mut w: PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.sink is .File { fd, .. } {
+        std.sys.Fs.write_all(fd, w.waiting)?
+        w.written = w.written + w.waiting.len()
+        w.waiting.clear()
+    }
+}
+
+/// Writes the table, makes sure a file is really on the disk, and opens the parts for reading.
+pub fn PartsWriter.finish(move w: PartsWriter, r#use: Use) -> Parts needs { std.sys.Fs, Pages } fails { std.sys.IoError, Damaged } {
+    w.end_part()
+    let from = w.written + w.waiting.len()
+    let table = Vec.zeroed_u8(w.table.len() * ENTRY)
+    for i in 0..w.table.len() {
+        std.bytes.store_u64_le_slice(mut table, i * ENTRY, w.table[i].0)
+        std.bytes.store_u64_le_slice(mut table, i * ENTRY + 8, w.table[i].1)
+        std.bytes.store_u64_le_slice(mut table, i * ENTRY + 16, w.table[i].2)
+    }
+    let tail = Vec.zeroed_u8(TAIL)
+    std.bytes.store_u64_le_slice(mut tail, 0, from)
+    std.bytes.store_u64_le_slice(mut tail, 8, w.table.len())
+    std.bytes.store_u64_le_slice(mut tail, 16, std.hash.wyhash(table, 0))
+    std.bytes.store_u64_le_slice(mut tail, 24, MAGIC)
+    let PartsWriter { sink, waiting, .. } = move w
+    waiting.push_bytes(table)
+    waiting.push_bytes(tail)
+    match move sink {
+        .Memory => Parts.new(Block.kept(waiting))?,
+        .File { fd, path } => {
+            let done = try write_last(fd, waiting)
+            std.sys.Fs.close_quiet(move fd)
+            if done is .Err(e) { fail e.clone() }
+            Parts.new(Block.open(path, r#use)?)?
+        }
+    }
+}
+
+priv fn write_last(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Gives up: a file stays behind unfinished, for the caller to remove.
+pub fn PartsWriter.abandon(move w: PartsWriter) needs { std.sys.Fs } {
+    let PartsWriter { sink, .. } = move w
+    match move sink { .Memory => (), .File { fd, .. } => std.sys.Fs.close_quiet(move fd) }
+}

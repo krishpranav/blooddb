@@ -20,13 +20,15 @@ priv const SIDES_SEED: u64 = 0x7369_6465_73
 /// On which side of each plane the vectors lie: how far along the plane's axis each vector is.
 priv struct Sides { along: Vec<f32> }
 
-priv fn sides_of(rows: [f32], dim: u64) -> Sides needs { std.tasks.Tasks } {
+priv fn sides_of(rows: blooddb.math.Rows) -> Sides needs { std.tasks.Tasks } {
+    let dim = rows.dim
     let random = std.rand.seeded(SIDES_SEED)
     let planes: Vec<f32> = [random.normal_f32() for _ in 0..PLANES * dim]
-    let along = Vec.filled<f32>(rows.len() / dim * PLANES, 0.0f32)
+    let along = Vec.filled<f32>(rows.len() * PLANES, 0.0f32)
     std.tasks.par_for_chunks_mut(mut along.view_of_mut(), 1024 * PLANES, |task: u64, mut part: [f32]| -> () {
+        let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() / PLANES {
-            let v = rows[(task * 1024 + i) * dim..(task * 1024 + i + 1) * dim]
+            rows.read((task * 1024 + i).to_u32(), mut v)
             for p in 0..PLANES {
                 let x = blooddb.math.dot(v, planes[p * dim..(p + 1) * dim])
                 // Not a number: such a vector has no direction.

@@ -1,0 +1,140 @@
+/// Scores of vectors of 32-bit floats, one pair and four pairs at a time.
+namespace blooddb.math
+
+/// Vectors with fewer numbers are added up one number after another.
+priv const SHORT: u64 = 16
+/// Bytes per register, and per step of the loops: four registers of four floats.
+priv const REGISTER: u64 = 16
+priv const STEP: u64 = 64
+
+/// The sum of a register, neighbours first.
+@inline(always)
+priv fn add_lanes(v: simd<f32, 4>) -> f32 {
+    (std.simd.f32x4.lane(v, 0) + std.simd.f32x4.lane(v, 1)) + (std.simd.f32x4.lane(v, 2) + std.simd.f32x4.lane(v, 3))
+}
+
+@inline(always)
+priv fn at(x: [u8], i: u64) -> simd<f32, 4> { std.simd.f32x4.load(x, i) }
+
+/// `sum` with the score of four more pairs of numbers.
+@inline(always)
+priv fn more(metric: Metric, x: simd<f32, 4>, y: simd<f32, 4>, sum: simd<f32, 4>) -> simd<f32, 4> {
+    match metric {
+        .Euclid => { let gap = x - y; std.simd.f32x4.fma(gap, gap, sum) }
+        .Manhattan => sum + std.simd.f32x4.abs(x - y),
+        _ => std.simd.f32x4.fma(x, y, sum)
+    }
+}
+
+/// `sum` with the score of the numbers from byte `from` on, one by one.
+@inline(always)
+priv fn rest(metric: Metric, x: [u8], y: [u8], from: u64, sum: f32) -> f32 {
+    let total = sum
+    for i in from / 4..x.len() / 4 {
+        let (a, b) = (float_at(x, i), float_at(y, i))
+        total = total + match metric {
+            .Euclid => (a - b) * (a - b),
+            .Manhattan => (a - b).abs(),
+            _ => a * b
+        }
+    }
+    if metric is .Euclid | .Manhattan { -total } else { total }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn one_pair(metric: Metric, x: [u8], y: [u8]) -> f32 requires x.len() == y.len() {
+    let n = x.len()
+    if n < SHORT * 4 { return rest(metric, x, y, 0, 0.0f32) }
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + STEP <= n {
+        a = more(metric, at(x, i), at(y, i), a)
+        b = more(metric, at(x, i + REGISTER), at(y, i + REGISTER), b)
+        c = more(metric, at(x, i + 2 * REGISTER), at(y, i + 2 * REGISTER), c)
+        d = more(metric, at(x, i + 3 * REGISTER), at(y, i + 3 * REGISTER), d)
+        i = i + STEP
+    }
+    rest(metric, x, y, i, ((add_lanes(a) + add_lanes(b)) + add_lanes(c)) + add_lanes(d))
+}
+
+/// Four rows at once: while one waits for memory or for the multiplier the others go on.
+@inline(always)
+@overflow(wrap)
+priv fn four_pairs(metric: Metric, x: [u8], p: [u8], q: [u8], r: [u8], s: [u8], mut out: [f32])
+    requires p.len() == x.len() && q.len() == x.len() && r.len() == x.len() && s.len() == x.len() && out.len() >= 4 {
+    let n = x.len()
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let (pa, pb, pc, pd) = (zero, zero, zero, zero)
+    let (qa, qb, qc, qd) = (zero, zero, zero, zero)
+    let (ra, rb, rc, rd) = (zero, zero, zero, zero)
+    let (sa, sb, sc, sd) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + STEP <= n {
+        let (a, b) = (at(x, i), at(x, i + REGISTER))
+        let (c, d) = (at(x, i + 2 * REGISTER), at(x, i + 3 * REGISTER))
+        pa = more(metric, a, at(p, i), pa)
+        pb = more(metric, b, at(p, i + REGISTER), pb)
+        pc = more(metric, c, at(p, i + 2 * REGISTER), pc)
+        pd = more(metric, d, at(p, i + 3 * REGISTER), pd)
+        qa = more(metric, a, at(q, i), qa)
+        qb = more(metric, b, at(q, i + REGISTER), qb)
+        qc = more(metric, c, at(q, i + 2 * REGISTER), qc)
+        qd = more(metric, d, at(q, i + 3 * REGISTER), qd)
+        ra = more(metric, a, at(r, i), ra)
+        rb = more(metric, b, at(r, i + REGISTER), rb)
+        rc = more(metric, c, at(r, i + 2 * REGISTER), rc)
+        rd = more(metric, d, at(r, i + 3 * REGISTER), rd)
+        sa = more(metric, a, at(s, i), sa)
+        sb = more(metric, b, at(s, i + REGISTER), sb)
+        sc = more(metric, c, at(s, i + 2 * REGISTER), sc)
+        sd = more(metric, d, at(s, i + 3 * REGISTER), sd)
+        i = i + STEP
+    }
+    out[0] = rest(metric, x, p, i, ((add_lanes(pa) + add_lanes(pb)) + add_lanes(pc)) + add_lanes(pd))
+    out[1] = rest(metric, x, q, i, ((add_lanes(qa) + add_lanes(qb)) + add_lanes(qc)) + add_lanes(qd))
+    out[2] = rest(metric, x, r, i, ((add_lanes(ra) + add_lanes(rb)) + add_lanes(rc)) + add_lanes(rd))
+    out[3] = rest(metric, x, s, i, ((add_lanes(sa) + add_lanes(sb)) + add_lanes(sc)) + add_lanes(sd))
+}
+
+/// The scores of `x` with each of `ids`. The metric is a constant in every call, so that each
+/// becomes a loop of its own.
+@inline(always)
+priv fn all_pairs(metric: Metric, x: [u8], rows: Rows, ids: [u32], mut out: [f32]) {
+    let count = ids.len()
+    let i = 0u64
+    if rows.dim >= SHORT {
+        // Asking for the first bytes of all rows makes them arrive together.
+        let asked = 0u8
+        for id in ids { asked = asked ^ rows.bytes[id.to_u64() * rows.stride()] }
+        let _ = asked.black_box()
+        while i + 4 <= count {
+            four_pairs(metric, x, rows.row(ids[i]), rows.row(ids[i + 1]), rows.row(ids[i + 2]), rows.row(ids[i + 3]), mut out[i..i + 4])
+            i = i + 4
+        }
+    }
+    while i < count { out[i] = one_pair(metric, x, rows.row(ids[i])); i = i + 1 }
+}
+
+priv fn dot_floats(x: [u8], rows: Rows, ids: [u32], mut out: [f32]) { all_pairs(.Dot, x, rows, ids, mut out) }
+priv fn euclid_floats(x: [u8], rows: Rows, ids: [u32], mut out: [f32]) { all_pairs(.Euclid, x, rows, ids, mut out) }
+priv fn manhattan_floats(x: [u8], rows: Rows, ids: [u32], mut out: [f32]) { all_pairs(.Manhattan, x, rows, ids, mut out) }
+
+/// The dot product of two vectors of floats, for uses other than scores.
+@overflow(wrap)
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + 32 <= a.len() {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i = i + 32
+    }
+    let sum = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+    while i < a.len() { sum = std.f32.fma(a[i], b[i], sum); i = i + 1 }
+    sum
+}

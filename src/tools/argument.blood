@@ -1,0 +1,6 @@
+namespace blooddb.tools
+
+/// The argument in place `i` of the command line.
+pub fn argument(i: u64, otherwise: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(i) { .Some(text) => text, .None => otherwise }
+}

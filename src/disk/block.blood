@@ -1,0 +1,68 @@
+/// Bytes that are kept in memory or stay in a file, behind one type.
+namespace blooddb.disk
+
+/// The system calls that put a file in the place of ordinary memory.
+shareable extern service Pages {
+    fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    fn seek(file: i32, by: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn close(file: i32) -> i32 = "close"
+    fn map(@ptr mut room: [u8], len: u64, access: i32, flags: i32, file: i32, from: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn advise(@ptr room: [u8], len: u64, advice: i32) -> i32 = "madvise"
+    fn page_size() -> i32 = "getpagesize"
+    /// With a `count` of 0 this changes nothing and tells where `room` is.
+    fn fill(@ptr mut room: [u8], value: i32, count: u64) -> u64 = "memset"
+}
+
+priv const SEEK_END: i32 = 2
+/// The memory may be read and written. Writing would never reach the file: the mapping is private.
+priv const READ_WRITE: i32 = 3
+/// Private, in the place of existing memory. The numbers are the same on Linux and macOS.
+priv const PRIVATE_FIXED: i32 = 0x12
+priv const WILL_NEED: i32 = 3
+priv const RANDOM: i32 = 1
+
+/// Read-only bytes. Any number of threads may read them.
+///
+/// A file is mapped over part of an ordinary, untouched buffer. The system then reads the file's
+/// pages when they are needed and may forget them again, and the rest of the program can't tell.
+pub struct Block { priv room: Vec<u8>, priv from: u64, priv len: u64 }
+
+pub fn Block.kept(move bytes: Vec<u8>) -> Block { let len = bytes.len(); Block { room: bytes, from: 0, len } }
+
+@inline
+pub fn Block.view_of(b: Block) -> [u8] { b.room[b.from..b.from + b.len] }
+pub fn Block.len(b: Block) -> u64 { b.len }
+
+/// How the bytes of a file are going to be used.
+@derive(Eq, Show, Copy)
+pub enum Use {
+    /// All of them, soon and often: the system starts reading at once.
+    Often,
+    /// A few here and there: the system reads no more than was asked for.
+    Seldom,
+}
+
+/// The bytes of the file `path`, which must not change while they are in use.
+pub fn Block.open(path: str, r#use: Use) -> Block needs { Pages } fails { std.sys.IoError } {
+    match try map_file(path, r#use) {
+        .Ok(b) => b,
+        .Err(e) => fail std.sys.IoError { path: path.clone(), kind: match e.code { 2 => .NotFound, 13 => .Denied, code => .Other { code } } }
+    }
+}
+
+priv fn map_file(path: str, r#use: Use) -> Block needs { Pages } fails { std.os.Errno } {
+    let name = std.bytes.of_str(path)
+    name.push(0u8)
+    let file = Pages.open(name, 0)?
+    defer { let _ = Pages.close(file) }
+    let len = Pages.seek(file, 0, SEEK_END)?.to_u64()
+    if len == 0 { return Block.kept([]) }
+    let page = Pages.page_size().to_u64()
+    let whole = (len + page - 1) / page * page
+    let room = Vec.zeroed_u8(whole + page)
+    let at = Pages.fill(mut room.view_of_mut(), 0, 0)
+    let from = (page - at % page) % page
+    let _ = Pages.map(mut room[from..from + whole], whole, READ_WRITE, PRIVATE_FIXED, file, 0)?
+    let _ = Pages.advise(room[from..from + whole], whole, if r#use == .Often { WILL_NEED } else { RANDOM })
+    Block { room, from, len }
+}

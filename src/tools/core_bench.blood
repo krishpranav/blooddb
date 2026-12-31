@@ -9,34 +9,47 @@ priv const ROUNDS: u64 = 5
 priv const QUERIES_PER_TASK: u64 = 25
 priv const NS_PER_SEC: f64 = 1000000000.0
 
-pub fn argument(i: u64, otherwise: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.arg(i) { .Some(text) => text, .None => otherwise }
-}
-
 priv fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / NS_PER_SEC }
 
 /// Test vectors, queries, and the true nearest vectors of each query.
-pub struct Data { dim: u64, rows: Vec<f32>, queries: Vec<f32>, truth: Vec<u32> }
+pub struct Data { pub dim: u64, pub rows: Vec<u8>, pub queries: Vec<f32>, pub truth: Vec<u32> }
 
 priv fn Data.count(d: Data) -> u64 { d.truth.len() / TRUTH_WIDTH }
 priv fn Data.query(d: Data, i: u64) -> [f32] { d.queries[i * d.dim..(i + 1) * d.dim] }
+pub fn Data.stored(d: Data) -> blooddb.math.Rows { blooddb.math.Rows { bytes: d.rows, dim: d.dim, number: .F32 } }
 
 pub fn read_data(folder: str) -> Data needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let rows = read_floats("$folder/base.f32")?
+    let floats = read_floats("$folder/base.f32")?
     let queries = read_floats("$folder/query.f32")?
     let truth = read_ids("$folder/truth.u32")?
     let dim = queries.len() / (truth.len() / TRUTH_WIDTH)
-    std.tasks.par_for_chunks_mut(mut rows.view_of_mut(), dim, |_: u64, mut v: [f32]| -> () { blooddb.math.normalize(mut v) })
+    std.tasks.par_for_chunks_mut(mut floats.view_of_mut(), dim, |_: u64, mut v: [f32]| -> () { blooddb.math.normalize(mut v) })
     std.tasks.par_for_chunks_mut(mut queries.view_of_mut(), dim, |_: u64, mut v: [f32]| -> () { blooddb.math.normalize(mut v) })
+    let rows: Vec<u8> = Vec.with_capacity_u8(floats.len() * 4)
+    blooddb.math.encode(floats, .F32, mut rows)
     Data { dim, rows, queries, truth }
 }
 
+/// A search as a segment does it: a walk, then an exact comparison.
+priv fn search(d: Data, x: blooddb.graph.Index, frame: blooddb.sketch.Frame, mut walker: blooddb.graph.Walker, query: [f32], effort: blooddb.graph.Effort) -> Vec<u32> {
+    let bytes = Vec.with_capacity_u8(query.len() * 4)
+    blooddb.math.encode(query, .F32, mut bytes)
+    let aim = blooddb.graph.Aim { sketched: .Some(frame.prepare(query)), bytes, metric: .Dot, top: 1.0 }
+    let ids: Vec<u32> = [h.id for h in x.find(mut walker, aim, LIMIT, effort)]
+    let scores = Vec.filled<f32>(ids.len(), 0.0f32)
+    blooddb.math.score_each(.Dot, aim.bytes, d.stored(), ids, mut scores)
+    let order: Vec<u64> = [blooddb.math.pack(ids[i], scores[i]) for i in 0..ids.len()]
+    order.sort_u64()
+    order.reverse()
+    [blooddb.math.packed_id(order[i]) for i in 0..std.num.min<u64>(LIMIT, order.len())]
+}
+
 /// The share of the true best ten in the answers to the first queries.
-priv fn recall(d: Data, answers: [Vec<blooddb.graph.Hit>]) -> f64 {
+priv fn recall(d: Data, answers: [Vec<u32>]) -> f64 {
     let found = 0u64
     for q in 0..answers.len() {
         let want = d.truth[q * TRUTH_WIDTH..q * TRUTH_WIDTH + LIMIT].to_vec()
-        for hit in answers[q] { if want.contains(hit.id) { found = found + 1 } }
+        for id in answers[q] { if want.contains(id) { found = found + 1 } }
     }
     found.to_f64() / (answers.len() * LIMIT).to_f64()
 }
@@ -48,30 +61,29 @@ priv fn describe(layer: blooddb.graph.Layer, start: u32) needs { std.sys.Stdio }
 }
 
 /// Runs every query at one effort, first on all processors and then one by one.
-priv fn measure(d: Data, x: blooddb.graph.Index, effort: blooddb.graph.Effort) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn measure(d: Data, x: blooddb.graph.Index, frame: blooddb.sketch.Frame, effort: blooddb.graph.Effort) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let count = d.count()
-    let nodes = d.rows.len() / d.dim
     let parts: Vec<u64> = [i * QUERIES_PER_TASK for i in 0..count * ROUNDS / QUERIES_PER_TASK]
     let began = std.perf.now_ns()
-    let answers = std.tasks.par_map_dynamic(parts, 1, |from: u64| -> Vec<Vec<blooddb.graph.Hit>> {
-        let walker = blooddb.graph.Walker.new(nodes)
-        [x.find(mut walker, d.rows, d.query(i % count), LIMIT, effort) for i in from..from + QUERIES_PER_TASK]
+    let answers = std.tasks.par_map_dynamic(parts, 1, |from: u64| -> Vec<Vec<u32>> {
+        let walker = blooddb.graph.Walker.new()
+        [search(d, x, frame, mut walker, d.query(i % count), effort) for i in from..from + QUERIES_PER_TASK]
     })
     let busy = seconds_since(began)
-    let first: Vec<Vec<blooddb.graph.Hit>> = []
+    let first: Vec<Vec<u32>> = []
     for part in move answers { for a in move part { if first.len() < count { first.push(a) } } }
-    let walker = blooddb.graph.Walker.new(nodes)
+    let walker = blooddb.graph.Walker.new()
     let scored = 0u64
     let alone = std.perf.now_ns()
     for i in 0..count {
-        let _ = x.find(mut walker, d.rows, d.query(i), LIMIT, effort)
+        let _ = search(d, x, frame, mut walker, d.query(i), effort)
         scored = scored + walker.scored()
     }
     let each = seconds_since(alone) * 1000000.0 / count.to_f64()
     std.sys.Stdio.write_out("walk=${effort.walk} check=${effort.check} reach=${effort.reach} recall=${recall(d, first)} qps=${((count * ROUNDS).to_f64() / busy).to_u64()} alone=${each.to_u64()}us scored=${scored / count}\n")?
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, blooddb.disk.Damaged } {
     let usual = blooddb.graph.BuildOptions {}
     let options = blooddb.graph.BuildOptions {
         degree: std.num.parse_u64(argument(1, "${usual.degree}"))?,
@@ -84,11 +96,20 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     provide { std.tasks.PoolTasks } {
         let d = read_data(argument(0, ".data/cohere100k"))?
         let start = std.perf.now_ns()
-        let x = blooddb.graph.Index.build(d.rows, d.dim, .Dot, true, options)
-        std.sys.Stdio.write_out("${d.rows.len() / d.dim} vectors, ${d.dim} numbers: built in ${seconds_since(start)}s\n")?
-        describe(x.graph().bottom(), x.graph().entry_id())?
+        let frame = blooddb.sketch.Frame.new(blooddb.sketch.centre_of(d.stored()), false)
+        let records = frame.encode_all(d.stored())
+        let sketched = seconds_since(start)
+        let g = blooddb.graph.build(d.stored(), .Dot, true, frame.centre(), options)
+        std.sys.Stdio.write_out("${d.stored().len()} vectors, ${d.dim} numbers: built in ${seconds_since(start)}s, sketches in ${sketched}s\n")?
+        let guide = blooddb.graph.Guide.Sketched(blooddb.sketch.Sketches { frame, records })
+        let w = blooddb.disk.PartsWriter.in_memory(0)
+        let done = try g.write(mut w, 0, guide)
+        let parts = provide { blooddb.disk.Pages } { w.finish(.Often)? }
+        done?
+        let .Some(x) = blooddb.graph.open(parts, 0, guide) else { return }
+        describe(x.bottom, if x.upper.len() == 0 { x.entry } else { g.ids_of(0)[x.entry.to_u64()] })?
         for reach in [1.05f32, 1.08f32, 1.1f32, 1.12f32, 1.14f32, 1.16f32, 1.2f32, 1.25f32, 1.3f32] {
-            measure(d, x, blooddb.graph.Effort { walk: 400, check: 100, reach })?
+            measure(d, x, frame, blooddb.graph.Effort { walk: 400, check: 100, reach })?
         }
     }
 }

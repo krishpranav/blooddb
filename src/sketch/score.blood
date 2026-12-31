@@ -19,9 +19,9 @@ pub struct SketchQuery {
 }
 
 /// Prepares `query`, which has as many numbers as the vectors.
-pub fn Sketches.prepare(s: Sketches, query: [f32]) -> SketchQuery requires query.len() == s.dim {
-    let turned = Vec.filled<f32>(s.bits, 0.0f32)
-    turn(s, query, mut turned)
+pub fn Frame.prepare(f: Frame, query: [f32]) -> SketchQuery requires query.len() == f.dim {
+    let turned = Vec.filled<f32>(f.bits, 0.0f32)
+    turn(f, query, mut turned)
     let low = turned[0]
     let high = turned[0]
     for x in turned {
@@ -29,9 +29,9 @@ pub fn Sketches.prepare(s: Sketches, query: [f32]) -> SketchQuery requires query
         high = std.num.max<f32>(high, x)
     }
     let step = if high > low { (high - low) / TOP_STEP } else { 1.0f32 }
-    let planes = Vec.filled<u8>(s.bits / 8 * PLANES, 0u8)
+    let planes = Vec.filled<u8>(f.bits / 8 * PLANES, 0u8)
     let total = 0u64
-    for i in 0..s.bits {
+    for i in 0..f.bits {
         let level = ((turned[i] - low) / step + 0.5f32).to_u32()
         total = total + level.to_u64()
         let block = i / BLOCK_BITS
@@ -44,8 +44,8 @@ pub fn Sketches.prepare(s: Sketches, query: [f32]) -> SketchQuery requires query
     }
     SketchQuery {
         planes,
-        base: blooddb.math.dot(s.centre, query),
-        offset: -(low * s.bits.to_f32() + step * total.to_f32()),
+        base: blooddb.math.dot(f.centre, query),
+        offset: -(low * f.bits.to_f32() + step * total.to_f32()),
         per_one: 2.0f32 * low,
         per_hit: 2.0f32 * step,
     }
@@ -122,8 +122,8 @@ priv fn weigh(sum: simd<u32, 4>, x: simd<u8, 16>, y: simd<u8, 16>, x_weight: u8,
 
 @inline
 priv fn Sketches.record(s: Sketches, id: u32) -> [u8] {
-    let at = id.to_u64() * s.stride
-    s.records[at..at + s.stride]
+    let at = id.to_u64() * s.frame.stride
+    s.records[at..at + s.frame.stride]
 }
 
 /// The estimate from the number of hits.
@@ -133,15 +133,15 @@ priv fn finish(q: SketchQuery, factors: simd<f32, 4>, hits: u32) -> f32 {
     q.base + std.simd.f32x4.lane(factors, 0) + std.simd.f32x4.lane(factors, 1) * sum
 }
 
-/// Estimates of the dot product of the query with each of `ids`, written to the front of `out`.
+/// Estimates for the query with each of `ids`, written to the front of `out`.
 ///
 /// Sketches are scattered over memory, and waiting for one takes far longer than scoring it. So
 /// this first asks for all of them at once: the waits then overlap.
 pub fn Sketches.estimate_each(s: Sketches, q: SketchQuery, ids: [u32], mut out: [f32]) requires out.len() >= ids.len() {
     let asked = 0u8
-    for id in ids { asked = asked ^ s.records[id.to_u64() * s.stride] }
+    for id in ids { asked = asked ^ s.records[id.to_u64() * s.frame.stride] }
     let _ = asked.black_box()
-    let size = s.bits / 8
+    let size = s.frame.bits / 8
     let sums = [0u32, 0u32, 0u32, 0u32]
     let i = 0u64
     while i + 4 <= ids.len() {
@@ -160,10 +160,10 @@ pub fn Sketches.estimate_each(s: Sketches, q: SketchQuery, ids: [u32], mut out: 
     }
 }
 
-/// An estimate of the dot product of the query with vector `id`.
+/// The estimate for the query with vector `id`.
 @inline
 pub fn Sketches.estimate(s: Sketches, q: SketchQuery, id: u32) -> f32 {
     let record = s.record(id)
-    let size = s.bits / 8
+    let size = s.frame.bits / 8
     finish(q, std.simd.f32x4.load(record, size), hits(q.planes, record[0..size]))
 }

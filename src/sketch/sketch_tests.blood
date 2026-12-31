@@ -38,11 +38,19 @@ test "a rotation spreads a single spike over every number" {
     for x in spike { assert x.abs() < 0.25f32 }
 }
 
+/// `floats` as stored rows.
+priv fn stored(floats: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    blooddb.math.encode(floats, .F32, mut out)
+    out
+}
+
+priv fn rows_of(bytes: [u8], dim: u64) -> blooddb.math.Rows { blooddb.math.Rows { bytes, dim, number: .F32 } }
+
 test "centre_of is the average, and zero for no rows" {
-    let c = centre_of([1.0f32, 2.0f32, 3.0f32, 6.0f32], 2)
+    let c = centre_of(rows_of(stored([1.0f32, 2.0f32, 3.0f32, 6.0f32]), 2))
     assert c[0] == 2.0f32 && c[1] == 4.0f32
-    let none: [f32] = []
-    let z = centre_of(none, 3)
+    let z = centre_of(rows_of([], 3))
     assert z.len() == 3 && z[0] == 0.0f32
 }
 
@@ -68,42 +76,67 @@ test "hits adds up the query's numbers where the sketch has ones" (seed: u64) {
 
 test "estimates are close to the true dot product" (seed: u64) {
     for dim in [3u64, 100, 384, 768, 1536] {
-        let rows = embeddings(seed, 200, dim)
-        let s = Sketches.new(centre_of(rows, dim))
-        provide { std.tasks.PoolTasks } { s.encode_all(rows) }
+        let floats = embeddings(seed, 200, dim)
+        let bytes = stored(floats)
+        let frame = Frame.new(centre_of(rows_of(bytes, dim)), false)
+        let records = provide { std.tasks.PoolTasks } { frame.encode_all(rows_of(bytes, dim)) }
+        let s = Sketches { frame, records }
         assert s.len() == 200
         let query = embeddings(seed + 5000, 1, dim)
-        let q = s.prepare(query)
+        let q = frame.prepare(query)
         let worst = 0.0f32
         for id in 0u32..200 {
-            let want = blooddb.math.dot(query, blooddb.math.row(rows, dim, id))
-            worst = std.num.max<f32>(worst, (s.estimate(q, id) - want).abs())
+            let at = id.to_u64() * dim
+            worst = std.num.max<f32>(worst, (s.estimate(q, id) - blooddb.math.dot(query, floats[at..at + dim])).abs())
         }
         assert worst < 0.2f32
     }
 }
 
+test "estimates of distances rank vectors by their distance" (seed: u64) {
+    let dim = 256u64
+    let floats = noise(seed, 100 * dim)
+    let bytes = stored(floats)
+    let frame = Frame.new(centre_of(rows_of(bytes, dim)), true)
+    let records = provide { std.tasks.PoolTasks } { frame.encode_all(rows_of(bytes, dim)) }
+    let query = noise(seed + 7, dim)
+    let q = frame.prepare(query)
+    let own = blooddb.math.dot(query, query)
+    for id in 0u32..100 {
+        let gap: Vec<f32> = [floats[id.to_u64() * dim + i] - query[i] for i in 0..dim]
+        let distance = own - 2.0f32 * Sketches { frame, records }.estimate(q, id)
+        let want = blooddb.math.dot(gap, gap)
+        assert (distance - want).abs() < want * 0.15f32
+    }
+}
+
 test "estimating many at once gives the same as one by one" (seed: u64) {
     for dim in [8u64, 768, 1000] {
-        let rows = embeddings(seed, 50, dim)
-        let s = Sketches.new(centre_of(rows, dim))
-        provide { std.tasks.PoolTasks } { s.encode_all(rows) }
-        let q = s.prepare(rows[0..dim])
+        let floats = embeddings(seed, 50, dim)
+        let bytes = stored(floats)
+        let frame = Frame.new(centre_of(rows_of(bytes, dim)), false)
+        let records = provide { std.tasks.PoolTasks } { frame.encode_all(rows_of(bytes, dim)) }
+        let s = Sketches { frame, records }
+        let q = frame.prepare(floats[0..dim])
         for count in 0u64..12 {
             let ids: Vec<u32> = [((i * 13) % 50).to_u32() for i in 0..count]
             let out = Vec.filled<f32>(count, 0.0f32)
             s.estimate_each(q, ids, mut out)
             for i in 0..count { assert out[i] == s.estimate(q, ids[i]) }
         }
+        let some = s.part([3u32, 1u32])
+        assert Sketches { frame, records: some }.estimate(q, 1) == s.estimate(q, 1)
+        assert Sketches { frame, records: some }.estimate(q, 0) == s.estimate(q, 3)
     }
 }
 
 test "a vector at the centre is estimated exactly" {
-    let rows = Vec.filled<f32>(64, 0.5f32)
-    let s = Sketches.new(centre_of(rows, 32))
-    provide { std.tasks.PoolTasks } { s.encode_all(rows) }
-    let q = s.prepare(noise(3, 32))
-    let want = blooddb.math.dot(noise(3, 32), rows[0..32])
+    let bytes = stored(Vec.filled<f32>(64, 0.5f32))
+    let frame = Frame.new(centre_of(rows_of(bytes, 32)), false)
+    let records = provide { std.tasks.PoolTasks } { frame.encode_all(rows_of(bytes, 32)) }
+    let s = Sketches { frame, records }
+    let q = frame.prepare(noise(3, 32))
+    let want = blooddb.math.dot(noise(3, 32), Vec.filled<f32>(32, 0.5f32))
     assert (s.estimate(q, 0) - want).abs() < 0.0001f32
     assert (s.estimate(q, 1) - want).abs() < 0.0001f32
 }
