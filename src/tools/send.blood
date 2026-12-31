@@ -1,0 +1,159 @@
+/// Sends prepared HTTP requests as fast as a server answers them, and notes how long each took.
+///
+///     send PORT CLIENTS MILLISECONDS REQUESTS_FILE ANSWERS_FILE
+///
+/// `bench/load.py` prepares the requests and checks the answers. Only the part that is timed
+/// happens here, because at high speeds a Python program would mostly measure itself.
+///
+/// The requests file holds a count and then a length and the bytes of each request. The answers
+/// file holds a count and the nanoseconds of each request, and then a count and the number, the
+/// length and the bytes of the first answer to each request. All numbers are 32 bits, times 64.
+namespace blooddb.tools.send
+
+priv const START_DELAY_NS: u64 = 300_000_000
+priv const READ_ROOM: u64 = 65536
+
+priv struct Plan { bytes: Vec<u8>, starts: Vec<u64>, lengths: Vec<u64>, port: u16, begin: u64, end: u64 }
+
+priv struct Answer { index: u64, body: Vec<u8> }
+
+priv struct Report { times: Vec<u64>, answers: Vec<Answer>, last: u64, problem: Option<str> }
+
+priv struct Job { plan: std.sync.Shared<Plan>, first: u64 }
+
+/// Where the body starts and how long it is, once the whole head has arrived.
+priv fn body_of(rx: [u8]) -> Option<(u64, u64)> {
+    let head_end = std.bytes.find(rx, 0, rx.len(), "\r\n\r\n")
+    if head_end >= rx.len() { return .None }
+    let name = "content-length:"
+    let at = 0u64
+    while at < head_end {
+        let line_end = std.bytes.find(rx, at, rx.len(), "\r\n")
+        if at + name.len() <= line_end && std.bytes.eq_ignore_ascii_case(rx, at, at + name.len(), name) {
+            let length = 0u64
+            for b in rx[at + name.len()..line_end] { if b >= '0' && b <= '9' { length = length * 10 + (b - '0').to_u64() } }
+            return .Some((head_end + 4, length))
+        }
+        at = line_end + 2
+    }
+    .Some((head_end + 4, 0))
+}
+
+/// Reads one answer into `rx` and returns its body's place.
+priv fn receive(socket: std.os.Fd, mut rx: std.bytes.Bytes) -> (u64, u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    rx.clear()
+    loop {
+        if body_of(rx.view_of()) is .Some((from, length)) && rx.len() >= from + length { return (from, length) }
+        if std.sys.Net.recv_upto(socket, mut rx, READ_ROOM)? == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "the server closed the connection" } }
+    }
+}
+
+priv fn talk(p: Plan, first: u64, mut out: Report) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), .None)?
+    defer std.sys.Net.close_quiet(move socket)
+    let rx = std.bytes.Bytes.with_capacity(READ_ROOM * 2)
+    let count = p.starts.len()
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let now = std.sys.Clock.now()
+    if now < p.begin { std.sys.Clock.sleep(std.time.nanos(p.begin - now)) }
+    let i = first
+    let good: [u8] = "200"
+    loop {
+        let began = std.sys.Clock.now()
+        if began >= p.end { return }
+        let index = i % count
+        std.sys.Net.send(socket, p.bytes[p.starts[index]..p.starts[index] + p.lengths[index]])?
+        let (from, length) = receive(socket, mut rx)?
+        out.last = std.sys.Clock.now()
+        out.times.push(out.last - began)
+        let all: [u8] = rx.view_of()
+        if all.len() < 12 || all[9..12] != good {
+            out.problem = .Some(std.bytes.to_str(all[0..std.num.min<u64>(all.len(), 400)]) ?? "an answer that isn't text")
+            return
+        }
+        if !seen[index] {
+            seen[index] = true
+            out.answers.push(Answer { index, body: all[from..from + length].to_vec() })
+        }
+        i = i + 1
+    }
+}
+
+priv fn run(move job: Job) -> Report needs { std.sys.Net, std.sys.Clock } {
+    let Job { plan, first } = move job
+    let out = Report { times: Vec.with_capacity<u64>(200_000), answers: [], last: 0, problem: .None }
+    let failure = plan.with(|p: Plan| -> Option<str> { try { talk(p, first, mut out)?; .None } catch { e => .Some("$e") } })
+    if failure is .Some(message) { out.problem = .Some(message) }
+    std.sync.Shared.release(move plan)
+    out
+}
+
+priv fn read_plan(move bytes: Vec<u8>, port: u16, begin: u64, seconds: u64) -> Plan {
+    let starts: Vec<u64> = []
+    let lengths: Vec<u64> = []
+    let at = 4u64
+    for _ in 0..std.bytes.load_u32_le(bytes, 0).to_u64() {
+        let length = std.bytes.load_u32_le(bytes, at).to_u64()
+        starts.push(at + 4)
+        lengths.push(length)
+        at = at + 4 + length
+    }
+    Plan { bytes, starts, lengths, port, begin, end: begin + seconds }
+}
+
+priv fn write_reports(reports: Vec<Report>, begin: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    let last = begin
+    let count = 0u64
+    let answers = 0u64
+    for r in reports {
+        last = std.num.max<u64>(last, r.last)
+        count = count + r.times.len()
+        answers = answers + r.answers.len()
+    }
+    out.push_u64_le(last - begin)
+    out.push_u32_le(count.to_u32())
+    for r in reports { for t in r.times { out.push_u64_le(t) } }
+    out.push_u32_le(answers.to_u32())
+    for r in reports {
+        for a in r.answers {
+            out.push_u32_le(a.index.to_u32())
+            out.push_u32_le(a.body.len().to_u32())
+            out.push_bytes(a.body)
+        }
+    }
+    out
+}
+
+priv fn number(place: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(blooddb.tools.argument(place, "0")) ?? 0 }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let port = number(0).to_u16()
+    let clients = number(1)
+    let bytes = std.sys.Fs.read(blooddb.tools.argument(3, ""))?
+    let begin = std.sys.Clock.now() + START_DELAY_NS
+    let plan = read_plan(move bytes, port, begin, number(2) * 1_000_000)
+    let step = std.num.max<u64>(plan.starts.len() / clients, 1)
+    let shared = std.sync.Shared.new(plan)
+    let threads = std.Vec.new_linear<std.sys.Thread<Report>>()
+    let reports: Vec<Report> = []
+    for n in 0..clients {
+        match std.sys.Thread.spawn(Job { plan: shared.share(), first: n * step }, { move j => run(move j) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                reports.push(run(move arg))
+            }
+        }
+    }
+    std.Vec.drain_with(move threads) { move t => reports.push(std.sys.Thread.join(move t)) }
+    std.sync.Shared.release(move shared)
+    for r in reports {
+        if r.problem is .Some(what) {
+            std.sys.Stdio.write_err_bytes("a client failed: $what\n")?
+            fail std.sys.IoError { kind: .Invalid, path: what.clone() }
+        }
+    }
+    let out = write_reports(reports, begin)
+    std.sys.Fs.write(blooddb.tools.argument(4, ""), out.view_of().to_vec())?
+}

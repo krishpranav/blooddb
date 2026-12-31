@@ -1,0 +1,208 @@
+/// Serving many HTTP clients with a fixed number of threads.
+///
+/// A thread takes one client and answers its requests for as long as they keep coming. A client
+/// that goes quiet is handed to the one thread that watches all quiet clients, and comes back
+/// when it speaks again. So a slow request holds up nobody else, and idle clients cost no thread.
+namespace blooddb.net
+
+/// How long a thread waits for a client's next request before it takes on another client.
+priv const PATIENCE_MS: i32 = 2
+/// Free space for one read. Most requests with a vector fit.
+priv const READ_ROOM: u64 = 65536
+/// How often deadlines of quiet clients are checked.
+priv const TICK_NS: u64 = 1_000_000_000
+/// Quiet clients are watched under their place in a list, so these numbers are never used by one.
+priv const LISTENER: u64 = 0xFFFF_FFFF_FFFF_0001
+priv const WAKE: u64 = 0xFFFF_FFFF_FFFF_0002
+
+/// One connected client.
+pub struct Client { priv socket: std.os.Fd, priv conn: http.Conn }
+
+/// What all serving threads share.
+pub struct Hub {
+    priv config: http.Config,
+    /// Clients that have something to say, and new ones.
+    priv ready: std.sync.Channel<Client>,
+    /// Clients that went quiet.
+    priv quiet: std.sync.Channel<Client>,
+    /// Wakes the thread that watches quiet clients.
+    priv waker: std.sys.Waker,
+}
+
+/// The thread's own part of [[Hub]]: what it needs to accept and to watch clients.
+pub struct Door { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv clients: Vec<Option<Client>>, priv free: Vec<u64> }
+
+/// Listens on `address`.
+pub fn open(address: std.sys.SocketAddr, config: http.Config) -> (Hub, Door) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let waker = poller.waker(std.sys.Token { raw: WAKE })?
+    let hub = Hub { config, ready: std.sync.Channel.unbounded<Client>(), quiet: std.sync.Channel.unbounded<Client>(), waker }
+    (hub, Door { listener, poller, clients: Vec.new_linear<Option<Client>>(), free: [] })
+}
+
+/// Makes every serving thread return.
+pub fn Hub.stop(h: Hub) {
+    std.sync.Channel.close(h.ready)
+    std.sync.Channel.close(h.quiet)
+    h.waker.wake()
+}
+
+priv fn close(move c: Client) needs { std.sys.Net } {
+    let Client { socket, .. } = move c
+    std.sys.Net.close_quiet(move socket)
+}
+
+/// What became of a client.
+@derive(Eq)
+priv enum Mood { Quiet, Gone }
+
+/// Whether `socket` becomes ready for `events` within `ms`.
+priv fn is_ready(socket: std.os.Fd, events: i16, ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch_fd(socket.borrow(), events)
+    try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)? > 0 } catch { std.os.Errno { .. } => false }
+}
+
+/// Sends what the client is owed. False if it is gone or takes too long.
+priv fn send(mut c: Client, h: Hub, now: http.Now) -> bool needs { http.ConnHandler, std.sys.Net, std.os.Libc } {
+    while http.interest(c.conn) is .Write {
+        let sent = try { std.sys.Net.send_from(c.socket, c.conn.tx, c.conn.sent)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+            std.sys.IoError { .. } => return false,
+        }
+        if sent == 0 {
+            if !is_ready(c.socket, std.os.POLLOUT, h.config.write_ms.to_i32()) { return false }
+            continue
+        }
+        http.wrote(mut c.conn, sent, h.config, now.ms)
+        // More requests may have arrived together with the one just answered.
+        if c.conn.owed() { http.received_handler_service(mut c.conn, h.config, now) }
+    }
+    !(c.conn.phase() is .Closed)
+}
+
+/// Answers a client's requests until it goes quiet or away.
+priv fn attend(mut c: Client, h: Hub, mut dates: http.DateCache) -> Mood needs { http.ConnHandler, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    loop {
+        if !is_ready(c.socket, std.os.POLLIN, PATIENCE_MS) { return .Quiet }
+        let count = try { std.sys.Net.recv_upto(c.socket, mut c.conn.rx, READ_ROOM)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            std.sys.IoError { .. } => return .Gone,
+        }
+        let now = dates.now()
+        if count == 0 { c.conn.hung_up() } else { http.received_handler_service(mut c.conn, h.config, now) }
+        if !send(mut c, h, now) { return .Gone }
+    }
+}
+
+/// The work of one serving thread. Returns when the hub is stopped.
+pub fn Hub.work(h: Hub) needs { http.ConnHandler, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let dates = http.DateCache.new()
+    loop {
+        let c = try { h.ready.recv()? } catch { std.sync.ChannelClosed {} => return }
+        if attend(mut c, h, mut dates) is .Gone {
+            close(move c)
+            continue
+        }
+        match h.quiet.send(move c) {
+            .Ok(_) => h.waker.wake(),
+            .Err(.Full { item } | .Closed { item }) => close(move item),
+        }
+    }
+}
+
+/// Hands a client to the serving threads.
+priv fn Hub.offer(h: Hub, move c: Client) needs { std.sys.Net } {
+    match h.ready.send(move c) {
+        .Ok(_) => (),
+        .Err(.Full { item } | .Closed { item }) => close(move item),
+    }
+}
+
+/// Takes in everyone who is waiting to connect.
+priv fn accept(d: Door, h: Hub, now_ms: u64) needs { std.sys.Net, std.os.Libc } {
+    loop {
+        let socket = try { std.sys.Net.accept_nonblocking(d.listener)? } catch { std.sys.IoError { .. } => return }
+        // Answers are sent whole, so waiting for more to send with them would only add delay.
+        std.os.set_option(socket, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
+        h.offer(Client { socket, conn: http.Conn.open(h.config, now_ms) })
+    }
+}
+
+/// Starts watching a quiet client.
+priv fn Door.watch(mut d: Door, move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let place = if d.free.len() > 0 { d.free.pop() ?? 0 } else { d.clients.len() }
+    let token = std.sys.Token { raw: place }
+    let is_watched = try {
+        std.sys.Poll.register_fd(mut d.poller, c.socket.borrow(), token, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if place == d.clients.len() { d.clients.push_linear(.None) }
+    if !is_watched {
+        d.free.push(place)
+        close(move c)
+        return
+    }
+    let slot = std.mem.replace<Option<Client>>(mut d.clients[place], .Some(move c))
+    if move slot is .Some(old) { close(move old) }
+}
+
+/// Stops watching the client at `place`.
+priv fn Door.take(mut d: Door, place: u64) -> Option<Client> needs { std.sys.Poll } {
+    if place >= d.clients.len() { return .None }
+    let slot = std.mem.replace<Option<Client>>(mut d.clients[place], .None)
+    if slot is .Some(c) {
+        std.sys.Poll.deregister_fd(mut d.poller, c.socket.borrow()) ?? ()
+        d.free.push(place)
+    }
+    slot
+}
+
+/// Closes the clients that have been quiet for too long.
+priv fn Door.expire(mut d: Door, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+    for place in 0..d.clients.len() {
+        let is_late = if d.clients[place] is .Some(c) { c.conn.phase().deadline() is .Some(until) && until <= now_ms } else { false }
+        if !is_late { continue }
+        if d.take(place) is .Some(c) { close(move c) }
+    }
+}
+
+/// The work of the one thread that accepts clients and watches the quiet ones. Returns when the
+/// hub is stopped.
+pub fn Door.watch_all(mut d: Door, h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(d.listener, true)?
+    std.sys.Poll.register_fd(mut d.poller, d.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let expired_at = std.sys.Clock.now()
+    while !std.sync.Channel.is_closed(h.quiet) {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut d.poller, mut events, .Some(TICK_NS))?
+        let now = std.sys.Clock.now()
+        for e in events {
+            if e.token.raw == LISTENER { accept(d, h, now / 1_000_000) }
+            else if e.token.raw != WAKE { if d.take(e.token.raw) is .Some(c) { h.offer(move c) } }
+        }
+        while h.quiet.try_recv() is .Ok(c) { d.watch(move c) }
+        if now - expired_at >= TICK_NS {
+            d.expire(now / 1_000_000)
+            expired_at = now
+        }
+    }
+}
+
+/// Closes every client that is still waiting. Call this after all serving threads have returned.
+pub fn Hub.close(move h: Hub) needs { std.sys.Net } {
+    let Hub { ready, quiet, waker, .. } = move h
+    std.sync.Channel.close_drain(move ready) { move c => close(move c) }
+    std.sync.Channel.close_drain(move quiet) { move c => close(move c) }
+    std.sys.Waker.release(move waker)
+}
+
+/// Stops listening and closes every quiet client.
+pub fn Door.close(move d: Door) needs { std.sys.Net, std.sys.Poll } {
+    let Door { listener, poller, clients, .. } = move d
+    std.Vec.drain_with(move clients) { move slot => if move slot is .Some(c) { close(move c) } }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Poll.close(mut poller) ?? ()
+}
