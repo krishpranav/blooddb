@@ -1,0 +1,91 @@
+/// What there is to know about a collection.
+namespace blooddb.store
+
+/// A new shard has a segment for every second processor in Qdrant, but at least and at most so many.
+priv const FEWEST_SEGMENTS: u64 = 2
+priv const MOST_SEGMENTS: u64 = 8
+
+/// How many segments the settings ask for in each shard.
+priv fn segments_wanted(c: blooddb.api.OptimizersConfig, processors: u64) -> u64 {
+    if c.default_segment_number > 0 { return c.default_segment_number }
+    let half = processors / 2
+    if half < FEWEST_SEGMENTS { FEWEST_SEGMENTS } else if half > MOST_SEGMENTS { MOST_SEGMENTS } else { half }
+}
+
+/// What a collection has in its shards.
+pub struct Counted {
+    pub points: u64,
+    /// Vectors that can be found without looking at all of them.
+    pub indexed: u64,
+    /// For each index, how many points have a value for it.
+    pub values: Vec<u64>,
+}
+
+priv fn count(o: blooddb.shard.Opened) -> Counted {
+    let values: Vec<u64> = [0u64 for _ in o.schema.fields]
+    let ways: Vec<blooddb.payload.Route> = [blooddb.payload.Route.of(f.path) for f in o.schema.fields]
+    let indexed = 0u64
+    for p in o.parts {
+        let t = p.table
+        for spec in o.schema.vectors {
+            if !(spec.form is .Sparse { .. }) { continue }
+            if t.vectors(spec) is .Some(v) { for row in 0..t.count().to_u32() { if t.is_visible(row) && v.slot(row) != blooddb.segment.NOWHERE { indexed = indexed + 1 } } }
+        }
+        if values.len() == 0 { continue }
+        for row in 0..t.count().to_u32() {
+            if !t.is_visible(row) { continue }
+            for i in 0..values.len() { if o.schema.fields[i].kind.is_in(t.payload(row), ways[i].stops) { values[i] = values[i] + 1 } }
+        }
+    }
+    Counted { points: o.count(), indexed, values }
+}
+
+/// Counts what is in some shards.
+pub fn State.counted(s: State, places: [u64]) -> Counted {
+    let out = Counted { points: 0, indexed: 0, values: [] }
+    s.read(places, |o: blooddb.shard.Opened| -> () { out = count(o) })
+    out
+}
+
+/// The answer to a question about the collection. `peers`: how many servers there are.
+pub fn State.info(s: State, peers: u64, processors: u64) -> blooddb.api.CollectionInfo {
+    let all: Vec<u64> = [i for i in 0..s.slots.len()]
+    let counted = s.counted(all)
+    let payload_schema: blooddb.json.Named<blooddb.api.PayloadIndexInfo> = blooddb.json.Named.none()
+    for i in 0..s.schema.fields.len() {
+        let f = s.schema.fields[i]
+        payload_schema.set(f.path.text(), index_info(f.schema, counted.values[i]))
+    }
+    blooddb.api.CollectionInfo {
+        status: .Green,
+        optimizer_status: .Ok,
+        warnings: s.config.warnings(peers),
+        indexed_vectors_count: .Some(counted.indexed),
+        points_count: .Some(counted.points),
+        segments_count: segments_wanted(s.config.optimizer_config, processors) * s.slots.len(),
+        config: s.config.shown(),
+        payload_schema,
+        update_queue: .Some(blooddb.api.UpdateQueueInfo { length: 0, deferred_points: if s.config.optimizer_config.prevent_unoptimized ?? false { .Some(0) } else { .None } }),
+        created_at: s.config.created_at,
+    }
+}
+
+pub fn index_info(schema: blooddb.api.PayloadFieldSchema, points: u64) -> blooddb.api.PayloadIndexInfo {
+    match schema {
+        .FieldType(t) => blooddb.api.PayloadIndexInfo { data_type: t.clone(), params: .None, points },
+        .FieldParams(p) => blooddb.api.PayloadIndexInfo { data_type: type_of(p), params: .Some(p.clone()), points },
+    }
+}
+
+priv fn type_of(p: blooddb.api.PayloadSchemaParams) -> blooddb.api.PayloadSchemaType {
+    match p {
+        .Keyword(_) => .Keyword,
+        .Integer(_) => .Integer,
+        .Float(_) => .Float,
+        .Geo(_) => .Geo,
+        .Text(_) => .Text,
+        .Bool(_) => .Bool,
+        .Datetime(_) => .Datetime,
+        .Uuid(_) => .Uuid,
+    }
+}

@@ -1,0 +1,59 @@
+/// Settings as answers show them, and what is odd about them.
+namespace blooddb.store
+
+/// The vectors of a collection that aren't sparse, with their names.
+pub fn dense_of(vectors: blooddb.api.VectorsConfig) -> Vec<(str, blooddb.api.VectorParams)> {
+    match vectors {
+        .Single(v) => [("", v.clone())],
+        .Multi(all) => all.items.clone(),
+    }
+}
+
+/// How thoroughly the graph is built: how many candidates are looked at for each point.
+pub fn construction(h: blooddb.api.HnswConfig) -> u64 {
+    h.ef_construct ?? match h.indexing_effort {
+        .Some(.Low) => 64,
+        .None | .Some(.Medium) => 100,
+        .Some(.High) => 200,
+        .Some(.XHigh) => 400,
+    }
+}
+
+pub fn Config.shown(c: Config) -> blooddb.api.CollectionConfig {
+    blooddb.api.CollectionConfig {
+        params: c.params.clone(),
+        hnsw_config: blooddb.api.HnswConfig { ef_construct: .Some(construction(c.hnsw_config)), ..c.hnsw_config.clone() },
+        optimizer_config: c.optimizer_config.clone(),
+        wal_config: .Some(c.wal_config.clone()),
+        quantization_config: c.quantization_config.clone(),
+        strict_mode_config: c.strict_mode_config.clone(),
+        metadata: c.metadata.clone(),
+        rescoring_strategy: if c.rescoring_strategy == .Auto { .None } else { .Some(c.rescoring_strategy.clone()) },
+    }
+}
+
+/// What a user should know about settings that can't work as they are. `peers`: how many servers
+/// the cluster has.
+pub fn Config.warnings(c: Config, peers: u64) -> Vec<blooddb.api.CollectionWarning> {
+    let out: Vec<blooddb.api.CollectionWarning> = []
+    for (name, v) in dense_of(c.params.vectors) {
+        if storage_warning(c, v) is .Some(why) { out.push(blooddb.api.CollectionWarning { message: "Vector '$name': $why" }) }
+    }
+    let wanted = c.params.replication_factor.to_u64()
+    if peers < wanted {
+        let (peer, replica) = if peers == 1 { ("peer", "replica") } else { ("peers", "replicas") }
+        out.push(blooddb.api.CollectionWarning {
+            message: "`replication_factor` is $wanted, but the cluster has only $peers $peer, so a shard can't have more than $peers $replica.",
+        })
+    }
+    out
+}
+
+/// Vectors can only be stored within the graph if they are compressed and one per point.
+priv fn storage_warning(c: Config, v: blooddb.api.VectorParams) -> Option<str> {
+    let own: Option<bool> = if v.hnsw_config is .Some(h) { h.inline_storage } else { .None }
+    if !(own ?? c.hnsw_config.inline_storage ?? false) { return .None }
+    if v.multivector_config is .Some(_) { return .Some("The `hnsw_config.inline_storage` option is not compatible with multivectors. This option will be ignored.") }
+    if v.quantization_config is .Some(_) || c.quantization_config is .Some(_) { return .None }
+    .Some("The `hnsw_config.inline_storage` option requires quantization to be enabled. This option will be ignored.")
+}

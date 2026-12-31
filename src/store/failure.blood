@@ -1,0 +1,87 @@
+/// Collections: what they are made of, how they are changed, and what can go wrong with that.
+namespace blooddb.store
+
+/// What kind of thing went wrong. Decides about the status of an answer, and about its first words.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    BadInput,
+    AlreadyExists,
+    NotFound,
+    Service,
+    BadRequest,
+    Standalone,
+    Locked,
+    Timeout,
+    Checksum,
+    Forbidden,
+    Precondition,
+    Inference,
+    RateLimit,
+    Unavailable,
+    EmptyPartial,
+    NoSpace,
+}
+
+/// Why something can't be done, in the words that Qdrant has for it.
+@derive(Eq, Show)
+pub struct Failure {
+    pub kind: Kind,
+    pub why: str,
+    /// After how many milliseconds it's worth another try, if there are too many requests.
+    pub wait_ms: u64 = 0,
+}
+
+pub fn bad_input(why: str) -> Failure { Failure { kind: .BadInput, why: why.clone() } }
+pub fn bad_request(why: str) -> Failure { Failure { kind: .BadRequest, why: why.clone() } }
+pub fn not_found(why: str) -> Failure { Failure { kind: .NotFound, why: why.clone() } }
+pub fn service_error(why: str) -> Failure { Failure { kind: .Service, why: why.clone() } }
+pub fn no_vector(name: str) -> Failure { bad_input("Not existing vector name error: $name") }
+pub fn no_point(id: blooddb.api.PointId) -> Failure { not_found("No point with id ${id.text()} found") }
+pub fn no_collection(name: str) -> Failure { not_found("Collection `$name` doesn't exist!") }
+/// What only a cluster can do.
+pub fn standalone() -> Failure { Failure { kind: .Standalone, why: "Qdrant is running in standalone mode" } }
+
+/// The whole message.
+pub fn Failure.text(f: Failure) -> str {
+    let start = match f.kind {
+        .BadInput => "Wrong input: ",
+        .AlreadyExists => "Wrong input: ",
+        .NotFound => "Not found: ",
+        .Service => "Service internal error: ",
+        .BadRequest => "Bad request: ",
+        .Standalone => "",
+        .Locked => "Storage locked: ",
+        .Timeout => "Timeout: ",
+        .Checksum => "Checksum mismatch: ",
+        .Forbidden => "Forbidden: ",
+        .Precondition => "Pre-condition failure: ",
+        .Inference => "",
+        .RateLimit => "Rate limiting exceeded: ",
+        .Unavailable => "Shard temporarily unavailable: ",
+        .EmptyPartial => "",
+        .NoSpace => "Insufficient storage: ",
+    }
+    "$start${f.why}"
+}
+
+/// The status of an HTTP answer that tells of the failure.
+pub fn Kind.status(k: Kind) -> u16 {
+    match k {
+        .BadInput => 400,
+        .AlreadyExists => 409,
+        .NotFound => 404,
+        .Service => 500,
+        .BadRequest => 400,
+        .Standalone => 405,
+        .Locked => 403,
+        .Timeout => 408,
+        .Checksum => 400,
+        .Forbidden => 403,
+        .Precondition => 500,
+        .Inference => 400,
+        .RateLimit => 429,
+        .Unavailable => 503,
+        .EmptyPartial => 304,
+        .NoSpace => 507,
+    }
+}

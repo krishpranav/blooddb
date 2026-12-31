@@ -1,0 +1,150 @@
+/// The requests that change points, in the form that the API has them.
+namespace blooddb.store
+
+priv fn check_payloads(r: blooddb.api.PointInsertOperations) fails { Failure } {
+    match r {
+        .PointsList(x) => for p in x.points { if p.payload is .Some(payload) { check_depth(payload, .None)? } },
+        .PointsBatch(x) => if x.batch.payloads is .Some(all) { for one in all { if one is .Some(payload) { check_depth(payload, .None)? } } },
+    }
+}
+
+priv fn mode_of(m: Option<blooddb.api.UpdateMode>) -> blooddb.shard.Mode {
+    match m { .None | .Some(.Upsert) => .All, .Some(.InsertOnly) => .OnlyNew, .Some(.UpdateOnly) => .OnlyOld }
+}
+
+/// Puts points in, in the place of those that have the same ids.
+pub fn State.upsert(s: State, r: blooddb.api.PointInsertOperations) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    check_payloads(r)?
+    check_models(r)?
+    check_sizes(r, s.schema)?
+    let Converted { points, wrong } = converted_points(r, s.schema)
+    match r {
+        .PointsList(x) => s.apply(.Put { points, only: x.update_filter.clone(), mode: mode_of(x.update_mode) }, x.shard_key, wrong)?,
+        .PointsBatch(x) => s.apply(.Put { points, only: x.update_filter.clone(), mode: mode_of(x.update_mode) }, x.shard_key, wrong)?,
+    }
+}
+
+/// The points that a selector tells of, and the shards where they are.
+priv fn chosen(p: blooddb.api.PointsSelector) -> (blooddb.shard.Which, Option<blooddb.api.ShardKeySelector>) {
+    match p {
+        .PointIdsSelector(x) => (.Ids(x.points.clone()), x.shard_key.clone()),
+        .FilterSelector(x) => (.Matching(x.filter.clone()), x.shard_key.clone()),
+    }
+}
+
+/// Points that are listed count before those of a filter.
+priv fn listed_or(points: Option<Vec<blooddb.api.PointId>>, filter: Option<blooddb.api.Filter>) -> blooddb.shard.Which {
+    if points is .Some(ids) { return .Ids(ids.clone()) }
+    if filter is .Some(f) { .Matching(f.clone()) } else { .Ids([]) }
+}
+
+pub fn State.delete(s: State, p: blooddb.api.PointsSelector) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let (which, key) = chosen(p)
+    s.apply(.Delete(which), key, [])?
+}
+
+pub fn State.clear_payload(s: State, p: blooddb.api.PointsSelector) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let (which, key) = chosen(p)
+    s.apply(.ClearPayload(which), key, [])?
+}
+
+pub fn State.set_payload(s: State, r: blooddb.api.SetPayload) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    check_depth(r.payload, r.key)?
+    s.apply(.SetPayload { of: listed_or(r.points, r.filter), with: r.payload.text.clone(), at: r.key.clone() }, r.shard_key, [])?
+}
+
+pub fn State.overwrite_payload(s: State, r: blooddb.api.SetPayload) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    check_depth(r.payload, .None)?
+    s.apply(.ReplacePayload { of: listed_or(r.points, r.filter), with: stored_payload(.Some(r.payload.clone())) }, r.shard_key, [])?
+}
+
+pub fn State.delete_payload(s: State, r: blooddb.api.DeletePayload) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    s.apply(.DropKeys { of: listed_or(r.points, r.filter), keys: r.keys.clone() }, r.shard_key, [])?
+}
+
+/// Which of some ids belong to a point.
+priv fn State.existing(s: State, ids: [blooddb.api.PointId]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let all: Vec<u64> = [i for i in 0..s.slots.len()]
+    s.read(all, |o: blooddb.shard.Opened| -> () { for id in ids { out.push(o.find(id) is .Some(_)) } })
+    out
+}
+
+/// Replaces the reasons that don't matter, as their points don't exist, by just that.
+priv fn State.missing_first(s: State, wrong: Vec<Wrong>) -> Vec<Wrong> {
+    if wrong.len() == 0 { return [] }
+    let ids: Vec<blooddb.api.PointId> = [w.id for w in wrong]
+    let exists = s.existing(ids)
+    let out: Vec<Wrong> = []
+    for i in 0..ids.len() { if !exists[i] { out.push(Wrong { id: ids[i], failure: no_point(ids[i]) }) } }
+    for i in 0..ids.len() { if exists[i] { out.push(wrong[i].clone()) } }
+    out
+}
+
+/// Gives points new vectors. Vectors with other names stay.
+pub fn State.update_vectors(s: State, r: blooddb.api.UpdateVectors) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    for p in r.points { check_model(p.vector)? }
+    let Converted { points, wrong } = converted_vectors(r.points, s.schema)
+    s.apply(.PutVectors { points, only: r.update_filter.clone() }, r.shard_key, s.missing_first(wrong))?
+}
+
+/// Takes away vectors: first those of the points that match the filter, then those of the listed
+/// points. That makes two changes if a request has both.
+pub fn State.delete_vectors(s: State, r: blooddb.api.DeleteVectors) -> Vec<Outcome> needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let out: Vec<Outcome> = []
+    if r.filter is .Some(f) { out.push(s.drop_vectors(.Matching(f.clone()), r.vector, r.shard_key)?) }
+    if out.len() == 1 && out[0].failure is .Some(_) { return out }
+    if r.points is .Some(ids) { out.push(s.drop_vectors(.Ids(ids.clone()), r.vector, r.shard_key)?) }
+    if out.len() == 0 { fail bad_request("No filter or points provided") }
+    out
+}
+
+priv fn State.drop_vectors(s: State, move of: blooddb.shard.Which, names: [str], key: Option<blooddb.api.ShardKeySelector>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let numbers: Vec<u32> = []
+    for name in names {
+        let at = s.schema.vector(name) ?? { return s.refuse_name(of, name, key)? }
+        numbers.push(s.schema.vectors[at].number)
+    }
+    s.apply(.DropVectors { of, numbers }, key, [])?
+}
+
+/// A name for vectors doesn't exist. That only counts for shards that have some of the points.
+priv fn State.refuse_name(s: State, of: blooddb.shard.Which, name: str, key: Option<blooddb.api.ShardKeySelector>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    match of {
+        .Ids(ids) => {
+            let wrong: Vec<Wrong> = [Wrong { id, failure: no_vector(name) } for id in ids]
+            s.apply(.Delete(.Ids([])), key, s.missing_first(wrong))?
+        }
+        .Matching(filter) => {
+            let wrong: Vec<Wrong> = []
+            let all: Vec<u64> = [i for i in 0..s.slots.len()]
+            s.read(all, |o: blooddb.shard.Opened| -> () {
+                for spot in o.matching(filter) { wrong.push(Wrong { id: o.parts[spot.part.to_u64()].table.id(spot.row), failure: no_vector(name) }) }
+            })
+            s.apply(.Nothing, key, wrong)?
+        }
+    }
+}
+
+/// Carries out one change after the other, until one fails.
+pub fn State.update_all(s: State, r: blooddb.api.UpdateOperations, is_waiting: bool) -> Vec<blooddb.api.UpdateResult> needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let out: Vec<blooddb.api.UpdateResult> = Vec.with_capacity<blooddb.api.UpdateResult>(r.operations.len())
+    for one in r.operations { out.push(s.update_one(one)?.result(is_waiting)?) }
+    out
+}
+
+pub fn State.update_one(s: State, r: blooddb.api.UpdateOperation) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    match r {
+        .Upsert(x) => s.upsert(x.upsert)?,
+        .Delete(x) => s.delete(x.delete)?,
+        .SetPayload(x) => s.set_payload(x.set_payload)?,
+        .OverwritePayload(x) => s.overwrite_payload(x.overwrite_payload)?,
+        .DeletePayload(x) => s.delete_payload(x.delete_payload)?,
+        .ClearPayload(x) => s.clear_payload(x.clear_payload)?,
+        .UpdateVectors(x) => s.update_vectors(x.update_vectors)?,
+        .DeleteVectors(x) => last(s.delete_vectors(x.delete_vectors)?),
+    }
+}
+
+/// The outcome of a request that made several changes.
+pub fn last(all: Vec<Outcome>) -> Outcome { all[all.len() - 1].clone() }

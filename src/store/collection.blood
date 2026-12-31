@@ -1,0 +1,173 @@
+/// A collection: its settings and its shards.
+namespace blooddb.store
+
+/// One of the shards that a collection consists of.
+pub struct Slot { pub number: u32, pub key: Option<blooddb.api.ShardKey>, pub shard: std.sync.Shared<blooddb.shard.Shard> }
+
+priv fn new_slot(number: u32, key: Option<blooddb.api.ShardKey>, schema: blooddb.segment.Schema) -> Slot {
+    Slot { number, key: key.clone(), shard: std.sync.Shared.new<blooddb.shard.Shard>(blooddb.shard.Shard.new(schema)) }
+}
+
+priv fn Slot.share(s: Slot) -> Slot { Slot { number: s.number, key: s.key.clone(), shard: s.shard.share() } }
+
+priv fn close_slot(move s: Slot) { let Slot { shard, .. } = move s; shard.release_with({ move x => x.close() }) }
+
+/// The shards that belong to the same shard key, or all of them if there are no keys.
+pub struct Family { pub key: Option<blooddb.api.ShardKey>, pub shards: Vec<u32>, pub ring: Ring }
+
+/// Everything about a collection at one moment. It never changes: whoever changes a collection
+/// makes another one of these.
+pub struct State {
+    pub config: Config,
+    /// What the points can have. The shards know the same.
+    pub schema: blooddb.segment.Schema,
+    pub slots: Vec<Slot>,
+    pub families: Vec<Family>,
+    /// The number of the next vector name or index.
+    next_number: u32,
+}
+
+priv fn drop_state(move s: State) {
+    let State { slots, .. } = move s
+    std.Vec.drain_with(move slots) { move x => close_slot(move x) }
+}
+
+priv fn let_go(move s: std.sync.Shared<State>) { s.release_with({ move x => drop_state(move x) }) }
+
+pub struct Collection {
+    pub name: str,
+    priv now: std.sync.Mutex<std.sync.Shared<State>>,
+    /// Held by whoever changes the settings, so that no change gets lost.
+    priv changing: std.sync.Mutex<()>,
+}
+
+/// An empty collection. One whose shards belong to keys has no shards before it has keys.
+pub fn Collection.new(name: str, config: Config) -> Collection {
+    let schema = first_schema(config)
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    let families: Vec<Family> = []
+    if !(config.params.sharding_method is .Some(.Custom)) {
+        let shards: Vec<u32> = [i for i in 0..config.params.shard_number]
+        for s in shards { slots.push_linear(new_slot(s, .None, schema)) }
+        families.push(Family { key: .None, ring: Ring.of(shards), shards })
+    }
+    let next_number = schema.vectors.len().to_u32()
+    let state = State { config: config.clone(), schema, slots, families, next_number }
+    Collection { name: name.clone(), now: std.sync.Mutex.new<std.sync.Shared<State>>(std.sync.Shared.new<State>(move state)), changing: std.sync.Mutex.new<()>(()) }
+}
+
+/// Frees everything that nobody reads any more.
+pub fn Collection.close(move c: Collection) {
+    let Collection { now, changing, .. } = move c
+    std.sync.Mutex.into_inner<()>(move changing)
+    let_go(std.sync.Mutex.into_inner<std.sync.Shared<State>>(move now))
+}
+
+priv fn Collection.state_now(c: Collection) -> std.sync.Shared<State> {
+    std.sync.Mutex.with<std.sync.Shared<State>, std.sync.Shared<State>>(c.now, |mut s: std.sync.Shared<State>| -> std.sync.Shared<State> { s.share() })
+}
+
+/// Lets `f` look at the collection as it is now.
+pub fn Collection.with<R>(c: Collection, f: |State| -> R) -> R {
+    let state = c.state_now()
+    let result = std.sync.Shared.with<State, R>(state, f)
+    let_go(move state)
+    result
+}
+
+/// The same collection with other settings, or with another schema.
+pub fn State.with_config(s: State, config: Config, schema: blooddb.segment.Schema, next_number: u32) -> State {
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    for i in 0..s.slots.len() { slots.push_linear(s.slots[i].share()) }
+    State { config: config.clone(), schema: schema.clone(), slots, families: s.families.clone(), next_number }
+}
+
+/// What a change of the settings leads to.
+pub struct Next {
+    pub state: State,
+    /// What the change did in the shards, if they have anything to do with it.
+    pub outcome: Outcome,
+}
+
+/// Changes the settings: `f` makes the new state from the present one. Only one at a time.
+pub fn Collection.replace(c: Collection, f: |State| -> Result<Next, Failure>) -> Outcome fails { Failure } {
+    std.sync.Mutex.with<(), Result<Outcome, Failure>>(c.changing, |mut _: ()| -> Result<Outcome, Failure> { try c.replace_now(f) })?
+}
+
+/// [[Collection.replace]] for whoever holds `changing`.
+priv fn Collection.replace_now(c: Collection, f: |State| -> Result<Next, Failure>) -> Outcome fails { Failure } {
+    let state = c.state_now()
+    let made = std.sync.Shared.with<State, Result<Next, Failure>>(state, f)
+    let_go(move state)
+    match move made {
+        .Err(e) => fail e,
+        .Ok(next) => {
+            let Next { state: changed, outcome } = move next
+            let fresh = std.sync.Shared.new<State>(move changed)
+            let old = std.sync.Mutex.with<std.sync.Shared<State>, std.sync.Shared<State>>(c.now, |mut s: std.sync.Shared<State>| -> std.sync.Shared<State> { std.mem.replace<std.sync.Shared<State>>(mut s, fresh.share()) })
+            let_go(move fresh)
+            let_go(move old)
+            outcome
+        }
+    }
+}
+
+/// Changes the settings that can be changed later, like `PATCH` wants it.
+pub fn Collection.change(c: Collection, r: blooddb.api.UpdateCollection) fails { Failure } {
+    let _ = c.replace(|s: State| -> Result<Next, Failure> {
+        let config = try s.config.changed(r)
+        match config {
+            .Ok(x) => .Ok(Next { state: s.with_config(x, s.schema, s.next_number), outcome: Outcome { op: .None, failure: .None } }),
+            .Err(e) => .Err(e),
+        }
+    })?
+}
+
+/// A shard key as messages show it.
+priv fn key_text(k: blooddb.api.ShardKey) -> str { match k { .Keyword(s) => blooddb.json.in_quotes(s), .Number(n) => "$n" } }
+
+pub fn State.family(s: State, key: blooddb.api.ShardKey) -> Option<u64> {
+    for i in 0..s.families.len() { if s.families[i].key is .Some(k) && k == key { return .Some(i) } }
+    .None
+}
+
+/// Where the shard with this number is.
+pub fn State.slot(s: State, number: u32) -> Option<u64> {
+    for i in 0..s.slots.len() { if s.slots[i].number == number { return .Some(i) } }
+    .None
+}
+
+priv fn State.add_slots(s: State, family: u64, mut out: Vec<u64>) {
+    for number in s.families[family].shards {
+        if s.slot(number) is .Some(at) && !out.contains(at) { out.push(at) }
+    }
+}
+
+priv fn neither(w: blooddb.api.ShardKeyWithFallback) -> Failure {
+    not_found("Neither target shard key ${key_text(w.target)} nor fallback shard key ${key_text(w.fallback)} exist not found")
+}
+
+/// The shards that a request wants to read, all of them if it doesn't name any.
+pub fn State.places(s: State, wanted: Option<blooddb.api.ShardKeySelector>) -> Vec<u64> fails { Failure } {
+    let w = wanted ?? { return [i for i in 0..s.slots.len()] }
+    let out: Vec<u64> = []
+    match w {
+        .ShardKey(k) => s.add_slots(s.known(k)?, mut out),
+        .ShardKeys(all) => for k in all { s.add_slots(s.known(k)?, mut out) },
+        .ShardKeyWithFallback(k) => s.add_slots(s.family(k.target) ?? s.family(k.fallback) ?? { fail neither(k) }, mut out),
+    }
+    out
+}
+
+/// The shards of a key that a request wants to read.
+priv fn State.known(s: State, key: blooddb.api.ShardKey) -> u64 fails { Failure } {
+    s.family(key) ?? { fail bad_request("Shard key ${key_text(key)} not found") }
+}
+
+/// Lets `f` read the points of some shards, all as they are at the same moment.
+pub fn State.read(s: State, places: [u64], f: |blooddb.shard.Opened| -> ()) {
+    let views: Vec<std.sync.Shared<blooddb.shard.View>> = Vec.new_linear<std.sync.Shared<blooddb.shard.View>>()
+    for at in places { views.push_linear(std.sync.Shared.with<blooddb.shard.Shard, std.sync.Shared<blooddb.shard.View>>(s.slots[at].shard, |x: blooddb.shard.Shard| -> std.sync.Shared<blooddb.shard.View> { x.view_now() })) }
+    blooddb.shard.open_all(views.view_linear(), s.schema, f)
+    std.Vec.drain_with(move views) { move v => blooddb.shard.let_go(move v) }
+}

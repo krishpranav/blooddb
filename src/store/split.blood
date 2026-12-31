@@ -1,0 +1,48 @@
+/// Sharing out a change to the shards whose points it is about.
+namespace blooddb.store
+
+/// Puts `x` to the others of the same shard.
+priv fn add_to<T>(mut groups: Vec<(u32, Vec<T>)>, shard: u32, move x: T) {
+    for i in 0..groups.len() { if groups[i].0 == shard { groups[i].1.push(move x); return } }
+    groups.push((shard, [move x]))
+}
+
+priv fn split_ids(ids: [blooddb.api.PointId], ring: Ring) -> Vec<(u32, Vec<blooddb.api.PointId>)> {
+    let out: Vec<(u32, Vec<blooddb.api.PointId>)> = []
+    for id in ids { add_to<blooddb.api.PointId>(mut out, ring.shard(id), id) }
+    out
+}
+
+priv fn split_points(move points: Vec<blooddb.segment.NewPoint>, ring: Ring) -> Vec<(u32, Vec<blooddb.segment.NewPoint>)> {
+    let out: Vec<(u32, Vec<blooddb.segment.NewPoint>)> = []
+    for p in move points { add_to<blooddb.segment.NewPoint>(mut out, ring.shard(p.id), move p) }
+    out
+}
+
+/// Points that are listed belong to one shard each. Those that match a filter can be anywhere.
+priv fn split_which(of: blooddb.shard.Which, ring: Ring, shards: [u32]) -> Vec<(u32, blooddb.shard.Which)> {
+    let out: Vec<(u32, blooddb.shard.Which)> = []
+    match of {
+        .Matching(filter) => for s in shards { out.push((s, .Matching(filter.clone()))) },
+        .Ids(ids) => for (s, part) in move split_ids(ids, ring) { out.push((s, .Ids(part))) },
+    }
+    out
+}
+
+/// What each of the shards has to do for `c`. Shards that it doesn't concern aren't listed.
+pub fn split(move c: blooddb.shard.Change, ring: Ring, shards: [u32]) -> Vec<(u32, blooddb.shard.Change)> {
+    let out: Vec<(u32, blooddb.shard.Change)> = []
+    match move c {
+        .Put { points, only, mode } => for (s, part) in move split_points(move points, ring) { out.push((s, .Put { points: part, only: only.clone(), mode })) },
+        .PutVectors { points, only } => for (s, part) in move split_points(move points, ring) { out.push((s, .PutVectors { points: part, only: only.clone() })) },
+        .Delete(of) => for (s, part) in move split_which(of, ring, shards) { out.push((s, .Delete(part))) },
+        .DropVectors { of, numbers } => for (s, part) in move split_which(of, ring, shards) { out.push((s, .DropVectors { of: part, numbers: numbers.clone() })) },
+        .SetPayload { of, with, at } => for (s, part) in move split_which(of, ring, shards) { out.push((s, .SetPayload { of: part, with: with.clone(), at: at.clone() })) },
+        .ReplacePayload { of, with } => for (s, part) in move split_which(of, ring, shards) { out.push((s, .ReplacePayload { of: part, with: with.clone() })) },
+        .DropKeys { of, keys } => for (s, part) in move split_which(of, ring, shards) { out.push((s, .DropKeys { of: part, keys: keys.clone() })) },
+        .ClearPayload(of) => for (s, part) in move split_which(of, ring, shards) { out.push((s, .ClearPayload(part))) },
+        .SetSchema(schema) => for s in shards { out.push((s, .SetSchema(schema.clone()))) },
+        .Nothing => for s in shards { out.push((s, .Nothing)) },
+    }
+    out
+}

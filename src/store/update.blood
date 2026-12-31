@@ -1,0 +1,124 @@
+/// Changing the points of a collection. A change goes to the shards that have to do with it. If
+/// something is wrong with it, it does nothing at all, but it still gets a number, as in Qdrant.
+namespace blooddb.store
+
+/// What came of a change.
+pub struct Outcome {
+    /// Its number. None if there are no shards.
+    pub op: Option<u64>,
+    /// What only showed while carrying it out. Whoever doesn't wait for that never learns of it.
+    pub failure: Option<Failure>,
+}
+
+pub fn Outcome.result(o: Outcome, is_waiting: bool) -> blooddb.api.UpdateResult fails { Failure } {
+    if !is_waiting || o.op is .None { return blooddb.api.UpdateResult { operation_id: o.op, status: .Acknowledged } }
+    if o.failure is .Some(f) { fail f.clone() }
+    blooddb.api.UpdateResult { operation_id: o.op, status: .Completed }
+}
+
+/// What one shard has to do.
+priv struct Part { shard: u32, change: blooddb.shard.Change, refused: Option<Failure> }
+
+priv fn trouble(t: blooddb.shard.Trouble) -> Failure { service_error(t.why) }
+
+priv fn Slot.apply(s: Slot, move c: blooddb.shard.Change) -> blooddb.shard.Done needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let held: Option<blooddb.shard.Change> = .Some(move c)
+    let done = std.sync.Shared.with<blooddb.shard.Shard, Result<blooddb.shard.Done, blooddb.shard.Trouble>>(s.shard, |x: blooddb.shard.Shard| -> Result<blooddb.shard.Done, blooddb.shard.Trouble> {
+        try x.apply(std.mem.replace<Option<blooddb.shard.Change>>(mut held, .None) ?? .Nothing)
+    })
+    match done { .Ok(d) => d, .Err(t) => fail trouble(t) }
+}
+
+/// One failure for a change that some of `total` shards couldn't carry out.
+priv fn all_in_one(failures: Vec<Failure>, total: u64) -> Option<Failure> {
+    if failures.len() == 0 { return .None }
+    let first = failures[0]
+    if failures.len() == total { return .Some(first.clone()) }
+    let text = if first.kind == .NotFound { first.why.clone() } else { first.text() }
+    .Some(Failure { kind: first.kind, why: "${failures.len()} out of $total shards failed to apply operation. First error captured: $text", wait_ms: first.wait_ms })
+}
+
+/// Carries out a change that is shared out already.
+priv fn State.carry_out(s: State, move parts: Vec<Part>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } {
+    let total = parts.len()
+    let failures: Vec<Failure> = []
+    for p in parts { if p.refused is .Some(f) { failures.push(f.clone()) } }
+    let is_refused = failures.len() > 0
+    let op: Option<u64> = .None
+    for p in move parts {
+        let Part { shard, change, .. } = move p
+        let at = s.slot(shard) ?? { continue }
+        let done = try s.slots[at].apply(if is_refused { .Nothing } else { move change })
+        match done {
+            .Ok(d) => {
+                if d.op > (op ?? 0) { op = .Some(d.op) }
+                if d.missing is .Some(id) { failures.push(no_point(id)) }
+            }
+            .Err(f) => failures.push(f),
+        }
+    }
+    Outcome { op, failure: all_in_one(failures, total) }
+}
+
+/// The groups of shards that a change goes to, each on its own.
+priv fn State.targets(s: State, wanted: Option<blooddb.api.ShardKeySelector>) -> Vec<u64> fails { Failure } {
+    let w = wanted ?? {
+        for i in 0..s.families.len() { if s.families[i].key is .None { return [i] } }
+        fail bad_input("Shard key not specified")
+    }
+    let out: Vec<u64> = []
+    match w {
+        .ShardKey(k) => out.push(s.writable(k)?),
+        .ShardKeys(all) => {
+            for k in all { out.push(s.writable(k)?) }
+            if out.len() == 0 { fail bad_input("Empty shard keys selection") }
+        }
+        .ShardKeyWithFallback(k) => out.push(s.family(k.target) ?? s.family(k.fallback) ?? { fail neither(k) }),
+    }
+    out
+}
+
+priv fn State.writable(s: State, key: blooddb.api.ShardKey) -> u64 fails { Failure } {
+    let at = s.family(key) ?? { fail bad_input("Shard key ${key_text(key)} not found") }
+    if s.families[at].shards.len() == 0 { fail bad_input("No shards found for shard key") }
+    at
+}
+
+/// Carries out a change. `wrong`: points that can't be stored.
+pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.api.ShardKeySelector>, wrong: [Wrong]) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let targets = s.targets(key)?
+    if targets.len() == 1 { return s.apply_to(s.families[targets[0]], move c, wrong)? }
+    let first: Option<Outcome> = .None
+    for t in targets {
+        let outcome = s.apply_to(s.families[t], c.clone(), wrong)?
+        if first is .None || outcome.failure is .Some(_) && (first ?? outcome).failure is .None { first = .Some(outcome) }
+    }
+    first ?? Outcome { op: .None, failure: .None }
+}
+
+priv fn State.apply_to(s: State, f: Family, move c: blooddb.shard.Change, wrong: [Wrong]) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let parts: Vec<Part> = []
+    for (shard, change) in move split(move c, f.ring, f.shards) { parts.push(Part { shard, change, refused: .None }) }
+    for w in wrong { refuse(mut parts, f.ring.shard(w.id), w.failure) }
+    if parts.len() == 0 { fail bad_request("Empty update request") }
+    s.carry_out(move parts)
+}
+
+/// Notes that a shard can't do its part. The first reason counts.
+priv fn refuse(mut parts: Vec<Part>, shard: u32, why: Failure) {
+    for i in 0..parts.len() {
+        if parts[i].shard != shard { continue }
+        if parts[i].refused is .None { parts[i].refused = .Some(why.clone()) }
+        return
+    }
+    parts.push(Part { shard, change: .Nothing, refused: .Some(why.clone()) })
+}
+
+/// Carries out a change that concerns all shards, whatever keys they belong to.
+pub fn State.apply_to_all(s: State, c: blooddb.shard.Change) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let parts: Vec<Part> = []
+    for i in 0..s.slots.len() { parts.push(Part { shard: s.slots[i].number, change: c.clone(), refused: .None }) }
+    let outcome = s.carry_out(move parts)
+    if outcome.failure is .Some(f) { fail f.clone() }
+    outcome
+}

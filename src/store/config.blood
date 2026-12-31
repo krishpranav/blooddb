@@ -1,0 +1,268 @@
+/// The settings of a collection: made from a request and the server's settings, changed by later
+/// requests, and kept in the same form as Qdrant's `config.json`.
+namespace blooddb.store
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct Config {
+    pub params: blooddb.api.CollectionParams,
+    pub hnsw_config: blooddb.api.HnswConfig,
+    pub optimizer_config: blooddb.api.OptimizersConfig,
+    pub wal_config: blooddb.api.WalConfig,
+    pub quantization_config: Option<blooddb.api.QuantizationConfig>,
+    @blooddb.json.Read(omit: true)
+    pub strict_mode_config: Option<blooddb.api.StrictModeConfig>,
+    pub uuid: Option<std.Uuid>,
+    @blooddb.json.Read(omit: true)
+    pub metadata: Option<blooddb.api.Payload>,
+    @blooddb.json.Read(omit: true)
+    pub created_at: Option<blooddb.api.Moment>,
+    /// Files from before this setting existed don't have it.
+    pub rescoring_strategy: blooddb.api.RescoringStrategy = .BySegment,
+}
+
+/// `given`, or `old` if nothing is given.
+priv fn either<T: std.Clone>(given: Option<T>, old: Option<T>) -> Option<T> {
+    if given is .Some(x) { .Some(x.clone()) } else { old.clone() }
+}
+
+/// `given` over `old`, as far as they are there.
+priv fn joined<T: std.Clone>(old: Option<T>, given: Option<T>, join: fn(T, T) -> T) -> Option<T> {
+    if old is .Some(a) && given is .Some(b) { return .Some(join(a, b)) }
+    either(given, old)
+}
+
+/// The settings of a new collection. The request has to be right, see [[check_new]].
+pub fn Config.new(r: blooddb.api.CreateCollection, storage: Storage, uuid: std.Uuid, now: blooddb.api.Moment) -> Config {
+    let usual = storage.collection.clone() ?? CollectionDefaults { }
+    let hnsw = if r.hnsw_config is .Some(d) { merged_hnsw(storage.hnsw_index, d) } else { storage.hnsw_index.clone() }
+    let optimizers = if r.optimizers_config is .Some(d) { merged_optimizers(storage.optimizers, d) } else { storage.optimizers.clone() }
+    let wal = if r.wal_config is .Some(d) { merged_wal(storage.wal, d) } else { storage.wal.clone() }
+    Config {
+        params: new_params(r, storage, usual),
+        hnsw_config: hnsw,
+        optimizer_config: optimizers,
+        wal_config: wal,
+        quantization_config: either(r.quantization_config, usual.quantization),
+        strict_mode_config: joined(usual.strict_mode, r.strict_mode_config, merged_strict),
+        uuid: .Some(r.uuid ?? uuid),
+        metadata: r.metadata.clone(),
+        created_at: .Some(r.created_at ?? now),
+        rescoring_strategy: r.rescoring_strategy.clone() ?? .Auto,
+    }
+}
+
+priv fn new_params(r: blooddb.api.CreateCollection, storage: Storage, usual: CollectionDefaults) -> blooddb.api.CollectionParams {
+    let payload = if r.on_disk_payload is .Some(_) { r.payload.clone() } else { joined(storage.payload, r.payload, merged_payload) }
+    blooddb.api.CollectionParams {
+        vectors: placed(r.vectors, usual.vectors.clone() ?? VectorDefaults { }),
+        shard_number: r.shard_number ?? usual.shard_number ?? usual.shard_number_per_node ?? 1,
+        sharding_method: r.sharding_method.clone(),
+        replication_factor: r.replication_factor ?? usual.replication_factor ?? 1,
+        write_consistency_factor: r.write_consistency_factor ?? usual.write_consistency_factor ?? 1,
+        read_fan_out_factor: .None,
+        read_fan_out_delay_ms: .None,
+        on_disk_payload: .Some(r.on_disk_payload ?? storage.on_disk_payload),
+        payload,
+        id_tracker: r.id_tracker.clone(),
+        sparse_vectors: r.sparse_vectors.clone(),
+    }
+}
+
+/// The vectors with the server's settings for those that say nothing about where they are kept.
+priv fn placed(vectors: blooddb.api.VectorsConfig, usual: VectorDefaults) -> blooddb.api.VectorsConfig {
+    match vectors {
+        .Single(v) => .Single(placed_one(v, usual)),
+        .Multi(all) => .Multi(blooddb.json.Named { items: [(name.clone(), placed_one(v, usual)) for (name, v) in all.items] }),
+    }
+}
+
+priv fn placed_one(v: blooddb.api.VectorParams, usual: VectorDefaults) -> blooddb.api.VectorParams {
+    if v.memory is .Some(_) || v.on_disk is .Some(_) { return v.clone() }
+    if usual.memory is .Some(_) { return blooddb.api.VectorParams { memory: usual.memory.clone(), ..v.clone() } }
+    blooddb.api.VectorParams { on_disk: usual.on_disk, ..v.clone() }
+}
+
+priv fn merged_payload(old: blooddb.api.PayloadStorageParams, d: blooddb.api.PayloadStorageParams) -> blooddb.api.PayloadStorageParams {
+    blooddb.api.PayloadStorageParams { memory: either(d.memory, old.memory) }
+}
+
+priv fn merged_tracker(old: blooddb.api.IdTrackerParams, d: blooddb.api.IdTrackerParams) -> blooddb.api.IdTrackerParams {
+    blooddb.api.IdTrackerParams { memory: either(d.memory, old.memory) }
+}
+
+priv fn merged_wal(old: blooddb.api.WalConfig, d: blooddb.api.WalConfigDiff) -> blooddb.api.WalConfig {
+    blooddb.api.WalConfig {
+        wal_capacity_mb: d.wal_capacity_mb ?? old.wal_capacity_mb,
+        wal_segments_ahead: d.wal_segments_ahead ?? old.wal_segments_ahead,
+        wal_retain_closed: d.wal_retain_closed ?? old.wal_retain_closed,
+    }
+}
+
+priv fn merged_hnsw(old: blooddb.api.HnswConfig, d: blooddb.api.HnswConfigDiff) -> blooddb.api.HnswConfig {
+    blooddb.api.HnswConfig {
+        m: d.m ?? old.m,
+        ef_construct: either(d.ef_construct, old.ef_construct),
+        full_scan_threshold: d.full_scan_threshold ?? old.full_scan_threshold,
+        max_indexing_threads: d.max_indexing_threads ?? old.max_indexing_threads,
+        on_disk: either(d.on_disk, old.on_disk),
+        memory: either(d.memory, old.memory),
+        payload_m: either(d.payload_m, old.payload_m),
+        inline_storage: either(d.inline_storage, old.inline_storage),
+        indexing_algorithm: either(d.indexing_algorithm, old.indexing_algorithm),
+        indexing_effort: either(d.indexing_effort, old.indexing_effort),
+    }
+}
+
+/// Settings of one vector name over older ones of the same name.
+priv fn merged_hnsw_diff(old: blooddb.api.HnswConfigDiff, d: blooddb.api.HnswConfigDiff) -> blooddb.api.HnswConfigDiff {
+    blooddb.api.HnswConfigDiff {
+        m: either(d.m, old.m),
+        ef_construct: either(d.ef_construct, old.ef_construct),
+        full_scan_threshold: either(d.full_scan_threshold, old.full_scan_threshold),
+        max_indexing_threads: either(d.max_indexing_threads, old.max_indexing_threads),
+        on_disk: either(d.on_disk, old.on_disk),
+        memory: either(d.memory, old.memory),
+        payload_m: either(d.payload_m, old.payload_m),
+        inline_storage: either(d.inline_storage, old.inline_storage),
+        indexing_algorithm: either(d.indexing_algorithm, old.indexing_algorithm),
+        indexing_effort: either(d.indexing_effort, old.indexing_effort),
+    }
+}
+
+priv fn merged_optimizers(old: blooddb.api.OptimizersConfig, d: blooddb.api.OptimizersConfigDiff) -> blooddb.api.OptimizersConfig {
+    let threads: Option<u64> = match d.max_optimization_threads {
+        .None => old.max_optimization_threads,
+        .Some(.Setting(.Auto)) => .None,
+        .Some(.Threads(n)) => .Some(n),
+    }
+    blooddb.api.OptimizersConfig {
+        deleted_threshold: d.deleted_threshold ?? old.deleted_threshold,
+        vacuum_min_vector_number: d.vacuum_min_vector_number ?? old.vacuum_min_vector_number,
+        default_segment_number: d.default_segment_number ?? old.default_segment_number,
+        max_segment_size: either(d.max_segment_size, old.max_segment_size),
+        memmap_threshold: either(d.memmap_threshold, old.memmap_threshold),
+        indexing_threshold: either(d.indexing_threshold, old.indexing_threshold),
+        flush_interval_sec: d.flush_interval_sec ?? old.flush_interval_sec,
+        max_optimization_threads: threads,
+        prevent_unoptimized: either(d.prevent_unoptimized, old.prevent_unoptimized),
+    }
+}
+
+priv fn merged_strict(old: blooddb.api.StrictModeConfig, d: blooddb.api.StrictModeConfig) -> blooddb.api.StrictModeConfig {
+    blooddb.api.StrictModeConfig {
+        enabled: either(d.enabled, old.enabled),
+        max_query_limit: either(d.max_query_limit, old.max_query_limit),
+        max_timeout: either(d.max_timeout, old.max_timeout),
+        unindexed_filtering_retrieve: either(d.unindexed_filtering_retrieve, old.unindexed_filtering_retrieve),
+        unindexed_filtering_update: either(d.unindexed_filtering_update, old.unindexed_filtering_update),
+        require_tenant_filter: either(d.require_tenant_filter, old.require_tenant_filter),
+        search_max_hnsw_ef: either(d.search_max_hnsw_ef, old.search_max_hnsw_ef),
+        search_allow_exact: either(d.search_allow_exact, old.search_allow_exact),
+        search_max_oversampling: either(d.search_max_oversampling, old.search_max_oversampling),
+        upsert_max_batchsize: either(d.upsert_max_batchsize, old.upsert_max_batchsize),
+        search_max_batchsize: either(d.search_max_batchsize, old.search_max_batchsize),
+        max_collection_vector_size_bytes: either(d.max_collection_vector_size_bytes, old.max_collection_vector_size_bytes),
+        read_rate_limit: either(d.read_rate_limit, old.read_rate_limit),
+        write_rate_limit: either(d.write_rate_limit, old.write_rate_limit),
+        max_collection_payload_size_bytes: either(d.max_collection_payload_size_bytes, old.max_collection_payload_size_bytes),
+        max_points_count: either(d.max_points_count, old.max_points_count),
+        filter_max_conditions: either(d.filter_max_conditions, old.filter_max_conditions),
+        condition_max_size: either(d.condition_max_size, old.condition_max_size),
+        multivector_config: either(d.multivector_config, old.multivector_config),
+        sparse_config: either(d.sparse_config, old.sparse_config),
+        max_payload_index_count: either(d.max_payload_index_count, old.max_payload_index_count),
+        max_resident_memory_percent: either(d.max_resident_memory_percent, old.max_resident_memory_percent),
+    }
+}
+
+/// The settings after a request to change them. A single unnamed vector is meant by an empty name.
+pub fn Config.changed(c: Config, r: blooddb.api.UpdateCollection) -> Config fails { Failure } {
+    let params = if r.params is .Some(d) { merged_params(c.params, d) } else { c.params.clone() }
+    if r.vectors is .Some(d) {
+        for (name, change) in d.vectors.items { params.vectors = changed_vector(params.vectors, name, change)? }
+    }
+    if r.sparse_vectors is .Some(d) {
+        for (name, change) in d.items { params.sparse_vectors = .Some(changed_sparse(params.sparse_vectors, name, change)?) }
+    }
+    Config {
+        params,
+        hnsw_config: if r.hnsw_config is .Some(d) { merged_hnsw(c.hnsw_config, d) } else { c.hnsw_config.clone() },
+        optimizer_config: if r.optimizers_config is .Some(d) { merged_optimizers(c.optimizer_config, d) } else { c.optimizer_config.clone() },
+        wal_config: c.wal_config.clone(),
+        quantization_config: if r.quantization_config is .Some(d) { changed_quantization(d) } else { c.quantization_config.clone() },
+        strict_mode_config: joined(c.strict_mode_config, r.strict_mode_config, merged_strict),
+        uuid: c.uuid,
+        // Also the first metadata must not keep any `null`.
+        metadata: if r.metadata is .Some(_) { joined(.Some(c.metadata.clone() ?? blooddb.api.Payload.none()), r.metadata, merged_metadata) } else { c.metadata.clone() },
+        created_at: c.created_at,
+        rescoring_strategy: r.rescoring_strategy.clone() ?? c.rescoring_strategy.clone(),
+    }
+}
+
+priv fn merged_params(old: blooddb.api.CollectionParams, d: blooddb.api.CollectionParamsDiff) -> blooddb.api.CollectionParams {
+    blooddb.api.CollectionParams {
+        replication_factor: d.replication_factor ?? old.replication_factor,
+        write_consistency_factor: d.write_consistency_factor ?? old.write_consistency_factor,
+        read_fan_out_factor: either(d.read_fan_out_factor, old.read_fan_out_factor),
+        read_fan_out_delay_ms: either(d.read_fan_out_delay_ms, old.read_fan_out_delay_ms),
+        on_disk_payload: either(d.on_disk_payload, old.on_disk_payload),
+        payload: joined(old.payload, d.payload, merged_payload),
+        id_tracker: joined(old.id_tracker, d.id_tracker, merged_tracker),
+        ..old.clone()
+    }
+}
+
+/// Values that are `null` remove their key.
+priv fn merged_metadata(old: blooddb.api.Payload, d: blooddb.api.Payload) -> blooddb.api.Payload {
+    blooddb.api.Payload { text: blooddb.payload.set(old.text, .None, d.text) }
+}
+
+priv fn changed_quantization(d: blooddb.api.QuantizationConfigDiff) -> Option<blooddb.api.QuantizationConfig> {
+    match d {
+        .Scalar(x) => .Some(.Scalar(x.clone())),
+        .Product(x) => .Some(.Product(x.clone())),
+        .Binary(x) => .Some(.Binary(x.clone())),
+        .Turbo(x) => .Some(.Turbo(x.clone())),
+        .Disabled(_) => .None,
+    }
+}
+
+priv fn changed_vector(vectors: blooddb.api.VectorsConfig, name: str, d: blooddb.api.VectorParamsDiff) -> blooddb.api.VectorsConfig fails { Failure } {
+    match vectors {
+        .Single(v) => { if name == "" { .Single(changed_one(v, d)) } else { fail no_vector(name) } }
+        .Multi(all) => {
+            let v = all.get(name) ?? { fail no_vector(name) }
+            let changed = changed_one(v, d)
+            let out = all.clone()
+            out.set(name, changed)
+            .Multi(out)
+        }
+    }
+}
+
+priv fn changed_one(v: blooddb.api.VectorParams, d: blooddb.api.VectorParamsDiff) -> blooddb.api.VectorParams {
+    let quantization = if d.quantization_config is .Some(given) { changed_quantization(given) } else { v.quantization_config.clone() }
+    blooddb.api.VectorParams {
+        hnsw_config: joined(v.hnsw_config, d.hnsw_config, merged_hnsw_diff),
+        quantization_config: quantization,
+        on_disk: either(d.on_disk, v.on_disk),
+        memory: either(d.memory, v.memory),
+        ..v.clone()
+    }
+}
+
+priv fn changed_sparse(vectors: Option<blooddb.json.Named<blooddb.api.SparseVectorParams>>, name: str, d: blooddb.api.SparseVectorParams) -> blooddb.json.Named<blooddb.api.SparseVectorParams> fails { Failure } {
+    let out = vectors.clone() ?? blooddb.json.Named.none()
+    let v = out.take(name) ?? { fail no_vector(name) }
+    out.set(name, blooddb.api.SparseVectorParams { index: joined(v.index, d.index, merged_sparse_index), modifier: either(d.modifier, v.modifier) })
+    out
+}
+
+priv fn merged_sparse_index(old: blooddb.api.SparseIndexParams, d: blooddb.api.SparseIndexParams) -> blooddb.api.SparseIndexParams {
+    blooddb.api.SparseIndexParams {
+        full_scan_threshold: either(d.full_scan_threshold, old.full_scan_threshold),
+        on_disk: either(d.on_disk, old.on_disk),
+        memory: either(d.memory, old.memory),
+        datatype: either(d.datatype, old.datatype),
+    }
+}

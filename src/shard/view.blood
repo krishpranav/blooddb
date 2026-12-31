@@ -31,30 +31,49 @@ pub fn let_go(move v: std.sync.Shared<View>) { v.release_with({ move x => drop_v
 
 /// A segment while it's being read.
 pub struct Part {
+    /// Which of the views it is from.
+    pub view_number: u32,
     pub piece: view Piece,
     pub table: blooddb.segment.Table,
 }
 
-/// Everything there is to read in a view.
-pub struct Opened { pub op: u64, pub schema: view blooddb.segment.Schema, pub parts: Vec<Part> }
+/// Everything there is to read in one or more views.
+pub struct Opened { pub schema: view blooddb.segment.Schema, pub parts: Vec<Part> }
 
 /// Calls `f` with the open segments of a view.
 pub fn open(v: std.sync.Shared<View>, f: |Opened| -> ()) {
-    std.sync.Shared.with<View, ()>(v, |x: View| -> () { x.open(f) })
+    std.sync.Shared.with<View, ()>(v, |x: View| -> () {
+        std.sync.Shared.with<blooddb.segment.Schema, ()>(x.schema, |schema: blooddb.segment.Schema| -> () { open_views([Seen<View> { it: x }], schema, f) })
+    })
 }
 
-pub fn View.open(v: View, f: |Opened| -> ()) {
+/// Calls `f` with the open segments of several shards at once, those of the first one first.
+/// `schema`: what the points can have, whatever the views say about it.
+pub fn open_all(views: [std.sync.Shared<View>], schema: blooddb.segment.Schema, f: |Opened| -> ()) {
+    let closed: Vec<Closed<View>> = []
+    for i in 0..views.len() { closed.push(Closed<View> { it: views[i] }) }
+    with_all<View>(closed, |seen: [Seen<View>]| -> () { open_views(seen, schema, f) })
+}
+
+priv fn open_views(views: [Seen<View>], schema: blooddb.segment.Schema, f: |Opened| -> ()) {
     let pieces: Vec<Closed<Piece>> = []
-    for i in 0..v.pieces.len() { pieces.push(Closed<Piece> { it: v.pieces[i] }) }
-    std.sync.Shared.with<blooddb.segment.Schema, ()>(v.schema, |schema: blooddb.segment.Schema| -> () {
-        with_all<Piece>(pieces, |seen: [Seen<Piece>]| -> () {
-            let segments: Vec<Closed<blooddb.segment.Segment>> = []
-            for p in seen { segments.push(Closed<blooddb.segment.Segment> { it: p.it.segment }) }
-            with_all<blooddb.segment.Segment>(segments, |open: [Seen<blooddb.segment.Segment>]| -> () {
-                let parts: Vec<Part> = []
-                for i in 0..open.len() { parts.push(Part { piece: seen[i].it, table: open[i].it.table(v.op) }) }
-                f(Opened { op: v.op, schema, parts })
-            })
+    let owners: Vec<u32> = []
+    for i in 0..views.len() {
+        for k in 0..views[i].it.pieces.len() {
+            pieces.push(Closed<Piece> { it: views[i].it.pieces[k] })
+            owners.push(i.to_u32())
+        }
+    }
+    with_all<Piece>(pieces, |seen: [Seen<Piece>]| -> () {
+        let segments: Vec<Closed<blooddb.segment.Segment>> = []
+        for p in seen { segments.push(Closed<blooddb.segment.Segment> { it: p.it.segment }) }
+        with_all<blooddb.segment.Segment>(segments, |open: [Seen<blooddb.segment.Segment>]| -> () {
+            let parts: Vec<Part> = []
+            for i in 0..open.len() {
+                let op = views[owners[i].to_u64()].it.op
+                parts.push(Part { view_number: owners[i], piece: seen[i].it, table: open[i].it.table(op) })
+            }
+            f(Opened { schema, parts })
         })
     })
 }

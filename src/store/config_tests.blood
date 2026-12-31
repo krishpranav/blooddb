@@ -1,0 +1,60 @@
+/// Settings as the real server answers them, see `tests/twin/answers/collections.json`.
+namespace blooddb.store
+
+priv fn request(text: str) -> blooddb.api.CreateCollection fails { blooddb.json.Bad } { blooddb.json.parse<blooddb.api.CreateCollection>(text)? }
+
+priv fn change(text: str) -> blooddb.api.UpdateCollection fails { blooddb.json.Bad } { blooddb.json.parse<blooddb.api.UpdateCollection>(text)? }
+
+priv fn made(text: str) -> Config fails { blooddb.json.Bad } {
+    Config.new(request(text)?, Storage { }, std.Uuid.nil(), blooddb.api.Moment { micros: 0 })
+}
+
+const PLAIN: str = r#"{"params":{"vectors":{"size":4,"distance":"Dot"},"shard_number":1,"replication_factor":1,"write_consistency_factor":1,"on_disk_payload":true},"hnsw_config":{"m":16,"ef_construct":100,"full_scan_threshold":10000,"max_indexing_threads":0,"on_disk":false},"optimizer_config":{"deleted_threshold":0.2,"vacuum_min_vector_number":1000,"default_segment_number":0,"max_segment_size":null,"memmap_threshold":null,"indexing_threshold":10000,"flush_interval_sec":5,"max_optimization_threads":null,"prevent_unoptimized":null},"wal_config":{"wal_capacity_mb":32,"wal_segments_ahead":0,"wal_retain_closed":1},"quantization_config":null}"#
+
+test "a new collection has the server's settings" {
+    let c = made(r#"{"vectors": {"size": 4, "distance": "Dot"}}"#)?
+    assert blooddb.json.to_text(c.shown()) == PLAIN
+    assert c.warnings(1).len() == 0
+}
+
+test "a collection's file can be read again" {
+    let c = made(r#"{"vectors": {"a": {"size": 4, "distance": "Dot", "hnsw_config": {"m": 5}}}, "sparse_vectors": {"s": {"modifier": "idf"}}, "metadata": {"a": null}, "strict_mode_config": {"enabled": true}, "quantization_config": {"scalar": {"type": "int8"}}}"#)?
+    assert blooddb.json.parse<Config>(blooddb.json.to_text(c))? == c
+}
+
+test "changes go field by field" {
+    let c = made(r#"{"vectors": {"a": {"size": 4, "distance": "Dot", "hnsw_config": {"m": 5}}}, "sparse_vectors": {"s": {"index": {"on_disk": true}}}, "metadata": {"a": 1, "b": 2}}"#)?
+    let changed = c.changed(change(r#"{"vectors": {"a": {"hnsw_config": {"ef_construct": 50}, "quantization_config": {"binary": {}}}}, "sparse_vectors": {"s": {"index": {"full_scan_threshold": 7}}}, "metadata": {"a": null, "c": 3}, "optimizers_config": {"max_optimization_threads": 3}, "params": {"replication_factor": 2}}"#)?)?
+    assert blooddb.json.to_text(changed.params.vectors) == r#"{"a":{"size":4,"distance":"Dot","hnsw_config":{"m":5,"ef_construct":50},"quantization_config":{"binary":{}}}}"#
+    assert blooddb.json.to_text(changed.params.sparse_vectors) == r#"{"s":{"index":{"full_scan_threshold":7,"on_disk":true}}}"#
+    assert blooddb.json.to_text(changed.metadata) == r#"{"b":2,"c":3}"#
+    assert changed.optimizer_config.max_optimization_threads == .Some(3)
+    assert changed.warnings(1)[0].message == "`replication_factor` is 2, but the cluster has only 1 peer, so a shard can't have more than 1 replica."
+    let back = changed.changed(change(r#"{"vectors": {"a": {"quantization_config": "Disabled"}}, "optimizers_config": {"max_optimization_threads": "auto"}}"#)?)?
+    assert blooddb.json.to_text(back.params.vectors) == r#"{"a":{"size":4,"distance":"Dot","hnsw_config":{"m":5,"ef_construct":50}}}"#
+    assert back.optimizer_config.max_optimization_threads is .None
+}
+
+test "unknown vectors can't be changed" {
+    let c = made(r#"{"vectors": {"size": 4, "distance": "Dot"}}"#)?
+    assert (try c.changed(change(r#"{"vectors": {"x": {}}}"#)?)) == .Err(no_vector("x"))
+    assert (try c.changed(change(r#"{"sparse_vectors": {"x": {}}}"#)?)) == .Err(no_vector("x"))
+    assert (try c.changed(change(r#"{"vectors": {"": {"on_disk": true}}}"#)?)) is .Ok(_)
+}
+
+priv fn refusal(text: str) -> str fails { blooddb.json.Bad } {
+    match try check_new(request(text)?, Storage { }) { .Ok(_) => "fine", .Err(e) => e.text() }
+}
+
+test "wrong names and too large graphs are refused" {
+    assert refusal(r#"{"vectors": {"size": 4, "distance": "Dot"}}"#)? == "fine"
+    assert refusal(r#"{"vectors": {"a/b": {"size": 4, "distance": "Dot"}}}"#)? == "Wrong input: Invalid dense vector name `a/b`: vector name cannot contain \"/\" char"
+    assert refusal(r#"{"vectors": {"..": {"size": 4, "distance": "Dot"}}}"#)? == "Wrong input: Invalid dense vector name `..`: vector name cannot be \"..\", it is used as a directory name on disk"
+    assert refusal(r#"{"sparse_vectors": {"": {}}}"#)? == "Wrong input: Sparse vector name cannot be empty"
+    assert refusal(r#"{"vectors": {"a": {"size": 4, "distance": "Dot"}}, "sparse_vectors": {"a": {}}}"#)? == "Wrong input: Dense and sparse vector names must be unique - duplicate found with 'a'"
+    assert refusal(r#"{"vectors": {"a": {"size": 4, "distance": "Dot", "hnsw_config": {"m": 2049}}}}"#)? == "Wrong input: Validation error in body: [vectors.a.hnsw_config.m: value 2049 invalid, must be 2048 or smaller]"
+    assert refusal(r#"{"shard_number": 1001}"#)? == "Bad request: Shard number 1001 exceeds the limit of 1000, set by `storage.limits.max_shard_number` in the configuration"
+    assert new_name_troubles("a<") == ["collection name cannot contain \"<\" char"].to_vec()
+    assert new_name_troubles("") == ["value \"\" invalid, must be from 1 to 255 characters", "collection name cannot be \"\", it is used as a directory name on disk"].to_vec()
+    assert name_trouble("a<") is .None
+}

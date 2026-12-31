@@ -336,94 +336,6 @@ pub struct StrictModeConfig {
     pub max_resident_memory_percent: Option<u8>,
 }
 
-@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
-pub struct StrictModeMultivectorOutput {
-    /// Max number of vectors in a multivector
-    @blooddb.json.Read(omit: true)
-    pub max_vectors: Option<u64>,
-}
-
-@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
-pub struct StrictModeSparseOutput {
-    /// Max length of sparse vector
-    @blooddb.json.Read(omit: true)
-    pub max_length: Option<u64>,
-}
-
-@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
-pub struct StrictModeConfigOutput {
-    /// Whether strict mode is enabled for a collection or not.
-    @blooddb.json.Read(omit: true)
-    pub enabled: Option<bool>,
-    /// Max allowed `limit` parameter for all APIs that don't have their own max limit.
-    @blooddb.json.Read(omit: true)
-    pub max_query_limit: Option<u64>,
-    /// Max allowed `timeout` parameter.
-    @blooddb.json.Read(omit: true)
-    pub max_timeout: Option<u64>,
-    /// Allow usage of unindexed fields in retrieval based (e.g. search) filters.
-    @blooddb.json.Read(omit: true)
-    pub unindexed_filtering_retrieve: Option<bool>,
-    /// Allow usage of unindexed fields in filtered updates (e.g. delete by payload).
-    @blooddb.json.Read(omit: true)
-    pub unindexed_filtering_update: Option<bool>,
-    /// Require filter-based reads (e.g. search, scroll, count, facet) to restrict results to
-    /// tenants. Applies only when the collection has a payload index with `is_tenant: true`:
-    /// the top-level `must` of the request filter must then contain a `match` (`value` or `any`)
-    /// condition on one of the tenant keys. Reads by point id are not affected.
-    @blooddb.json.Read(omit: true)
-    pub require_tenant_filter: Option<bool>,
-    /// Max HNSW value allowed in search parameters.
-    @blooddb.json.Read(omit: true)
-    pub search_max_hnsw_ef: Option<u64>,
-    /// Whether exact search is allowed or not.
-    @blooddb.json.Read(omit: true)
-    pub search_allow_exact: Option<bool>,
-    /// Max oversampling value allowed in search.
-    @blooddb.json.Read(omit: true)
-    pub search_max_oversampling: Option<f64>,
-    /// Max batchsize when upserting
-    @blooddb.json.Read(omit: true)
-    pub upsert_max_batchsize: Option<u64>,
-    /// Max batchsize when searching
-    @blooddb.json.Read(omit: true)
-    pub search_max_batchsize: Option<u64>,
-    /// Max size of a collections vector storage in bytes, ignoring replicas.
-    @blooddb.json.Read(omit: true)
-    pub max_collection_vector_size_bytes: Option<u64>,
-    /// Max number of read operations per minute per replica
-    @blooddb.json.Read(omit: true)
-    pub read_rate_limit: Option<u64>,
-    /// Max number of write operations per minute per replica
-    @blooddb.json.Read(omit: true)
-    pub write_rate_limit: Option<u64>,
-    /// Max size of a collections payload storage in bytes
-    @blooddb.json.Read(omit: true)
-    pub max_collection_payload_size_bytes: Option<u64>,
-    /// Max number of points estimated in a collection
-    @blooddb.json.Read(omit: true)
-    pub max_points_count: Option<u64>,
-    /// Max conditions a filter can have.
-    @blooddb.json.Read(omit: true)
-    pub filter_max_conditions: Option<u64>,
-    /// Max size of a condition, eg. items in `MatchAny`.
-    @blooddb.json.Read(omit: true)
-    pub condition_max_size: Option<u64>,
-    /// Multivector configuration
-    @blooddb.json.Read(omit: true)
-    pub multivector_config: Option<blooddb.json.Named<StrictModeMultivectorOutput>>,
-    /// Sparse vector configuration
-    @blooddb.json.Read(omit: true)
-    pub sparse_config: Option<blooddb.json.Named<StrictModeSparseOutput>>,
-    /// Max number of payload indexes in a collection
-    @blooddb.json.Read(omit: true)
-    pub max_payload_index_count: Option<u64>,
-    /// Deprecated: use the node-wide quota config instead. Reject memory-consuming update
-    /// operations when resident memory exceeds this percentage of total RAM (1-100)
-    @blooddb.json.Read(omit: true)
-    pub max_resident_memory_percent: Option<u8>,
-}
-
 @derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
 pub struct CollectionParams {
     /// Configuration of the vector storage
@@ -566,7 +478,7 @@ pub struct CreateCollection {
     pub sparse_vectors: Option<blooddb.json.Named<SparseVectorParams>>,
     /// Strict-mode config.
     pub strict_mode_config: Option<StrictModeConfig>,
-    pub uuid: Option<str>,
+    pub uuid: Option<std.Uuid>,
     /// Arbitrary JSON metadata for the collection
     /// This can be used to store application-specific information
     /// such as creation time, migration data, inference model info, etc.

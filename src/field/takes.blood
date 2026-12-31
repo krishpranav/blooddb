@@ -1,0 +1,20 @@
+/// Which values an index keeps.
+namespace blooddb.field
+
+/// Whether an index of this kind takes a value.
+pub fn Kind.takes(k: Kind, text: [u8]) -> bool {
+    match k {
+        .Word | .Text { .. } => text[0] == '"',
+        .Whole { .. } => whole_of(text) is .Some(_),
+        .Float => number_of(text) is .Some(_),
+        .Date => date_of(text) is .Some(_),
+        .Uuid => uuid_of(text) is .Some(_),
+        .Bool => text[0] == 't' || text[0] == 'f',
+        .Place => if place_of(text) is .Some(p) { is_on_earth(p) } else { false },
+    }
+}
+
+/// Whether a payload has a value for an index. `stops`: the way to the field.
+pub fn Kind.is_in(k: Kind, payload: [u8], stops: [blooddb.payload.Stop]) -> bool {
+    payload.len() > 0 && blooddb.payload.any_item_at(payload, 0, stops, |s: blooddb.payload.Span| -> bool { k.takes(s.of(payload)) })
+}

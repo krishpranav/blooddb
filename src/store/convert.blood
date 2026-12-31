@@ -1,0 +1,224 @@
+/// From the points of a request to what shards store.
+namespace blooddb.store
+
+/// How deep the payload of a new point can be nested.
+const DEEPEST_PAYLOAD: u64 = 100
+
+/// Refuses a payload that is nested too deeply together with the path to its place.
+pub fn check_depth(payload: blooddb.api.Payload, at: Option<blooddb.api.Path>) fails { Failure } {
+    let path_depth = if at is .Some(path) { path.rest.len() + 1 } else { 0u64 }
+    let depth = path_depth + blooddb.payload.depth_of(payload.text)
+    if depth <= DEEPEST_PAYLOAD { return }
+    let what = if at is .Some(_) { "payload and key are" } else { "payload is" }
+    fail bad_input("Validation failed: $what nested $depth levels deep, at most $DEEPEST_PAYLOAD levels are supported")
+}
+
+/// What to put into a segment for a payload. Empty ones take no room.
+pub fn stored_payload(payload: Option<blooddb.api.Payload>) -> Vec<u8> {
+    let p = payload ?? { return [] }
+    if p.text.len() <= 2 { [] } else { p.text.clone() }
+}
+
+/// What a text or a picture needs before it can be searched.
+@cold
+priv fn no_model() -> Failure { service_error("InferenceService URL not configured - please provide valid address in config") }
+
+@cold
+priv fn wrong_size(wanted: u64, got: u64) -> Failure { bad_input("Vector dimension error: expected dim: $wanted, got $got") }
+@cold
+priv fn not_sparse() -> Failure { bad_input("Conversion between sparse and regular vectors failed") }
+@cold
+priv fn not_multi() -> Failure { bad_input("Conversion between multi and regular vectors failed") }
+
+/// How many numbers a vector of this name has. None for sparse ones and for unknown names.
+priv fn size_of(schema: blooddb.segment.Schema, name: str) -> Option<u64> {
+    let at = schema.vector(name)?
+    match schema.vectors[at].form { .Dense { dim, .. } => .Some(dim), .Sparse { .. } => .None }
+}
+
+priv fn check_row(row: Vec<f32>, wanted: u64) fails { Failure } { if row.len() != wanted { fail wrong_size(wanted, row.len()) } }
+
+priv fn check_rows(rows: Vec<Vec<f32>>, wanted: u64) fails { Failure } { for row in rows { check_row(row, wanted)? } }
+
+priv fn check_named(v: blooddb.api.Vector, name: str, schema: blooddb.segment.Schema) fails { Failure } {
+    let wanted = size_of(schema, name) ?? { return }
+    let checked: Result<(), Failure> = match v {
+        .Dense(row) => try check_row(row, wanted),
+        .MultiDense(rows) => try check_rows(rows, wanted),
+        _ => .Ok(()),
+    }
+    if checked is .Err(f) { fail bad_input("${f.why} for vector '$name'") }
+}
+
+/// Refuses vectors of a wrong size. An upsert is refused for that at once, even if nobody waits for
+/// it. Other mistakes only show when it's carried out.
+pub fn check_sizes(points: blooddb.api.PointInsertOperations, schema: blooddb.segment.Schema) fails { Failure } {
+    match points {
+        .PointsList(list) => for p in list.points {
+            match p.vector {
+                .Single(row) => { if size_of(schema, "") is .Some(wanted) { check_row(row, wanted)? } }
+                .MultiDense(rows) => { if size_of(schema, "") is .Some(wanted) { check_rows(rows, wanted)? } }
+                .Named(all) => for (name, v) in all.items { check_named(v, name, schema)? },
+                .Document(_) | .Image(_) | .Object(_) => (),
+            }
+        },
+        .PointsBatch(b) => match b.batch.vectors {
+            .Single(rows) => { if size_of(schema, "") is .Some(wanted) { check_rows(rows, wanted)? } }
+            .MultiDense(all) => { if size_of(schema, "") is .Some(wanted) { for rows in all { check_rows(rows, wanted)? } } }
+            .Named(all) => for (name, list) in all.items { for v in list { check_named(v, name, schema)? } },
+            .Document(_) | .Image(_) | .Object(_) => (),
+        },
+    }
+}
+
+/// Fails if a request has something that only a model can make a vector of.
+pub fn check_models(points: blooddb.api.PointInsertOperations) fails { Failure } {
+    match points {
+        .PointsList(list) => for p in list.points { check_model(p.vector)? },
+        .PointsBatch(b) => match b.batch.vectors {
+            .Single(_) | .MultiDense(_) => (),
+            .Named(all) => for (_, list) in all.items { for v in list { if needs_model(v) { fail no_model() } } },
+            .Document(_) | .Image(_) | .Object(_) => fail no_model(),
+        },
+    }
+}
+
+pub fn check_model(v: blooddb.api.VectorStruct) fails { Failure } {
+    match v {
+        .Single(_) | .MultiDense(_) => (),
+        .Named(all) => for (_, one) in all.items { if needs_model(one) { fail no_model() } },
+        .Document(_) | .Image(_) | .Object(_) => fail no_model(),
+    }
+}
+
+priv fn needs_model(v: blooddb.api.Vector) -> bool {
+    match v { .Dense(_) | .Sparse(_) | .MultiDense(_) => false, .Document(_) | .Image(_) | .Object(_) => true }
+}
+
+/// Adds the numbers of a dense vector, as they are compared later.
+priv fn store_row(row: [f32], dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number, mut out: Vec<u8>) fails { Failure } {
+    if row.len() != dim { fail wrong_size(dim, row.len()) }
+    if metric != .Cosine || number == .U8 { blooddb.math.encode(row, number, mut out); return }
+    let scaled = row.to_vec()
+    blooddb.math.normalize(mut scaled)
+    blooddb.math.encode(scaled, number, mut out)
+}
+
+/// One vector of a point for the name that `spec` is about.
+pub fn stored_vector(v: blooddb.api.Vector, spec: blooddb.segment.VectorSpec) -> blooddb.segment.NewVector fails { Failure } {
+    match v {
+        .Dense(row) => stored_row(row, spec)?,
+        .MultiDense(rows) => stored_rows(rows, spec)?,
+        .Sparse(s) => stored_sparse(s, spec)?,
+        .Document(_) | .Image(_) | .Object(_) => fail no_model(),
+    }
+}
+
+priv fn stored_row(row: [f32], spec: blooddb.segment.VectorSpec) -> blooddb.segment.NewVector fails { Failure } {
+    match spec.form {
+        .Sparse { .. } => fail not_sparse(),
+        .Dense { dim, metric, number, .. } => {
+            let values = Vec.with_capacity_u8(dim * number.size())
+            store_row(row, dim, metric, number, mut values)?
+            blooddb.segment.NewVector { number: spec.number, values, dims: [] }
+        }
+    }
+}
+
+/// A list of vectors, which only names for multivectors take, even if it has just one.
+priv fn stored_rows(rows: Vec<Vec<f32>>, spec: blooddb.segment.VectorSpec) -> blooddb.segment.NewVector fails { Failure } {
+    match spec.form {
+        .Sparse { .. } => fail not_multi(),
+        .Dense { dim, metric, number, is_multi } => {
+            if !is_multi { fail not_multi() }
+            let values = Vec.with_capacity_u8(rows.len() * dim * number.size())
+            for row in rows { store_row(row, dim, metric, number, mut values)? }
+            blooddb.segment.NewVector { number: spec.number, values, dims: [] }
+        }
+    }
+}
+
+/// A sparse vector, sorted by dimension.
+priv fn stored_sparse(s: blooddb.api.SparseVector, spec: blooddb.segment.VectorSpec) -> blooddb.segment.NewVector fails { Failure } {
+    let number = match spec.form { .Sparse { number } => number, .Dense { .. } => fail not_sparse() }
+    let order: Vec<u64> = [i for i in 0..s.indices.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { s.indices[a].cmp(s.indices[b]) })
+    let dims = Vec.with_capacity_u8(order.len() * 4)
+    let sorted: Vec<f32> = Vec.with_capacity<f32>(order.len())
+    for i in order {
+        dims.push_u32_le(s.indices[i])
+        sorted.push(s.values[i])
+    }
+    let values = Vec.with_capacity_u8(order.len() * number.size())
+    blooddb.math.encode(sorted, number, mut values)
+    blooddb.segment.NewVector { number: spec.number, values, dims }
+}
+
+priv fn spec_of(schema: blooddb.segment.Schema, name: str) -> u64 fails { Failure } { schema.vector(name) ?? { fail no_vector(name) } }
+
+/// The vectors of a point that comes on its own.
+pub fn stored_vectors(v: blooddb.api.VectorStruct, schema: blooddb.segment.Schema) -> Vec<blooddb.segment.NewVector> fails { Failure } {
+    match v {
+        .Single(row) => [stored_row(row, schema.vectors[spec_of(schema, "")?])?],
+        .MultiDense(rows) => [stored_rows(rows, schema.vectors[spec_of(schema, "")?])?],
+        .Named(all) => {
+            let out: Vec<blooddb.segment.NewVector> = Vec.with_capacity<blooddb.segment.NewVector>(all.items.len())
+            for (name, one) in all.items { out.push(stored_vector(one, schema.vectors[spec_of(schema, name)?])?) }
+            out
+        }
+        .Document(_) | .Image(_) | .Object(_) => fail no_model(),
+    }
+}
+
+/// The vectors of the point number `i` of points that come in columns.
+priv fn batch_vectors(v: blooddb.api.BatchVectorStruct, i: u64, schema: blooddb.segment.Schema) -> Vec<blooddb.segment.NewVector> fails { Failure } {
+    match v {
+        .Single(rows) => [stored_row(rows[i], schema.vectors[spec_of(schema, "")?])?],
+        .MultiDense(all) => [stored_rows(all[i], schema.vectors[spec_of(schema, "")?])?],
+        .Named(all) => {
+            let out: Vec<blooddb.segment.NewVector> = Vec.with_capacity<blooddb.segment.NewVector>(all.items.len())
+            for (name, list) in all.items { out.push(stored_vector(list[i], schema.vectors[spec_of(schema, name)?])?) }
+            out
+        }
+        .Document(_) | .Image(_) | .Object(_) => fail no_model(),
+    }
+}
+
+/// A point of a request that can't be stored.
+pub struct Wrong { pub id: blooddb.api.PointId, pub failure: Failure }
+
+/// Points on their way to the shards, and those that something is wrong with.
+pub struct Converted { pub points: Vec<blooddb.segment.NewPoint>, pub wrong: Vec<Wrong> }
+
+priv fn Converted.add(mut c: Converted, id: blooddb.api.PointId, payload: Option<blooddb.api.Payload>, move vectors: Result<Vec<blooddb.segment.NewVector>, Failure>) {
+    match move vectors {
+        .Ok(vectors) => c.points.push(blooddb.segment.NewPoint { id, payload: stored_payload(payload), vectors }),
+        .Err(failure) => c.wrong.push(Wrong { id, failure }),
+    }
+}
+
+pub fn converted_points(points: blooddb.api.PointInsertOperations, schema: blooddb.segment.Schema) -> Converted {
+    match points {
+        .PointsList(list) => {
+            let out = Converted { points: Vec.with_capacity<blooddb.segment.NewPoint>(list.points.len()), wrong: [] }
+            for p in list.points { out.add(p.id, p.payload, try stored_vectors(p.vector, schema)) }
+            out
+        }
+        .PointsBatch(b) => {
+            let ids = b.batch.ids
+            let out = Converted { points: Vec.with_capacity<blooddb.segment.NewPoint>(ids.len()), wrong: [] }
+            for i in 0..ids.len() {
+                let payload: Option<blooddb.api.Payload> = if b.batch.payloads is .Some(all) { all[i].clone() } else { .None }
+                out.add(ids[i], payload, try batch_vectors(b.batch.vectors, i, schema))
+            }
+            out
+        }
+    }
+}
+
+/// Points that only bring new vectors.
+pub fn converted_vectors(points: [blooddb.api.PointVectors], schema: blooddb.segment.Schema) -> Converted {
+    let out = Converted { points: Vec.with_capacity<blooddb.segment.NewPoint>(points.len()), wrong: [] }
+    for p in points { out.add(p.id, .None, try stored_vectors(p.vector, schema)) }
+    out
+}

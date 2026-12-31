@@ -1,0 +1,121 @@
+/// The names of vectors and the indexed fields of a collection, and how they come and go.
+namespace blooddb.store
+
+priv fn metric_of(d: blooddb.api.Distance) -> blooddb.math.Metric { match d { .Cosine => .Cosine, .Euclid => .Euclid, .Dot => .Dot, .Manhattan => .Manhattan } }
+
+priv fn number_of(t: Option<blooddb.api.Datatype>) -> blooddb.math.Number { match t { .Some(.Uint8) => .U8, .Some(.Float16) => .F16, _ => .F32 } }
+
+priv fn dense_spec(name: str, number: u32, v: blooddb.api.VectorParams) -> blooddb.segment.VectorSpec {
+    let form: blooddb.segment.Form = .Dense { dim: v.size, metric: metric_of(v.distance), number: number_of(v.datatype), is_multi: v.multivector_config is .Some(_) }
+    blooddb.segment.VectorSpec { name: name.clone(), number, form }
+}
+
+/// The settings of a vector that has nothing but the most necessary.
+priv fn plain_vector(size: u64, distance: blooddb.api.Distance, datatype: Option<blooddb.api.Datatype>, multi: Option<blooddb.api.MultiVectorConfig>) -> blooddb.api.VectorParams {
+    blooddb.api.VectorParams { size, distance: distance.clone(), hnsw_config: .None, quantization_config: .None, on_disk: .None, memory: .None, datatype: datatype.clone(), multivector_config: multi.clone() }
+}
+
+/// Sparse vectors are always kept as they came. Smaller numbers are only for their index.
+priv fn sparse_spec(name: str, number: u32) -> blooddb.segment.VectorSpec {
+    blooddb.segment.VectorSpec { name: name.clone(), number, form: .Sparse { number: .F32 } }
+}
+
+/// The names that the settings tell of, numbered from 0.
+priv fn first_schema(c: Config) -> blooddb.segment.Schema {
+    let vectors: Vec<blooddb.segment.VectorSpec> = []
+    for (name, v) in dense_of(c.params.vectors) { vectors.push(dense_spec(name, vectors.len().to_u32(), v)) }
+    if c.params.sparse_vectors is .Some(all) { for (name, _) in all.items { vectors.push(sparse_spec(name, vectors.len().to_u32())) } }
+    blooddb.segment.Schema { vectors, fields: [] }
+}
+
+/// The path of the list whose objects an index is about, as the request has it.
+priv fn nested_of(s: blooddb.api.PayloadFieldSchema) -> Option<blooddb.api.Path> {
+    let p = match s { .FieldType(_) => return .None, .FieldParams(p) => p }
+    match p {
+        .Keyword(x) => x.nested.clone(),
+        .Integer(x) => x.nested.clone(),
+        .Float(x) => x.nested.clone(),
+        .Geo(x) => x.nested.clone(),
+        .Text(x) => x.nested.clone(),
+        .Bool(x) => x.nested.clone(),
+        .Datetime(x) => x.nested.clone(),
+        .Uuid(x) => x.nested.clone(),
+    }
+}
+
+/// The same schema with the path of the list written as `list[]`, however the request has it.
+pub fn normalized(s: blooddb.api.PayloadFieldSchema) -> blooddb.api.PayloadFieldSchema {
+    let nested: Option<blooddb.api.Path> = match nested_of(s) { .Some(path) => .Some(path.array_key()), .None => return s.clone() }
+    let p = match s { .FieldType(_) => return s.clone(), .FieldParams(p) => p }
+    .FieldParams(match p {
+        .Keyword(x) => .Keyword(blooddb.api.KeywordIndexParams { nested, ..x.clone() }),
+        .Integer(x) => .Integer(blooddb.api.IntegerIndexParams { nested, ..x.clone() }),
+        .Float(x) => .Float(blooddb.api.FloatIndexParams { nested, ..x.clone() }),
+        .Geo(x) => .Geo(blooddb.api.GeoIndexParams { nested, ..x.clone() }),
+        .Text(x) => .Text(blooddb.api.TextIndexParams { nested, ..x.clone() }),
+        .Bool(x) => .Bool(blooddb.api.BoolIndexParams { nested, ..x.clone() }),
+        .Datetime(x) => .Datetime(blooddb.api.DatetimeIndexParams { nested, ..x.clone() }),
+        .Uuid(x) => .Uuid(blooddb.api.UuidIndexParams { nested, ..x.clone() }),
+    })
+}
+
+/// Whether an index is meant to keep points with the same value close to each other.
+priv fn sorts_points(s: blooddb.api.PayloadFieldSchema) -> bool {
+    let p = match s { .FieldType(_) => return false, .FieldParams(p) => p }
+    match p {
+        .Keyword(x) => x.is_tenant ?? false,
+        .Uuid(x) => x.is_tenant ?? false,
+        .Integer(x) => x.is_principal ?? false,
+        .Float(x) => x.is_principal ?? false,
+        .Datetime(x) => x.is_principal ?? false,
+        _ => false,
+    }
+}
+
+/// Refuses an index for the objects of a list if the field isn't inside of them.
+priv fn check_nested(field: blooddb.api.Path, s: blooddb.api.PayloadFieldSchema) fails { Failure } {
+    let nested = nested_of(s) ?? { return }
+    let list = nested.array_key()
+    let levels = 0u64
+    for step in list.rest { match step { .Index(_) | .All => { levels = levels + 1 }, .Key(_) => () } }
+    if levels != 1 { fail bad_request("nested `${nested.text()}` must point to a single array level, like `offers` or `offers[]`") }
+    if field.strip_prefix(list) is .None {
+        fail bad_request("field `${field.text()}` must be inside the elements of nested `${nested.text()}`, like `${list.text()}.price`")
+    }
+    if sorts_points(s) { fail bad_request("nested `${nested.text()}` can't be combined with `is_tenant` or `is_principal`") }
+}
+
+/// Makes an index for a payload field. One that's there already in the same form stays.
+pub fn Collection.create_index(c: Collection, field: blooddb.api.Path, wanted: Option<blooddb.api.PayloadFieldSchema>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let schema = match wanted { .Some(s) => normalized(s), .None => fail bad_request("Can't auto-detect field type, please specify `field_schema` in the request") }
+    check_nested(field, wanted ?? schema)?
+    c.replace(|s: State| -> Result<Next, Failure> { try s.with_index(field, schema) })?
+}
+
+priv fn State.with_index(s: State, field: blooddb.api.Path, wanted: blooddb.api.PayloadFieldSchema) -> Next needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let at = s.schema.field(field)
+    if at is .Some(i) && s.schema.fields[i].schema == wanted {
+        let outcome = s.apply_to_all(.Nothing)?
+        return Next { state: s.with_config(s.config, s.schema, s.next_number), outcome }
+    }
+    let fields: Vec<blooddb.field.FieldSpec> = []
+    for f in s.schema.fields { if f.path != field { fields.push(f.clone()) } }
+    fields.push(blooddb.field.FieldSpec.new(field, s.next_number, wanted))
+    s.with_schema(blooddb.segment.Schema { vectors: s.schema.vectors.clone(), fields }, s.config, s.next_number + 1)?
+}
+
+/// Gives all shards another schema. That takes two numbers, as in Qdrant, where a change of the
+/// settings is followed by one of the shards.
+pub fn State.with_schema(s: State, schema: blooddb.segment.Schema, config: Config, next_number: u32) -> Next needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let _ = s.apply_to_all(.Nothing)?
+    let outcome = s.apply_to_all(.SetSchema(schema.clone()))?
+    Next { state: s.with_config(config, schema, next_number), outcome }
+}
+
+pub fn Collection.delete_index(c: Collection, field: blooddb.api.Path) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    c.replace(|s: State| -> Result<Next, Failure> {
+        let fields: Vec<blooddb.field.FieldSpec> = []
+        for f in s.schema.fields { if f.path != field { fields.push(f.clone()) } }
+        try s.with_schema(blooddb.segment.Schema { vectors: s.schema.vectors.clone(), fields }, s.config, s.next_number)
+    })?
+}

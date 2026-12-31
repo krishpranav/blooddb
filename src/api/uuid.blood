@@ -1,0 +1,73 @@
+/// UUIDs in requests, and what is wrong with a text that isn't one, in the words of Rust's `uuid`.
+namespace blooddb.api
+
+/// The longest form is the one that starts with `urn:uuid:`.
+const LONGEST_UUID: u64 = 45
+/// Where the groups of digits start.
+const GROUPS: [u64; 5] = [0, 9, 14, 19, 24]
+const GROUP_LENGTHS: [u64; 5] = [8, 4, 4, 4, 12]
+
+/// Why `text`, which [[parse_uuid]] refuses, is no UUID.
+pub fn uuid_trouble(text: str) -> str {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > LONGEST_UUID { return "invalid length: found ${bytes.len()}" }
+    let (from, to, is_plain) = uuid_bounds(text)
+    let hyphens: Vec<u64> = []
+    for i in from..to {
+        if bytes[i] == '-' { hyphens.push(i - from); continue }
+        if std.enc.hex_nibble(bytes[i]) is .Some(_) { continue }
+        return "invalid character: found `${char_from(text, i)}` at $i"
+    }
+    if is_plain && hyphens.len() == 0 { return "invalid length: found ${bytes.len()}" }
+    if hyphens.len() != 4 { return "invalid group count: expected 5, found ${hyphens.len() + 1}" }
+    for i in 0..4u64 {
+        if hyphens[i] + 1 == GROUPS[i + 1] { continue }
+        return "invalid group length in group $i: expected ${GROUP_LENGTHS[i]}, found ${hyphens[i] - GROUPS[i]}"
+    }
+    "invalid group length in group 4: expected 12, found ${to - from - GROUPS[4]}"
+}
+
+/// The part with the digits, and whether nothing is around it.
+priv fn uuid_bounds(text: str) -> (u64, u64, bool) {
+    let bytes: [u8] = text
+    if bytes.len() >= 2 && bytes[0] == '{' && bytes[bytes.len() - 1] == '}' { return (1, bytes.len() - 1, false) }
+    if bytes.len() >= 9 && std.text.eq_ignore_ascii_case(text[0..9], "urn:uuid:") { return (9, bytes.len(), false) }
+    (0, bytes.len(), true)
+}
+
+/// The character that starts at a byte.
+priv fn char_from(text: str, at: u64) -> str {
+    let bytes: [u8] = text
+    let to = at + 1
+    while to < bytes.len() && bytes[to] & 0xC0 == 0x80 { to += 1 }
+    text[at..to].clone()
+}
+
+impl blooddb.json.Read for std.Uuid {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> std.Uuid fails { blooddb.json.Bad } {
+        if !(r.kind(src)? is .Text) { fail r.wrong(src, "a UUID string")? }
+        let text = r.text(src)?
+        parse_uuid(text) ?? { fail blooddb.json.bad_value("UUID parsing failed: ${uuid_trouble(text)}") }
+    }
+    fn absent() -> Option<std.Uuid> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<std.Uuid> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for std.Uuid {
+    fn write_to(u: std.Uuid, mut out: std.bytes.Bytes) {
+        out.push_byte('"')
+        out.push_str(u.text())
+        out.push_byte('"')
+    }
+    fn is_nothing(_u: std.Uuid) -> bool { false }
+}
+
+test "a wrong UUID is explained like Rust does it" {
+    assert uuid_trouble("x") == "invalid character: found `x` at 0"
+    assert uuid_trouble("") == "invalid length: found 0"
+    assert uuid_trouble("abc") == "invalid length: found 3"
+    assert uuid_trouble("550e8400-e29b-41d4-a716") == "invalid group count: expected 5, found 4"
+    assert uuid_trouble("550e8400-e29b-41d4-a716-44665544000") == "invalid group length in group 4: expected 12, found 11"
+    assert uuid_trouble("550e840-e29b-41d4-a716-446655440000") == "invalid group length in group 0: expected 8, found 7"
+    assert uuid_trouble("{550e8400-e29b-41d4-a716-44665544000é}") == "invalid character: found `é` at 36"
+}

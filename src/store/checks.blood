@@ -1,0 +1,130 @@
+/// What has to be right about new collections and the names in them.
+namespace blooddb.store
+
+/// Characters that a name can't have, as it is the name of a folder too.
+const REFUSED: [u8] = "<>:\"/\\|?*\u{0}\u{1F}"
+/// How many bytes the name of a vector can have.
+const LONGEST_VECTOR_NAME: u64 = 200
+/// How many characters the name of a new collection can have.
+const LONGEST_NAME: u64 = 255
+/// How many neighbours a point can get in a graph at most.
+const MOST_LINKS: u64 = 2048
+/// How many candidates can be looked at to find them.
+const MOST_CANDIDATES: u64 = 10000
+
+priv fn refused_character(name: str, refused: [u8], what: str) -> Option<str> {
+    for c in refused {
+        if std.bytes.find_byte_opt(name, c) is .None { continue }
+        let shown = Vec.new<u8>()
+        shown.push(c)
+        return .Some("$what cannot contain \"${std.bytes.to_str(shown) ?? "?"}\" char")
+    }
+    .None
+}
+
+priv fn folder_trouble(name: str, what: str) -> Option<str> {
+    if name != "" && name != "." && name != ".." { return .None }
+    .Some("$what cannot be ${blooddb.json.in_quotes(name)}, it is used as a directory name on disk")
+}
+
+/// Why a new collection can't have this name.
+pub fn new_name_troubles(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name == "" || name.char_count() > LONGEST_NAME { out.push("value ${blooddb.json.in_quotes(name)} invalid, must be from 1 to $LONGEST_NAME characters") }
+    let why = refused_character(name, REFUSED, "collection name") ?? folder_trouble(name, "collection name") ?? { return out }
+    out.push(why)
+    out
+}
+
+/// Why there can't be a collection with this name at all.
+pub fn name_trouble(name: str) -> Option<str> {
+    if refused_character(name, "/\u{0}", "collection name") is .Some(why) { return .Some(why) }
+    folder_trouble(name, "collection name")
+}
+
+/// Why a vector can't have this name. An empty one is fine, it means the unnamed vector.
+pub fn vector_name_trouble(name: str) -> Option<str> {
+    if name.len() > LONGEST_VECTOR_NAME { return .Some("vector name must be at most $LONGEST_VECTOR_NAME bytes long") }
+    if refused_character(name, REFUSED, "vector name") is .Some(why) { return .Some(why) }
+    if name == "" { return .None }
+    folder_trouble(name, "vector name")
+}
+
+priv fn add_most(value: Option<u64>, most: u64, field: str, mut found: blooddb.json.Problems) {
+    if value is .Some(n) && n > most { found.add(field, "value $n invalid, must be $most or smaller") }
+}
+
+priv fn check_graph(d: Option<blooddb.api.HnswConfigDiff>, mut found: blooddb.json.Problems) {
+    let h = d ?? { return }
+    let before = found.enter("hnsw_config")
+    add_most(h.m, MOST_LINKS, "m", mut found)
+    add_most(h.ef_construct, MOST_CANDIDATES, "ef_construct", mut found)
+    add_most(h.payload_m, MOST_LINKS, "payload_m", mut found)
+    found.leave(before)
+}
+
+priv fn ensure_none(found: blooddb.json.Problems) fails { Failure } {
+    if found.count() == 0 { return }
+    fail bad_input("Validation error in body: [${blooddb.json.list_problems(found.items)}]")
+}
+
+/// Refuses a request for a new collection that can't be fulfilled.
+pub fn check_new(r: blooddb.api.CreateCollection, storage: Storage) fails { Failure } {
+    let found = blooddb.json.no_problems()
+    check_graph(r.hnsw_config, mut found)
+    let inside = found.enter("vectors")
+    match r.vectors {
+        .Single(v) => check_graph(v.hnsw_config, mut found),
+        .Multi(all) => for (name, v) in all.items {
+            let before = found.enter(name)
+            check_graph(v.hnsw_config, mut found)
+            found.leave(before)
+        }
+    }
+    found.leave(inside)
+    ensure_none(found)?
+    check_vector_names(r)?
+    if r.shard_number is .Some(n) && storage.limits.max_shard_number is .Some(most) && n > most {
+        fail bad_request("Shard number $n exceeds the limit of $most, set by `storage.limits.max_shard_number` in the configuration")
+    }
+    let sparse = if r.sparse_vectors is .Some(all) { all.items.len() } else { 0u64 }
+    check_vector_count(dense_of(r.vectors).len() + sparse, storage)?
+}
+
+pub fn check_vector_count(count: u64, storage: Storage) fails { Failure } {
+    let most = storage.limits.max_named_vectors ?? { return }
+    if count <= most { return }
+    fail bad_request("Number of vectors $count exceeds the limit of $most, set by `storage.limits.max_named_vectors` in the configuration")
+}
+
+priv fn check_vector_names(r: blooddb.api.CreateCollection) fails { Failure } {
+    if r.vectors is .Multi(all) {
+        for (name, _) in all.items {
+            if vector_name_trouble(name) is .Some(why) { fail bad_input("Invalid dense vector name `$name`: $why") }
+        }
+    }
+    let sparse = r.sparse_vectors ?? { return }
+    for (name, _) in sparse.items {
+        if vector_name_trouble(name) is .Some(why) { fail bad_input("Invalid sparse vector name `$name`: $why") }
+    }
+    if sparse.has("") { fail bad_input("Sparse vector name cannot be empty") }
+    for (name, _) in dense_of(r.vectors) {
+        if sparse.has(name) { fail bad_input("Dense and sparse vector names must be unique - duplicate found with '$name'") }
+    }
+}
+
+/// Refuses changes that go beyond what a graph can have.
+pub fn check_change(r: blooddb.api.UpdateCollection) fails { Failure } {
+    let found = blooddb.json.no_problems()
+    check_graph(r.hnsw_config, mut found)
+    if r.vectors is .Some(d) {
+        let inside = found.enter("vectors")
+        for (name, v) in d.vectors.items {
+            let before = found.enter(name)
+            check_graph(v.hnsw_config, mut found)
+            found.leave(before)
+        }
+        found.leave(inside)
+    }
+    ensure_none(found)?
+}

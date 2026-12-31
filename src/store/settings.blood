@@ -1,0 +1,82 @@
+/// The part of the server's settings that is about collections. The names are those of Qdrant's
+/// settings files, and so are the values if nothing else is set.
+namespace blooddb.store
+
+/// How new vectors are kept if the request doesn't say.
+@derive(blooddb.json.Read, Eq, Show)
+pub struct VectorDefaults {
+    pub on_disk: Option<bool> = .None,
+    pub memory: Option<blooddb.api.Memory> = .None,
+}
+
+/// What new collections get if the request doesn't say.
+@derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
+pub struct CollectionDefaults {
+    @blooddb.json.Read(unchecked: true)
+    pub vectors: Option<VectorDefaults> = .None,
+    pub quantization: Option<blooddb.api.QuantizationConfig> = .None,
+    @blooddb.json.Read(min: "1")
+    pub shard_number: Option<u32> = .None,
+    @blooddb.json.Read(min: "1")
+    pub shard_number_per_node: Option<u32> = .None,
+    @blooddb.json.Read(min: "1")
+    pub replication_factor: Option<u32> = .Some(1),
+    @blooddb.json.Read(min: "1")
+    pub write_consistency_factor: Option<u32> = .Some(1),
+    pub strict_mode: Option<blooddb.api.StrictModeConfig> = .None,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
+pub struct Limits {
+    @blooddb.json.Read(min: "1")
+    pub max_shard_number: Option<u32> = .Some(1000),
+    @blooddb.json.Read(min: "1")
+    pub max_named_vectors: Option<u64> = .Some(1000),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
+pub struct Storage {
+    pub storage_path: str = "./storage",
+    pub snapshots_path: str = "./snapshots",
+    pub on_disk_payload: bool = true,
+    pub payload: Option<blooddb.api.PayloadStorageParams> = .None,
+    pub optimizers: blooddb.api.OptimizersConfig = usual_optimizers(),
+    pub wal: blooddb.api.WalConfig = usual_wal(),
+    pub hnsw_index: blooddb.api.HnswConfig = usual_hnsw(),
+    pub collection: Option<CollectionDefaults> = .None,
+    pub max_collections: Option<u64> = .None,
+    pub limits: Limits = Limits { },
+}
+
+priv fn usual_optimizers() -> blooddb.api.OptimizersConfig {
+    blooddb.api.OptimizersConfig {
+        deleted_threshold: 0.2,
+        vacuum_min_vector_number: 1000,
+        default_segment_number: 0,
+        max_segment_size: .None,
+        memmap_threshold: .None,
+        indexing_threshold: .Some(10000),
+        flush_interval_sec: 5,
+        max_optimization_threads: .None,
+        prevent_unoptimized: .None,
+    }
+}
+
+priv fn usual_wal() -> blooddb.api.WalConfig {
+    blooddb.api.WalConfig { wal_capacity_mb: 32, wal_segments_ahead: 0, wal_retain_closed: 1 }
+}
+
+priv fn usual_hnsw() -> blooddb.api.HnswConfig {
+    blooddb.api.HnswConfig {
+        m: 16,
+        ef_construct: .None,
+        full_scan_threshold: 10000,
+        max_indexing_threads: 0,
+        on_disk: .Some(false),
+        memory: .None,
+        payload_m: .None,
+        inline_storage: .None,
+        indexing_algorithm: .None,
+        indexing_effort: .None,
+    }
+}
