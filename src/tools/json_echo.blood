@@ -1,0 +1,85 @@
+/// Says what BloodDB's JSON reader does with texts, to compare it with Rust's serde_json.
+///
+///     json_echo QUESTIONS_FILE
+///
+/// See `tests/serde`, whose program has the same types and answers the same questions.
+namespace blooddb.tools.json
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+@blooddb.json.Read(rename_all: "snake_case")
+enum Shade { DarkRed, Blue, @blooddb.json.Read(rename: "very-green", alias: "vg|vgreen") Green }
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+struct Small { size: u64, shade: Option<Shade> }
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+@blooddb.json.Read(untagged: true)
+enum Either { Number(u64), Text(str), Small(Small), List(Vec<Either>) }
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+struct Big {
+    @blooddb.json.Read(alias: "with_names") names: Vec<str>,
+    limit: u64 = 10,
+    @blooddb.json.Read(omit: true) small: Option<Small>,
+    either: Option<Either>,
+    is_on: bool = true,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+@blooddb.json.Read(strict: true, omit: true)
+struct Strict { a: Option<u32>, b: Option<f32> }
+
+@derive(blooddb.json.Read, blooddb.json.Write)
+@blooddb.json.Read(flat: "internal")
+struct Flat { limit: u64, name: Option<str>, small: Option<Small>, @blooddb.json.Read(own: true) shard_key: Option<u32> }
+
+priv fn echo<T: blooddb.json.Read + blooddb.json.Write>(text: [u8]) -> str {
+    match try blooddb.json.parse<T>(text) {
+        .Ok(x) => "ok ${blooddb.json.to_text(x)}",
+        .Err(e) => "no ${e.describe(text)}",
+    }
+}
+
+priv fn echo_any(text: [u8]) -> str {
+    let r = blooddb.json.Reader.new()
+    let out = std.bytes.Bytes.new()
+    match try copy_all(mut r, text, mut out) {
+        .Ok(_) => "ok ${out.into_str_lossy()}",
+        .Err(e) => "no ${e.describe(text)}",
+    }
+}
+
+priv fn copy_all(mut r: blooddb.json.Reader, text: [u8], mut out: std.bytes.Bytes) fails { blooddb.json.Bad } {
+    r.copy_to(text, mut out)?
+    r.end(text)?
+}
+
+priv fn answer(kind: str, text: str) -> str {
+    match kind {
+        "Big" => echo<Big>(text),
+        "Strict" => echo<Strict>(text),
+        "Either" => echo<Either>(text),
+        "Flat" => echo<Flat>(text),
+        "Any" => echo_any(text),
+        "Bits64" => blooddb.json.to_text(std.f64.from_bits(std.num.parse_u64_radix(text, 16) ?? 0)),
+        "Bits32" => blooddb.json.to_text(std.f32.from_bits((std.num.parse_u64_radix(text, 16) ?? 0).to_u32())),
+        "Quote" => blooddb.json.in_quotes(text),
+        _ => "unknown kind $kind",
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, blooddb.json.Bad } {
+    let questions = std.sys.Fs.read(blooddb.tools.argument(0, ""))?
+    let out = std.bytes.Bytes.with_capacity(questions.len() * 2)
+    let from = 0u64
+    while from < questions.len() {
+        let to = std.bytes.find(questions, from, questions.len(), "\n")
+        let line = questions[from..to]
+        let space = std.bytes.find(line, 0, line.len(), " ")
+        let text = blooddb.json.parse<str>(line[space + 1..])?
+        blooddb.json.write(mut out, answer(blooddb.json.unquote(line[..space]) ?? "", text))
+        out.push_byte('\n')
+        from = to + 1
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}

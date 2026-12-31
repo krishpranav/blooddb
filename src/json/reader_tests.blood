@@ -1,0 +1,141 @@
+namespace blooddb.json
+
+priv fn number_of(text: str) -> Option<f64> {
+    let at = 0u64
+    let src: [u8] = text
+    let found = read_number(src, mut at)
+    if at == src.len() { found } else { .None }
+}
+
+priv fn floats_of(text: str) -> Option<Vec<f32>> {
+    let r = Reader.new()
+    let out: Vec<f32> = []
+    let is_read = try { r.floats(text, mut out)?; r.end(text)?; true } catch { Bad { .. } => false }
+    if is_read { .Some(out) } else { .None }
+}
+
+/// Whether `text` is accepted as JSON.
+priv fn is_json(text: str) -> bool {
+    let r = Reader.new()
+    try { r.skip(text)?; r.end(text)?; true } catch { Bad { .. } => false }
+}
+
+priv fn why(text: str) -> str {
+    let r = Reader.new()
+    try { r.skip(text)?; r.end(text)?; "" } catch { e => e.describe(text) }
+}
+
+test "32-bit numbers survive being written and read in every common form" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for _ in 0u64..400 {
+        let x = std.f32.from_bits(random.next().to_u32())
+        if !x.is_finite() { continue }
+        let wide = x.to_f64()
+        for text in ["$x", "$wide"] {
+            let got = floats_of("[$text]") ?? []
+            assert got.len() == 1 && got[0] == x
+        }
+        let small = random.range_f32(-1.0f32, 1.0f32)
+        assert (floats_of("[ ${small.to_f64()}, $small ]") ?? []) == [small, small]
+    }
+}
+
+test "64-bit numbers are read exactly" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for _ in 0u64..400 {
+        let digits = random.next() >> random.below(60).to_u32()
+        let cut = random.below(30)
+        let exponent = random.below(40).to_i64() - 20
+        for text in ["$digits", "-$digits.${random.below(1000)}", "$digits.${cut}e$exponent", "0.${random.below(1000)}$digits"] {
+            let want = std.num.parse_f64(text)?
+            let got = number_of(text) ?? 0.0
+            assert got == want
+        }
+    }
+}
+
+test "numbers that JSON doesn't allow are refused" {
+    for text in ["", "-", "01", "1.", ".5", "+1", "1e", "1e+", "--1", "0x10", "NaN", "Infinity", "1.e3", "- 1"] {
+        assert number_of(text) is .None
+    }
+    assert number_of("0") == .Some(0.0)
+    assert number_of("-0.0") == .Some(0.0)
+    assert number_of("1E3") == .Some(1000.0)
+    assert number_of("0.000000000000000000000000000000001") is .Some(_)
+}
+
+test "lists of numbers are read whatever the spacing" {
+    assert (floats_of("[1,2.5,-3e1]") ?? []) == [1.0f32, 2.5f32, -30.0f32]
+    assert (floats_of(" [ 1 , 2\n,\t3 ] ") ?? []) == [1.0f32, 2.0f32, 3.0f32]
+    assert (floats_of("[]") ?? [9.0f32]).len() == 0
+    assert (floats_of("[ ]") ?? [9.0f32]).len() == 0
+    for text in ["[1,]", "[1", "[1 2]", "[,1]", "[1,,2]", "[\"1\"]", "[1,null]", "1", "[1]]", "[1,2", "[1, "] {
+        assert floats_of(text) is .None
+    }
+}
+
+test "whole numbers are exact up to the largest" {
+    for (text, want) in [("0", 0u64), ("7", 7), ("18446744073709551615", std.u64.MAX), ("9007199254740993", 9007199254740993)] {
+        let r = Reader.new()
+        assert r.whole(text, std.u64.MAX, "u64")? == want
+        r.end(text)?
+    }
+    for text in ["-1", "1.0", "1e3", "18446744073709551616", "01", "\"1\"", ""] {
+        let r = Reader.new()
+        assert (try r.whole(text, std.u64.MAX, "u64")) is .Err(_)
+    }
+}
+
+priv fn copy_of(mut r: Reader, src: [u8]) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    r.copy_to(src, mut out)?
+    out.into_str_lossy()
+}
+
+test "objects are read key by key, and unwanted values are skipped" {
+    let text = r#" { "a" : [1, {"b": [true, null]}], "name": "x\"y\u00e9", "n\u0061me2": "é", "z": -1.5 } "#
+    let r = Reader.new()
+    let seen: Vec<str> = []
+    r.open_object(text, "a map")?
+    while r.next_key(text)? is .Some(key) {
+        seen.push(unquote(key) ?? "?")
+        if is_key(key, "name") { assert r.text(text)? == "x\"yé" }
+        else if is_key(key, "name2") { assert r.text(text)? == "é" }
+        else if is_key(key, "a") { assert copy_of(mut r, text)? == r#"[1,{"b":[true,null]}]"# }
+        else { r.skip(text)? }
+    }
+    r.close_object(text)?
+    r.end(text)?
+    assert seen == ["a", "name", "name2", "z"]
+}
+
+test "text that isn't JSON is refused, with the place of the mistake" {
+    for text in [
+        "", "{", "[", "{]", "[}", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "[1,]", "\"abc", "tru", "nul", "[1 2]",
+        "{\"a\":1 \"b\":2}", "{} {}", "\"a\nb\"", "'a'",
+    ] { assert !is_json(text) }
+    for text in ["null", " true ", "[]", "{}", "[[],{}]", "{\"a\":{\"b\":[1,2,{\"c\":null}]}}", "\"\\u00e9\\n\""] { assert is_json(text) }
+    assert why("{\"a\": 1,\n \"b\" 2}") == "expected `:` at line 2 column 6"
+    assert why("[1, 2") == "EOF while parsing a list at line 1 column 5"
+    assert why("{\"a\":") == "EOF while parsing a value at line 1 column 5"
+}
+
+priv fn deep(n: u64) -> str { "${"[".repeat(n)}${"]".repeat(n)}" }
+
+test "values nested too deeply are refused instead of using up the stack" {
+    assert is_json(deep(100))
+    assert !is_json(deep(100000))
+}
+
+test "any bytes at all are either read or refused" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let alphabet: [u8] = r#"{}[]",:\ 0123456789.eE+-truefalsn"#
+    for _ in 0u64..2000 {
+        let bytes: Vec<u8> = [alphabet[random.below(alphabet.len())] for _ in 0..random.below(24)]
+        let r = Reader.new()
+        // Numbers that are too large for 64 bits are refused only here.
+        let mine = try { r.skip(bytes)?; r.end(bytes)?; true } catch { e => if e.why == "number out of range" { continue } else { false } }
+        let theirs = (try std.json.Doc.parse_bytes(bytes)) is .Ok(_)
+        assert mine == theirs
+    }
+}

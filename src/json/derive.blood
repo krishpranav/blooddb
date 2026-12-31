@@ -1,0 +1,238 @@
+/// Writes the code that reads and writes a type's JSON, from the type's declaration.
+///
+/// The rules are those of Rust's serde, as Qdrant uses it: see [[Attrs]] for what can be changed.
+namespace blooddb.json
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// `CamelCase` in the wanted case.
+priv fn in_case(name: str, case: str) -> str {
+    match case {
+        "snake_case" => std.text.camel_case(name, '_'),
+        "lowercase" => std.text.lower(name),
+        _ => name.clone(),
+    }
+}
+
+priv fn json_name(name: str, attrs: Vec<std.meta.AttrArg>, case: str) -> str fails { std.meta.Refused } {
+    let given = std.meta.attr_str(attrs, "rename", "")?
+    if given.len() > 0 { given } else { in_case(name, case) }
+}
+
+/// All names a field or variant can be read under.
+priv fn read_names(name: str, attrs: Vec<std.meta.AttrArg>, case: str) -> str fails { std.meta.Refused } {
+    let own = json_name(name, attrs, case)?
+    let more = std.meta.attr_str(attrs, "alias", "")?
+    if more.len() > 0 { "$own|$more" } else { own }
+}
+
+priv fn called(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let given = std.meta.attr_str(std.meta.def_attrs(s, s.target), "called", "")?
+    if given.len() > 0 { given } else { std.meta.def_info(s, s.target).name.clone() }
+}
+
+priv fn u64_pat(mut b: std.meta.Builder, value: u64) -> std.meta.Pat { std.meta.push_pat(mut b, .U64 { value }) }
+
+priv fn option_of(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Ty fails { std.meta.Refused } {
+    let def = std.meta.declared_use(s, "std.Option")?
+    std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args: [ty] })
+}
+
+/// Reads an object: a variable per field, a loop over the keys that are there, and then the struct.
+priv fn read_struct(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let attrs = std.meta.def_attrs(s, s.target)
+    let is_strict = std.meta.attr_bool(attrs, "strict")?
+    let is_flat = std.meta.attr_str(attrs, "flat", "")?.len() > 0
+    let names: Vec<str> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let before: Vec<std.meta.Step> = []
+    let after: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let name = json_name(f.name, f.attrs, "")?
+        names.push(read_names(f.name, f.attrs, "")?)
+        let got = std.meta.local(mut b, "got$i")
+        let ty = option_of(mut b, s, f.ty)?
+        before.push(.Let { name: "got$i", ty, value: quote { std.Option.None } })
+        let pat = u64_pat(mut b, i)
+        let fill = if std.meta.attr_bool(f.attrs, "own")? { quote { fill_own(mut $r, $src, mut $got, $name)? } }
+            else { quote { fill(mut $r, $src, mut $got, $name)? } }
+        arms.push(std.meta.arm(mut b, pat, fill))
+        let value = match f.default {
+            .Literal { value } => {
+                let lit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: value.clone() })
+                quote { filled_or(move $got, $lit) }
+            }
+            .Computed => fail refuse(f.name, "a default must be a literal"),
+            .Required => quote { filled(move $got, $name)? },
+        }
+        after.push(.Let { name: "field$i", ty: f.ty, value })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "field$i") })
+    }
+    let table = "${std.text.join(names, ",")},"
+    let expected = "struct ${called(s)?}"
+    let end = std.meta.wild_pat(mut b)
+    arms.push(std.meta.arm(mut b, end, quote { break }))
+    before.push(.Do { expr: quote { loop { match Reader.next_field(mut $r, $src, $table, $is_strict)? { ..$arms } } } })
+    let built = std.meta.quote_record(mut b, s.target, inits)
+    let inner = std.meta.seq(mut b, after, built)
+    let all = std.meta.seq(mut b, before, inner)
+    if is_flat {
+        return quote {
+            Reader.peek(mut $r, $src)
+            let start: u64 = $r.at
+            let depth: u64 = Reader.level($r)
+            let was_careful: bool = Reader.set_careful(mut $r, true)
+            Reader.open_object(mut $r, $src, $expected)?
+            let out: Self = try { $all } catch { e => fail Reader.fail_flat(mut $r, $src, start, depth, move e) }
+            Reader.set_careful(mut $r, was_careful)
+            Reader.close_object(mut $r, $src)?
+            out
+        }
+    }
+    quote {
+        Reader.open_object(mut $r, $src, $expected)?
+        let out: Self = try { $all } catch { e => fail Reader.fail_object(mut $r, $src, move e) }
+        Reader.close_object(mut $r, $src)?
+        out
+    }
+}
+
+/// Reads an enum whose variants are names.
+priv fn read_names_enum(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, case: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let names: Vec<str> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let v = variants[i]
+        if v.fields.len() > 0 { fail refuse(v.name, "a variant with a value needs `untagged` on the enum") }
+        names.push(read_names(v.name, v.attrs, case)?)
+        let unit = std.meta.enum_unit(mut b, s.target, v.name)
+        let pat = if i + 1 == variants.len() { std.meta.wild_pat(mut b) } else { u64_pat(mut b, i) }
+        arms.push(std.meta.arm(mut b, pat, unit))
+    }
+    let table = "${std.text.join(names, ",")},"
+    quote { match Reader.choice(mut $r, $src, $table)? { ..$arms } }
+}
+
+/// Reads an enum by trying one variant after the other.
+priv fn read_untagged(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (r, src) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let given = std.meta.attr_str(std.meta.def_attrs(s, s.target), "expecting", "")?
+    let why = if given.len() > 0 { given } else { "data did not match any variant of untagged enum ${called(s)?}" }
+    let option = std.meta.declared_use(s, "std.Option")?
+    let chain = quote { fail Reader.no_variant(mut $r, $src, $why) }
+    for k in 0..variants.len() {
+        let i = variants.len() - 1 - k
+        let v = variants[i]
+        if v.fields.len() != 1 { fail refuse(v.name, "a variant of an untagged enum has one value") }
+        let ty = option_of(mut b, s, v.fields[0].ty)?
+        let value = std.meta.local(mut b, "value$i")
+        let built = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: "0", value }])
+        let bound = std.meta.bind_pat(mut b, "value$i")
+        let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: bound }] })
+        let other = std.meta.wild_pat(mut b)
+        let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, some, built), std.meta.arm(mut b, other, chain)]
+        let got = std.meta.local(mut b, "tried$i")
+        let body = quote { match move $got { ..$arms } }
+        chain = std.meta.let_expr(mut b, "tried$i", ty, quote { attempt(mut $r, $src) }, body)
+    }
+    chain
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let attrs = std.meta.def_attrs(s, s.target)
+        let read = match std.meta.def_info(s, s.target).shape {
+            .Struct { linear: false, fields } => read_struct(mut b, s, fields)?,
+            .Enum { linear: false, variants } => {
+                if std.meta.attr_bool(attrs, "untagged")? { read_untagged(mut b, s, variants)? }
+                else { read_names_enum(mut b, s, variants, std.meta.attr_str(attrs, "rename_all", "")?)? }
+            }
+            _ => fail refuse("", "only structs and enums can be read"),
+        }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "read", overflow: .Default, body: read },
+            std.meta.ImplFn { name: "absent", overflow: .Default, body: quote { std.Option.None } },
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// Writes the fields of a struct or a variant. `of` gives the expression for a field's value.
+priv fn write_fields(mut b: std.meta.Builder, fields: Vec<std.meta.Field>, values: Vec<std.meta.Expr>, omit_all: bool, mut steps: Vec<std.meta.Step>) fails { std.meta.Refused } {
+    let out = std.meta.param(mut b, 1)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let key = "\"${json_name(f.name, f.attrs, "")?}\":"
+        let omit = omit_all || std.meta.attr_bool(f.attrs, "omit")?
+        let value = values[i]
+        steps.push(.Do { expr: quote { write_field(mut $out, $key, $value, $omit) } })
+    }
+}
+
+priv fn write_struct(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (x, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let omit_all = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "omit")?
+    let values: Vec<std.meta.Expr> = []
+    for f in fields { values.push(std.meta.field_expr(mut b, x, f.name)) }
+    let steps: Vec<std.meta.Step> = [std.meta.Step.Do { expr: quote { std.bytes.Bytes.push_byte(mut $out, '{') } }]
+    write_fields(mut b, fields, values, omit_all, mut steps)?
+    std.meta.seq(mut b, steps, quote { std.bytes.Bytes.push_byte(mut $out, '}') })
+}
+
+/// Writes one variant's value, bound to names that start with `v`.
+priv fn write_variant(mut b: std.meta.Builder, s: std.meta.Schema, v: std.meta.Variant) -> std.meta.Expr fails { std.meta.Refused } {
+    let out = std.meta.param(mut b, 1)
+    let attrs = std.meta.def_attrs(s, s.target)
+    let name = json_name(v.name, v.attrs, std.meta.attr_str(attrs, "rename_all", "")?)?
+    let tag = std.meta.attr_str(attrs, "tag", "")?
+    if v.positional {
+        if v.fields.len() != 1 { fail refuse(v.name, "a variant has one value or named ones") }
+        let value = std.meta.local(mut b, "v0")
+        if std.meta.attr_bool(attrs, "untagged")? { return quote { write(mut $out, $value) } }
+        let key = "\"$name\":"
+        return quote { std.bytes.Bytes.push_byte(mut $out, '{'); write_field(mut $out, $key, $value, false); std.bytes.Bytes.push_byte(mut $out, '}') }
+    }
+    if v.fields.len() == 0 && tag.len() == 0 {
+        let text = "\"$name\""
+        return quote { std.bytes.Bytes.push_str(mut $out, $text) }
+    }
+    if tag.len() == 0 { fail refuse(v.name, "a variant with named values needs `tag` on the enum") }
+    let start = "{\"$tag\":\"$name\""
+    let values: Vec<std.meta.Expr> = []
+    for f in v.fields { values.push(std.meta.local(mut b, "v${f.name}")) }
+    let steps: Vec<std.meta.Step> = [std.meta.Step.Do { expr: quote { std.bytes.Bytes.push_str(mut $out, $start) } }]
+    write_fields(mut b, v.fields, values, false, mut steps)?
+    std.meta.seq(mut b, steps, quote { std.bytes.Bytes.push_byte(mut $out, '}') })
+}
+
+priv fn write_enum(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    let x = std.meta.param(mut b, 0)
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "v", v.fields.clone())
+        let body = write_variant(mut b, s, v)?
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    quote { match $x { ..$arms } }
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_write(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let b = std.meta.builder(s)
+        let body = match std.meta.def_info(s, s.target).shape {
+            .Struct { linear: false, fields } => write_struct(mut b, s, fields)?,
+            .Enum { linear: false, variants } => write_enum(mut b, s, variants)?,
+            _ => fail refuse("", "only structs and enums can be written"),
+        }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "write_to", overflow: .Default, body },
+            std.meta.ImplFn { name: "is_nothing", overflow: .Default, body: quote { false } },
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
