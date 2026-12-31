@@ -1,0 +1,275 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/art/banner.png">
+    <img src="docs/art/banner.gif" width="800" alt="BloodDB, the vector database written in Blood. Pixel art: a drop falls onto a stack of three red blood cells, and signals run along dotted lines to the cells around it.">
+  </picture>
+</p>
+
+<p align="center">
+  <b>A vector database that speaks Qdrant's API, written in <a href="https://blood-lang.org">Blood</a>.</b>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#speed">Speed</a> ·
+  <a href="#what-works">What works</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#how-it-is-tested">Tests</a> ·
+  <a href="#phases">Phases</a>
+</p>
+
+AI models turn texts, pictures and sounds into long lists of numbers, called vectors. Things that mean
+something similar get similar vectors. BloodDB stores them and finds the ones nearest to yours, usually in
+less than a millisecond.
+
+It takes the same requests as [Qdrant](https://github.com/qdrant/qdrant), one of the most used vector
+databases, and answers in the same words, down to the error messages. Qdrant's official Python client works
+with it unchanged. Everything behind the API is its own: the search engine, the storage and the files are
+written from scratch in Blood.
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/art/plug.png" width="48" alt=""><br>
+      <b>Speaks Qdrant's API</b><br>
+      Point your client at another address and keep your code. 5,709 recorded answers of a real Qdrant are
+      compared with BloodDB's.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/art/bolt.png" width="48" alt=""><br>
+      <b>Fast where it's hard</b><br>
+      When 99.5% of the true nearest have to be found, it answers 13 times as many searches as Qdrant's default
+      setup, and over twice as many as its fastest compressed one. <a href="#speed">See how it was measured.</a>
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/art/layers.png" width="48" alt=""><br>
+      <b>Writing never blocks reading</b><br>
+      Stored data doesn't change. A write adds new data next to it, and every search works on one
+      consistent state.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <img src="docs/art/shield.png" width="48" alt=""><br>
+      <b>Confirmed means safe</b><br>
+      The tests cut the power at every single write to the disk, and check that nothing that was confirmed
+      is lost.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/art/lens.png" width="48" alt=""><br>
+      <b>Many ways to ask</b><br>
+      Nearest neighbours, recommendations, hybrid search, full text with BM25, formulas, groups, facets and
+      more, freely combined.
+    </td>
+    <td width="33%" valign="top">
+      <img src="docs/art/funnel.png" width="48" alt=""><br>
+      <b>Filters for everything</b><br>
+      Numbers, words, dates, places on a map, lists and nested objects, joined by <code>must</code>,
+      <code>should</code> and <code>must_not</code>.
+    </td>
+  </tr>
+</table>
+
+> [!NOTE]
+> BloodDB is young and grows phase by phase. [What works](#what-works) says what is still missing. So far it has
+> only been tried on Macs with Apple silicon.
+>
+> The code comes in through [one pull request per phase](#phases), and `main` holds what has been merged. To
+> get the newest state: `git fetch origin pull/18/head:newest && git switch newest`
+
+## Quick start
+
+Install [Blood](https://blood-lang.org), then build the server and start it:
+
+```sh
+curl -fsSL https://blood-lang.org/install.sh | sh
+
+git clone https://github.com/krishpranav/blooddb && cd blooddb
+BLOOD_CPU=native blood build blooddb.main -o build/blooddb
+./build/blooddb
+```
+
+It listens on port 6333 and keeps its data in `./storage`. Now use it with Qdrant's own client, `qdrant-client`
+on PyPI:
+
+```python
+from qdrant_client import QdrantClient, models
+
+db = QdrantClient("http://localhost:6333")
+db.create_collection("cities", models.VectorParams(size=4, distance=models.Distance.COSINE))
+db.upload_collection(
+    "cities",
+    ids=[1, 2, 3],
+    vectors=[[0.05, 0.61, 0.76, 0.74], [0.19, 0.81, 0.75, 0.11], [0.36, 0.55, 0.47, 0.94]],
+    payload=[
+        {"city": "Berlin", "people": 3_645_000},
+        {"city": "London", "people": 8_799_800},
+        {"city": "Chennai", "people": 4_646_732},
+    ],
+    wait=True,
+)
+
+big = models.FieldCondition(key="people", range=models.Range(gte=4_000_000))
+found = db.query_points(
+    "cities", query=[0.2, 0.1, 0.9, 0.7], query_filter=models.Filter(must=[big]), limit=2
+)
+for point in found.points:
+    print(point.payload["city"], round(point.score, 3))
+```
+
+```
+Chennai 0.839
+London 0.666
+```
+
+<details>
+<summary>The same with curl</summary>
+
+```sh
+curl -X PUT localhost:6333/collections/cities -H 'content-type: application/json' \
+  -d '{"vectors": {"size": 4, "distance": "Cosine"}}'
+
+curl -X PUT 'localhost:6333/collections/cities/points?wait=true' -H 'content-type: application/json' -d '{"points": [
+  {"id": 1, "vector": [0.05, 0.61, 0.76, 0.74], "payload": {"city": "Berlin", "people": 3645000}},
+  {"id": 2, "vector": [0.19, 0.81, 0.75, 0.11], "payload": {"city": "London", "people": 8799800}},
+  {"id": 3, "vector": [0.36, 0.55, 0.47, 0.94], "payload": {"city": "Chennai", "people": 4646732}}]}'
+
+curl -X POST localhost:6333/collections/cities/points/query -H 'content-type: application/json' -d '{
+  "query": [0.2, 0.1, 0.9, 0.7], "limit": 2, "with_payload": true,
+  "filter": {"must": [{"key": "people", "range": {"gte": 4000000}}]}}'
+```
+
+</details>
+
+Settings have Qdrant's names, in a file (`--config-path config.yaml`) or in the environment
+(`QDRANT__SERVICE__HTTP_PORT=7333`, or `BLOODDB__SERVICE__HTTP_PORT=7333`).
+
+## Speed
+
+<p align="center">
+  <img src="docs/art/speed.png" width="800" alt="Searches per second at 99.5% recall. BloodDB: 27,955. Qdrant with turbo4: 11,925. Qdrant with int8: 11,745. Qdrant's default setup: 2,105.">
+</p>
+
+| Setup | `hnsw_ef` | Recall | Searches per second | p99 with 16 clients | p50 with one client | Ready after |
+|---|--:|--:|--:|--:|--:|--:|
+| **BloodDB** | 40 | 99.52% | **27,955** | **2.3 ms** | **0.24 ms** | 7.0 s |
+| Qdrant, turbo4 (4 bits per number) | 256 | 99.56% | 11,925 | 7.4 ms | 0.49 ms | 13.0 s |
+| Qdrant, int8 (8 bits per number) | 256 | 99.51% | 11,745 | 8.3 ms | 0.53 ms | 8.5 s |
+| Qdrant 1.21.0 as it comes | 192 | 99.54% | 2,105 | 29.8 ms | 0.94 ms | 6.8 s |
+
+- **The data:** 100,000 embeddings of texts from a Cohere model, 768 numbers each, compared by cosine.
+- **The question:** 16 clients ask for the 10 nearest, over REST, and the same program measures both servers. Each
+  setup runs with the fastest `hnsw_ef` that finds at least 99.5% of the true ten nearest.
+- **The machine:** one Mac with an M2 Pro. Other programs were running too, so the servers took turns, and every
+  number is the median of three rounds.
+- **The price:** right after loading, BloodDB holds about 0.5 GB of memory of its own, and Qdrant 0.1 to 0.3 GB.
+
+Not measured over the network yet: searches with filters, millions of vectors, Linux, and other databases.
+
+<details>
+<summary>Measure it yourself</summary>
+
+You need [uv](https://docs.astral.sh/uv/) and about 2.5 GB on the disk. The data is from
+[VectorDBBench](https://github.com/zilliztech/VectorDBBench).
+
+```sh
+mkdir -p .data/cohere100k .data/qdrant-bin/x
+for part in shuffle_train test neighbors; do
+  curl -fsSLo .data/cohere100k/$part.parquet https://assets.zilliz.com/benchmark/cohere_small_100k/$part.parquet
+done
+curl -fsSL https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-aarch64-apple-darwin.tar.gz |
+  tar xz -C .data/qdrant-bin/x
+
+uv run --project bench bench/prepare.py .data/cohere100k
+BLOOD_CPU=native blood build blooddb.tools.send.main -o build/send
+uv run --project bench bench/compare.py cohere100k
+```
+
+Every single result is in `bench/results`.
+
+</details>
+
+## What works
+
+| | Today | Not yet |
+|---|---|---|
+| **API** | REST with Qdrant's requests, answers and errors, for collections, points, queries, aliases and settings | gRPC, access keys and TLS, requests from web pages (CORS), compressed answers, the dashboard |
+| **Vectors** | Dense, sparse, several per point (MaxSim) and named ones, as 32-bit and 16-bit floats or bytes; cosine, dot product, Euclid, Manhattan | Fast search for sparse vectors and for several per point: they are compared one by one |
+| **Queries** | Nearest, recommend, discover, context, hybrid (RRF, DBSF), BM25, formulas, order by, random, MMR, relevance feedback, groups, facets, distance matrices, nested prefetch | Models that turn texts and pictures into vectors |
+| **Filters** | Every condition that Qdrant has, also on nested objects | Payload indexes that make filtered searches faster: today every candidate's payload is read |
+| **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas | Snapshots, metrics, clusters of several servers |
+| **Languages** | Qdrant's Python client, over REST | Own client libraries |
+
+## How it works
+
+<p align="center">
+  <img src="docs/art/how.png" width="800" alt="Writing: a change goes into the log on the disk, becomes a new piece, and a new view shows it. Background: small pieces are merged, and their vectors linked. Searching: a query follows the links, the best candidates are compared, and the nearest are the answer.">
+</p>
+
+- **Pieces that never change.** Every write makes a new read-only piece with vectors and payloads, and all
+  searches that start from then on see it. Searches never wait for writers, nor writers for searches.
+  Replacing or deleting a point only leaves a mark next to the old one.
+- **Links between near vectors.** In the background, small pieces are merged and every vector is linked to some
+  of its near neighbours. To find them, BloodDB splits the vectors into small overlapping groups and compares
+  everything within a group. One million vectors with 768 numbers take about 28 seconds on an M2 Pro.
+- **Sketches.** Every vector also has a tiny version with one bit per number. A search follows the links by
+  comparing these sketches, which is very cheap, and it knows how wrong they can be. Then it compares the best
+  candidates in full, so scores are always exact.
+- **A log for the worst case.** With `wait=true`, a change is in the log on the disk before it's confirmed. After
+  a crash or a power cut, the server reads the log and goes on where it was.
+
+## How it is tested
+
+| Test | What it shows |
+|---|---|
+| **Against a real Qdrant** | 5,709 requests, from ordinary ones to nonsense, were sent to Qdrant 1.21.0, and its answers recorded. 5,673 of BloodDB's answers are the same, 13 differ on purpose, and 23 are about parts that are still missing. |
+| **Qdrant's own tests** | Its API tests run against BloodDB unchanged, by `tests/conformance.py`. 1,241 of the 1,319 tests that pass on Qdrant itself pass. Nearly all others need snapshots, metrics or telemetry, which are still missing. |
+| **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
+| **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
+| **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
+| **Unit tests** | 250 of them run with `blood test`, many with random data. |
+
+## Phases
+
+Each phase builds on the one before it, and each has a pull request.
+
+| Pull request | What it adds |
+|---|---|
+| [1](https://github.com/krishpranav/blooddb/pull/1) | **Search core:** sketches, links between near vectors, and the walk along them |
+| [2](https://github.com/krishpranav/blooddb/pull/2) | **JSON** that reads and writes exactly like Qdrant's |
+| [3](https://github.com/krishpranav/blooddb/pull/3) | **Server loop:** many clients on a few threads |
+| [4](https://github.com/krishpranav/blooddb/pull/4) | **Ids and checks:** ids, dates and paths, and what is wrong with them |
+| [5](https://github.com/krishpranav/blooddb/pull/5) | **Request types** of the whole REST API |
+| [6](https://github.com/krishpranav/blooddb/pull/6) | **Vector storage** in memory or in files, for every metric and number type |
+| [7](https://github.com/krishpranav/blooddb/pull/7) | **Payloads and segments** |
+| [8](https://github.com/krishpranav/blooddb/pull/8) | **Text and filters** |
+| [9](https://github.com/krishpranav/blooddb/pull/9) | **Shards** that are read and changed at the same time |
+| [10](https://github.com/krishpranav/blooddb/pull/10) | **Collections**, their settings and aliases |
+| [11](https://github.com/krishpranav/blooddb/pull/11) | **REST server** |
+| [12](https://github.com/krishpranav/blooddb/pull/12) | **Queries** of every kind |
+| [13](https://github.com/krishpranav/blooddb/pull/13) | **Strict mode** and rate limits |
+| [14](https://github.com/krishpranav/blooddb/pull/14) | **Persistence:** safe against crashes, power cuts and failing disks |
+| [15](https://github.com/krishpranav/blooddb/pull/15) | **Background work:** merging pieces and linking their vectors |
+| [16](https://github.com/krishpranav/blooddb/pull/16) | **Recall:** finding nearly everything, on every kind of data |
+| [17](https://github.com/krishpranav/blooddb/pull/17) | **Linked search** in the server |
+| [18](https://github.com/krishpranav/blooddb/pull/18) | **Measured and documented:** the comparison with Qdrant, the design and the differences |
+
+Next: fast filtered search and sparse search, snapshots, metrics, gRPC, access keys, then clusters, client
+libraries and the dashboard.
+
+## Where it differs from Qdrant
+
+BloodDB gives another answer than Qdrant only on purpose: where Qdrant's depends on chance, loses precision, or
+where a request makes it crash. For example:
+
+- Equal scores always come in the order of their ids. In Qdrant their order can change from request to request.
+- Scores are always exact, also with quantization, and so are counts and facets.
+- If one point of an upload has a vector with a wrong name, nothing of the upload is stored. Qdrant stores some
+  of the other points, and which ones is a matter of chance.
+- Files have a format of their own. Reading Qdrant's snapshots is planned.
+
+## Licence
+
+[Apache 2.0](LICENSE), like Qdrant. The types of the REST API and the texts of its error messages are
+translated from [Qdrant](https://github.com/qdrant/qdrant), © Qdrant Solutions GmbH. BloodDB is an independent
+project and isn't affiliated with or endorsed by Qdrant.

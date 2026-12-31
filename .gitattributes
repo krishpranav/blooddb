@@ -1,0 +1,6 @@
+# Recorded answers, measurements and lock files: collapsed in pull requests
+tests/twin/answers/*.json linguist-generated
+tests/results/*.json linguist-generated
+bench/results/*.jsonl linguist-generated
+bench/uv.lock linguist-generated
+package.lock linguist-generated
