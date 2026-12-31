@@ -1,0 +1,52 @@
+/// Requests that read points without ranking them.
+namespace blooddb.query
+
+/// How many points a page has if nobody says.
+priv const USUAL_PAGE: u64 = 10
+
+/// Writes the points with some ids, each once, in the order that they were asked for.
+pub fn write_points(s: blooddb.store.State, r: blooddb.api.PointRequest, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+    let shown = Shown { payload: wanted_payload(r.with_payload, false), vectors: wanted_vectors(r.with_vector, s.schema)? }
+    let seen: std.Set<blooddb.api.PointId> = std.Set.new<blooddb.api.PointId>()
+    out.push_byte('[')
+    s.read(s.places(r.shard_key)?, |o: blooddb.shard.Opened| -> () {
+        let is_first = true
+        for id in r.ids {
+            if !seen.insert(id) { continue }
+            let spot = o.find(id) ?? { continue }
+            if !is_first { out.push_byte(',') }
+            is_first = false
+            shown.write_record(o.parts[spot.part.to_u64()].table, spot.row, o.schema, mut out)
+        }
+    })
+    out.push_byte(']')
+}
+
+/// Writes one page of points in the order of their ids, and where the next one starts.
+pub fn write_scroll(s: blooddb.store.State, r: blooddb.api.ScrollRequest, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+    let limit = r.limit ?? USUAL_PAGE
+    if limit == 0 { fail blooddb.store.bad_request("Limit cannot be 0") }
+    let shown = Shown { payload: wanted_payload(r.with_payload, true), vectors: wanted_vectors(r.with_vector, s.schema)? }
+    let places = s.places(r.shard_key)?
+    s.read(places, |o: blooddb.shard.Opened| -> () { write_page(o, r, limit, shown, mut out) })
+}
+
+priv fn write_page(o: blooddb.shard.Opened, r: blooddb.api.ScrollRequest, limit: u64, shown: Shown, mut out: std.bytes.Bytes) {
+    // One more than asked for, as that's where the next page starts.
+    let spots = in_order(o, r.offset, r.filter, limit + 1)
+    out.push_str("{\"points\":[")
+    for i in 0..spots.len() {
+        if i == limit { break }
+        if i > 0 { out.push_byte(',') }
+        shown.write_record(o.parts[spots[i].part.to_u64()].table, spots[i].row, o.schema, mut out)
+    }
+    out.push_str("],\"next_page_offset\":")
+    if spots.len() > limit { write_id(o.parts[spots[limit].part.to_u64()].table.id(spots[limit].row), mut out) } else { out.push_str("null") }
+    out.push_byte('}')
+}
+
+pub fn count_points(s: blooddb.store.State, r: blooddb.api.CountRequest) -> u64 fails { blooddb.store.Failure } {
+    let n = 0u64
+    s.read(s.places(r.shard_key)?, |o: blooddb.shard.Opened| -> () { n = count(o, r.filter) })
+    n
+}

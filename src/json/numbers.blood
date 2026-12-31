@@ -117,6 +117,12 @@ priv fn read_digits_as_float(src: [u8], mut at: u64, most: u64) -> Option<f64> {
 
 /// The next value, which must be a number.
 pub fn Reader.number(mut r: Reader, src: [u8]) -> f64 fails { Bad } {
+    if r.stand_in(src)? is .Some(text) {
+        let end = 0u64
+        let x: Option<f64> = read_number(text, mut end)
+        if x is .Some(n) && end == text.len() && n.is_finite() { return n }
+        fail r.bad("invalid type: string ${in_quotes(text)}, expected a number")
+    }
     if !(r.kind(src)? is .Number) { fail r.wrong(src, "a number")? }
     let x = read_number(src, mut r.at) ?? {
         fail r.bad_next(src, if r.is_at_end(src) { "EOF while parsing a value" } else { "invalid number" })
@@ -145,7 +151,7 @@ pub fn Reader.floats(mut r: Reader, src: [u8], mut out: Vec<f32>) fails { Bad } 
 
 /// The next value, which must be a number.
 pub fn Reader.float(mut r: Reader, src: [u8]) -> f32 fails { Bad } {
-    if !(r.kind(src)? is .Number) { fail r.wrong(src, "f32")? }
+    if !r.is_loose && !(r.kind(src)? is .Number) { fail r.wrong(src, "f32")? }
     r.number(src)?.to_f32()
 }
 
@@ -171,6 +177,10 @@ priv fn number_words(raw: [u8], x: f64) -> str {
 
 /// The next value, which must be a whole number from 0 to `most`. `kind` is what errors call it.
 pub fn Reader.whole(mut r: Reader, src: [u8], most: u64, kind: str) -> u64 fails { Bad } {
+    if r.stand_in(src)? is .Some(text) {
+        if unsigned_of(text) is .Some(n) && n <= most { return n }
+        fail r.bad("invalid type: string ${in_quotes(text)}, expected $kind")
+    }
     if !(r.kind(src)? is .Number) { fail r.wrong(src, kind)? }
     let from = r.at
     let end = from
@@ -193,6 +203,7 @@ pub fn Reader.whole(mut r: Reader, src: [u8], most: u64, kind: str) -> u64 fails
 
 /// The next value, which must be a whole number.
 pub fn Reader.signed(mut r: Reader, src: [u8]) -> i64 fails { Bad } {
+    if r.stand_in(src)? is .Some(text) { return signed_of(text) ?? { fail r.bad("invalid type: string ${in_quotes(text)}, expected i64") } }
     if !(r.kind(src)? is .Number) { fail r.wrong(src, "i64")? }
     let from = r.at
     let x = r.number(src)?

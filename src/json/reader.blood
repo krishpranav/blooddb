@@ -35,9 +35,18 @@ pub struct Reader {
     /// Unknown fields are checked like all others, as serde does where it has to read a value
     /// before it knows its type.
     priv is_careful: bool,
+    /// Numbers and flags may be written as texts, and texts as numbers and flags. That's how
+    /// settings come from the environment.
+    priv is_loose: bool = false,
 }
 
 pub fn Reader.new() -> Reader { Reader { at: 0, depth: 0, is_fresh: false, is_careful: false } }
+
+/// The text at the reader if it may stand for something else.
+pub fn Reader.stand_in(mut r: Reader, src: [u8]) -> Option<str> fails { Bad } {
+    if !r.is_loose || r.peek(src) != '"' { return .None }
+    .Some(r.plain_text(src)?)
+}
 
 /// The error with its line and column, the way serde_json counts them.
 pub fn Bad.describe(b: Bad, src: [u8]) -> str {
@@ -203,11 +212,19 @@ pub fn Reader.word(mut r: Reader, src: [u8], wanted: [u8]) fails { Bad } {
 }
 
 pub fn Reader.flag(mut r: Reader, src: [u8]) -> bool fails { Bad } {
+    if r.stand_in(src)? is .Some(text) { return flag_of(text) ?? { fail r.bad("invalid type: string ${in_quotes(text)}, expected a boolean") } }
     match r.kind(src)? {
         .True => { r.word(src, "true")?; true },
         .False => { r.word(src, "false")?; false },
         _ => fail r.wrong(src, "a boolean")?,
     }
+}
+
+/// What a word says that stands for a flag.
+priv fn flag_of(text: str) -> Option<bool> {
+    for word in ["1", "true", "on", "yes"] { if std.text.eq_ignore_ascii_case(text, word) { return .Some(true) } }
+    for word in ["0", "false", "off", "no"] { if std.text.eq_ignore_ascii_case(text, word) { return .Some(false) } }
+    .None
 }
 
 /// Takes a `null` if there is one.

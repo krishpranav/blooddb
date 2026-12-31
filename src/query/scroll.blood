@@ -1,0 +1,51 @@
+/// Going through points in the order of their ids.
+namespace blooddb.query
+
+/// Where the walk through one part is.
+priv struct Cursor {
+    part: u32,
+    row: u32,
+    id: blooddb.api.PointId,
+}
+
+/// The first row from `row` on that can be shown, or `NOWHERE`.
+priv fn next_row(t: blooddb.segment.Table, m: blooddb.filter.Matcher, from: u32) -> u32 {
+    for row in from..t.count().to_u32() { if t.is_visible(row) && m.has(row) { return row } }
+    blooddb.segment.NOWHERE
+}
+
+/// The first `limit` points from an id on that match a filter.
+pub fn in_order(o: blooddb.shard.Opened, from: Option<blooddb.api.PointId>, filter: Option<blooddb.api.Filter>, limit: u64) -> Vec<blooddb.shard.Spot> {
+    let rule = if filter is .Some(f) { blooddb.filter.Rule.of(f, o.schema) } else { blooddb.filter.Rule.all() }
+    let cursors: Vec<Cursor> = []
+    for i in 0..o.parts.len() {
+        let t = o.parts[i].table
+        let row = next_row(t, blooddb.filter.Matcher.new(rule, t, o.schema), if from is .Some(id) { t.first_from(id) } else { 0 })
+        if row != blooddb.segment.NOWHERE { cursors.push(Cursor { part: i.to_u32(), row, id: t.id(row) }) }
+    }
+    let out: Vec<blooddb.shard.Spot> = Vec.with_capacity<blooddb.shard.Spot>(if limit < 1024 { limit } else { 1024 })
+    while out.len() < limit && cursors.len() > 0 {
+        let best = 0u64
+        for i in 1..cursors.len() { if cursors[i].id < cursors[best].id { best = i } }
+        let Cursor { part, row, .. } = cursors[best]
+        out.push(blooddb.shard.Spot { part, row })
+        let t = o.parts[part.to_u64()].table
+        let next = next_row(t, blooddb.filter.Matcher.new(rule, t, o.schema), row + 1)
+        if next == blooddb.segment.NOWHERE { let _: Option<Cursor> = try cursors.swap_remove(best) }
+        else { cursors[best] = Cursor { part, row: next, id: t.id(next) } }
+    }
+    out
+}
+
+/// How many points match a filter.
+pub fn count(o: blooddb.shard.Opened, filter: Option<blooddb.api.Filter>) -> u64 {
+    let f = filter ?? { return o.count() }
+    let rule = blooddb.filter.Rule.of(f, o.schema)
+    if rule.is_all() { return o.count() }
+    let n = 0u64
+    for p in o.parts {
+        let m = blooddb.filter.Matcher.new(rule, p.table, o.schema)
+        for row in 0..p.table.count().to_u32() { if p.table.is_visible(row) && m.has(row) { n = n + 1 } }
+    }
+    n
+}

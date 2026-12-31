@@ -1,0 +1,22 @@
+/// Requests about the server itself.
+namespace blooddb.rest
+
+/// The version of Qdrant whose interface this is. Clients check that it's not too far from theirs.
+pub const API_VERSION: str = "1.21.0"
+
+@derive(blooddb.json.Write)
+priv struct VersionInfo { title: str, version: str }
+
+pub fn Server.version(s: Server, mut reply: Reply) {
+    reply.unwrapped(JSON)
+    reply.result(VersionInfo { title: "blooddb - vector search engine", version: API_VERSION })
+}
+
+/// Answers questions whether the server is fine. False if `name` is something else.
+pub fn Server.service(s: Server, name: str, r: Request, mut reply: Reply) -> bool fails { Refusal } {
+    let text = if name == "healthz" || name == "livez" { "healthz check passed" } else if name == "readyz" { "all shards are ready" } else { return false }
+    r.only(.Get)?
+    reply.unwrapped(TEXT)
+    reply.body.push_str(text)
+    true
+}

@@ -1,0 +1,153 @@
+/// The REST interface: from requests to answers, in the same words as Qdrant.
+namespace blooddb.rest
+
+/// Why a request gets no result.
+pub enum Refusal {
+    /// There's nothing at this address.
+    NoPath,
+    /// There's something at this address, but not for this method.
+    WrongMethod { allowed: str },
+    /// The request can't be read, or something in it is out of bounds.
+    Unreadable { status: u16, why: str },
+    Failed(blooddb.store.Failure),
+    /// A few old addresses answer mistakes with nothing but a text.
+    Plain { status: u16, why: str },
+}
+
+/// A request, taken apart.
+pub struct Request {
+    pub method: http.Method,
+    /// The parts of the path between its slashes, decoded.
+    pub path: Vec<str>,
+    /// What follows the question mark, as it came.
+    pub query: str,
+    pub body: [u8],
+}
+
+/// Text from an address, with `%20` and the like turned into what they stand for.
+priv fn decoded(text: str) -> str {
+    if std.bytes.find_byte_opt(text, '%') is .None { return text.clone() }
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, text)
+    out
+}
+
+/// The parts of a path. Slashes at the end or next to each other don't count.
+pub fn parts_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    let bytes: [u8] = path
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != '/' { continue }
+        if i > from { out.push(decoded(std.bytes.to_str(bytes[from..i]) ?? "")) }
+        from = i + 1
+    }
+    out
+}
+
+/// Reads the body as a `T` and checks it.
+pub fn Request.read<T: blooddb.json.Read + blooddb.json.Check>(r: Request) -> T fails { Refusal } {
+    let x = try { blooddb.json.parse<T>(r.body)? } catch { e => fail Refusal.Unreadable { status: 400, why: "Format error in JSON body: ${e.describe(r.body)}" } }
+    let problems = blooddb.json.problems_of(x)
+    if problems.len() > 0 { fail Refusal.Unreadable { status: 422, why: "Validation error in JSON body: [${blooddb.json.list_problems(problems)}]" } }
+    x
+}
+
+priv fn bad_path(why: str) -> Refusal { Refusal.Unreadable { status: 422, why: "Validation error in path parameters: [$why]" } }
+priv fn unread_path(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in path parameters: $why" } }
+priv fn unread_query(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in query parameters: $why" } }
+
+/// The settings that an address can end with.
+pub struct Options { pairs: Vec<(str, str)> }
+
+priv fn form_decoded(text: [u8]) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, std.bytes.to_str(text) ?? "")
+    out
+}
+
+pub fn Options.of(query: str) -> Options {
+    let pairs: Vec<(str, str)> = []
+    let bytes: [u8] = query
+    let from = 0u64
+    for i in 0..bytes.len() + 1 {
+        if i < bytes.len() && bytes[i] != '&' { continue }
+        let pair = bytes[from..i]
+        from = i + 1
+        if pair.len() == 0 { continue }
+        let split = std.bytes.find_byte_opt(pair, '=') ?? pair.len()
+        let value = if split < pair.len() { form_decoded(pair[split + 1..]) } else { "" }
+        pairs.push((form_decoded(pair[0..split]), value))
+    }
+    Options { pairs }
+}
+
+pub fn Options.get(o: Options, name: str) -> Option<str> {
+    for (key, value) in o.pairs { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+pub fn Options.flag(o: Options, name: str) -> Option<bool> fails { Refusal } {
+    let text = o.get(name) ?? { return .None }
+    if text == "true" { return .Some(true) }
+    if text == "false" { return .Some(false) }
+    fail unread_query("provided string was not `true` or `false`")
+}
+
+pub fn Options.number(o: Options, name: str) -> Option<u64> fails { Refusal } {
+    let text = o.get(name) ?? { return .None }
+    .Some(whole(text)?)
+}
+
+/// A whole number as Rust reads one, with its words for what isn't.
+priv fn whole(text: str) -> u64 fails { Refusal } {
+    let digits: [u8] = text
+    if digits.len() == 0 { fail unread_query("cannot parse integer from empty string") }
+    let n = 0u64
+    for i in 0..digits.len() {
+        let c = digits[i]
+        if c == '+' && i == 0 && digits.len() > 1 { continue }
+        if c < '0' || c > '9' { fail unread_query("invalid digit found in string") }
+        let digit = (c - '0').to_u64()
+        if n > (u64.MAX - digit) / 10 { fail unread_query("number too large to fit in target type") }
+        n = n * 10 + digit
+    }
+    n
+}
+
+/// How long a change may take, in seconds. At least one.
+pub fn Options.at_least_one(o: Options, name: str) -> Option<u64> fails { Refusal } {
+    let n = o.number(name)? ?? { return .None }
+    if n == 0 { fail Refusal.Unreadable { status: 422, why: "Validation error in query parameters: [$name: value 0 invalid, must be 1 or larger]" } }
+    .Some(n)
+}
+
+/// How a change of points is to be carried out.
+pub struct ChangeOptions { pub is_waiting: bool, pub timeout: Option<u64> }
+
+pub fn Options.of_change(o: Options) -> ChangeOptions fails { Refusal } {
+    let is_waiting = o.flag("wait")? ?? false
+    if o.get("ordering") is .Some(text) && text != "weak" && text != "medium" && text != "strong" {
+        fail unread_query("unknown variant `$text`, expected one of `weak`, `medium`, `strong`")
+    }
+    ChangeOptions { is_waiting, timeout: o.at_least_one("timeout")? }
+}
+
+/// How long a search may take, in seconds.
+pub struct ReadOptions { pub timeout: Option<u64> }
+
+pub fn Options.of_read(o: Options) -> ReadOptions fails { Refusal } {
+    if o.get("consistency") is .Some(text) && !is_consistency(text) {
+        fail unread_query("failed to deserialize read consistency query parameter value '$text'")
+    }
+    let timeout = o.number("timeout")?
+    if timeout == .Some(0) { fail unread_query("invalid value: integer `0`, expected a nonzero u64") }
+    ReadOptions { timeout }
+}
+
+/// How many copies of the points have to agree. Empty means the usual.
+priv fn is_consistency(text: str) -> bool {
+    if text == "" || text == "majority" || text == "quorum" || text == "all" { return true }
+    let n: Option<u64> = try whole(text)
+    (n ?? 0) > 0
+}

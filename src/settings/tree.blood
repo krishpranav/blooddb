@@ -1,0 +1,123 @@
+/// Settings from several places, laid over each other.
+namespace blooddb.settings
+
+/// Settings before anybody has asked for their types.
+@derive(Eq, Show)
+pub enum Tree {
+    /// A single value, as JSON.
+    Leaf(str),
+    Branch(Vec<(str, Tree)>),
+}
+
+pub fn Tree.none() -> Tree { .Branch([]) }
+
+/// Reads JSON.
+pub fn Tree.of_json(text: str) -> Tree fails { blooddb.json.Bad } {
+    let r = blooddb.json.Reader.new()
+    let t = read_tree(mut r, text)?
+    r.end(text)?
+    t
+}
+
+priv fn read_tree(mut r: blooddb.json.Reader, src: [u8]) -> Tree fails { blooddb.json.Bad } {
+    if !(r.kind(src)? is .Object) {
+        let from = r.at
+        r.skip(src)?
+        return .Leaf(std.text.from_utf8_lossy(src[from..r.at]))
+    }
+    r.open_object(src, "settings")?
+    let out: Vec<(str, Tree)> = []
+    while r.next_name(src)? is .Some(name) {
+        r.take_colon(src)?
+        out.push((blooddb.json.unquote(name) ?? "", read_tree(mut r, src)?))
+    }
+    r.close_object(src)?
+    .Branch(out)
+}
+
+/// `t` with what `over` says instead, value by value.
+pub fn Tree.under(move t: Tree, move over: Tree) -> Tree {
+    match move over {
+        .Leaf(text) => .Leaf(text),
+        .Branch(news) => {
+            let olds: Vec<(str, Tree)> = match move t { .Branch(all) => all, .Leaf(_) => [] }
+            for (name, news_of_it) in move news {
+                let at = 0u64
+                while at < olds.len() && olds[at].0 != name { at = at + 1 }
+                if at == olds.len() { olds.push((name, .Leaf("null"))) }
+                let old = std.mem.replace<Tree>(mut olds[at].1, .Leaf("null"))
+                olds[at].1 = (move old).under(move news_of_it)
+            }
+            .Branch(olds)
+        }
+    }
+}
+
+/// A tree with one value at the end of a path.
+pub fn Tree.at(path: [str], move leaf: Tree) -> Tree {
+    let out = move leaf
+    for i in 0..path.len() { out = .Branch([(path[path.len() - 1 - i].clone(), out)]) }
+    out
+}
+
+pub fn Tree.write(t: Tree, mut out: std.bytes.Bytes) {
+    match t {
+        .Leaf(text) => out.push_str(text),
+        .Branch(all) => {
+            out.push_byte('{')
+            for i in 0..all.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, all[i].0)
+                out.push_byte(':')
+                all[i].1.write(mut out)
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+pub fn Tree.text(t: Tree) -> str {
+    let out = std.bytes.Bytes.new()
+    t.write(mut out)
+    out.into_str_lossy()
+}
+
+/// A text as a value.
+pub fn quoted(text: str) -> Tree {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    .Leaf(out.into_str_lossy())
+}
+
+/// Reads YAML.
+pub fn Tree.of_yaml(text: str) -> Tree fails { yaml.Error } {
+    let doc = yaml.parse(text)?
+    let root = doc.root_id() ?? { return Tree.none() }
+    yaml_tree(doc, root)
+}
+
+priv fn yaml_tree(doc: yaml.Doc, node: yaml.NodeId) -> Tree {
+    let id = doc.resolve(node) ?? node
+    let inside: Vec<yaml.NodeId> = []
+    let next = doc.first_child(id)
+    while next is .Some(child) {
+        inside.push(child)
+        next = doc.next_child(id, child)
+    }
+    match doc.kind(id) {
+        .Map => .Branch([(doc.as_str(inside[i * 2]) ?? "", yaml_tree(doc, inside[i * 2 + 1])) for i in 0..inside.len() / 2]),
+        .Seq => {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('[')
+            for i in 0..inside.len() {
+                if i > 0 { out.push_byte(',') }
+                yaml_tree(doc, inside[i]).write(mut out)
+            }
+            out.push_byte(']')
+            .Leaf(out.into_str_lossy())
+        }
+        .Doc => if inside.len() > 0 { yaml_tree(doc, inside[0]) } else { Tree.none() },
+        // Numbers stay texts: only the one who asks knows whether a number is wanted.
+        _ => if doc.is_null(id) { .Leaf("null") } else { quoted(doc.as_str(id) ?? "") },
+    }
+}

@@ -1,5 +1,33 @@
+/// The server program.
 namespace blooddb
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("blooddb 0.1.0\n")?
+/// The value that follows an option like `--config-path`.
+priv fn option(name: str) -> Option<str> needs { std.sys.Env } {
+    let i = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        if arg == name { return std.sys.Env.arg(i + 1) }
+        if std.text.starts_with(arg, "$name=") { return try std.text.strip_prefix(arg, "$name=") }
+        i = i + 1
+    }
+    .None
+}
+
+/// How big a head and a body may be, and how long clients may take.
+priv fn http_config(s: blooddb.settings.Service) -> http.Config {
+    http.Config { max_body: s.max_request_size_mb * 1024 * 1024 }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError, CantStart } {
+    provide { std.os.Libc, blooddb.disk.Pages } { run()? }
+}
+
+priv fn run() needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError, CantStart } {
+    let loaded = try { blooddb.settings.load(option("--config-path"))? } catch { blooddb.settings.Unusable { why } => fail CantStart { why } }
+    let s = loaded.settings
+    let processors = std.os.cpu_count()
+    let address = std.sys.SocketAddr.parse_ip(s.service.host, s.service.http_port) ?? { fail CantStart { why: "`service.host` isn't an address: ${s.service.host}" } }
+    std.sys.Stdio.write_out("blooddb 0.1.0, HTTP on ${address.text()}\n")?
+    let server = blooddb.rest.Server { store: blooddb.store.Store.new(s.storage), processors }
+    let workers = s.service.max_workers ?? 0
+    serve(move server, address, http_config(s.service), if workers > 0 { workers } else { processors * 2 })?
 }

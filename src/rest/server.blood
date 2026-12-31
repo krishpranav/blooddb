@@ -1,0 +1,101 @@
+/// Finds out what a request wants and who takes care of it.
+namespace blooddb.rest
+
+/// What all requests share.
+pub struct Server {
+    pub store: blooddb.store.Store,
+    pub processors: u64,
+}
+
+pub fn Server.close(move s: Server) { let Server { store, .. } = move s; store.close() }
+
+/// An answer in the making.
+pub struct Reply {
+    pub body: std.bytes.Bytes,
+    pub content_type: str = JSON,
+    /// Whether the body is a result that still needs the usual words around it.
+    pub is_wrapped: bool = true,
+}
+
+/// How the body of a wrapped answer starts.
+priv const START: str = "{\"result\":"
+priv const USUAL_ROOM: u64 = 4096
+
+pub fn Reply.new() -> Reply {
+    let body = std.bytes.Bytes.with_capacity(USUAL_ROOM)
+    body.push_str(START)
+    Reply { body }
+}
+
+/// Drops the wrapping, for the few answers that don't have it.
+pub fn Reply.unwrapped(mut r: Reply, content_type: str) {
+    r.body.truncate(0)
+    r.content_type = content_type.clone()
+    r.is_wrapped = false
+}
+
+pub fn Reply.result<T: blooddb.json.Write>(mut r: Reply, x: T) { blooddb.json.write(mut r.body, x) }
+
+/// The value of a header.
+priv fn header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let at: Option<std.bytes.Span> = try http.header(rx, head, name)
+    let span = at?
+    let text: Option<str> = try std.bytes.to_str(rx[span.off.to_u64()..][..span.len.to_u64()])
+    text
+}
+
+priv fn request_of(req: http.WireRequest, rx: [u8]) -> Request {
+    Request {
+        method: req.head.method,
+        path: parts_of(http.path(rx, req.head)),
+        query: http.query_text(rx, req.head),
+        body: rx[req.body.off.to_u64()..][..req.body.len.to_u64()],
+    }
+}
+
+/// Answers the requests of all clients.
+pub layer Answers(server: std.sync.Shared<Server>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } {
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.serve(req, rx, date, close, mut tx) })
+    }
+}
+
+pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } {
+    let from = std.sys.Clock.now()
+    let w = Wish { date, close, origin: header(rx, req.head, "origin") }
+    let reply = Reply.new()
+    let done = try s.answer(request_of(req, rx), mut reply)
+    match done {
+        .Err(why) => send_refusal(mut tx, why, from, w),
+        .Ok(_) => {
+            if reply.is_wrapped { finish(mut reply.body, from) }
+            send(mut tx, 200, reply.content_type, reply.body.view_of(), w)
+        }
+    }
+}
+
+/// Fails unless the request has the one method that is allowed here.
+pub fn Request.only(r: Request, m: http.Method) fails { Refusal } {
+    if r.method != m { fail Refusal.WrongMethod { allowed: http.method_name(m) } }
+}
+
+pub fn failed(move f: blooddb.store.Failure) -> Refusal { .Failed(f) }
+
+pub fn Server.answer(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } fails { Refusal } {
+    if r.path.len() == 0 { r.only(.Get)?; s.version(mut reply); return }
+    let first = r.path[0]
+    if first == "collections" {
+        if r.path.len() > 1 { return s.collection(r, mut reply)? }
+        r.only(.Get)?
+        s.list_collections(mut reply)
+        return
+    }
+    if r.path.len() == 1 && s.service(first, r, mut reply)? { return }
+    if r.path.len() == 1 && first == "aliases" {
+        r.only(.Get)?
+        reply.result(blooddb.api.CollectionsAliasesResponse { aliases: s.store.aliases() })
+        return
+    }
+    fail .NoPath
+}

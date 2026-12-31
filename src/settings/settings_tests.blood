@@ -1,0 +1,43 @@
+namespace blooddb.settings
+
+test "the environment wins over files, and files over the usual settings" {
+    let usual = Tree.of_json(USUAL)?
+    let file = Tree.of_yaml("""
+        service:
+          http_port: 7000
+          api_key: 12345
+        storage:
+          optimizers:
+            indexing_threshold_kb: 5
+          collection:
+            vectors: {on_disk: yes}
+        """)?
+    let vars = Tree.of_vars([("QDRANT__SERVICE__HTTP_PORT", "7001"), ("QDRANT__STORAGE__ON_DISK_PAYLOAD", "off"), ("OTHER", "1"), ("QDRANT__SERVICE__GRPC_PORT", "null")])
+    let got = settings_of(usual.clone().under(file.clone()).under(Tree.of_vars([("QDRANT__SERVICE__HTTP_PORT", "7001"), ("QDRANT__STORAGE__ON_DISK_PAYLOAD", "off"), ("OTHER", "1")])))?
+    assert got.service.http_port == 7001 && got.service.api_key == .Some("12345") && got.service.grpc_port == .Some(6334)
+    assert !got.storage.on_disk_payload && got.storage.optimizers.indexing_threshold == .Some(5) && got.storage.optimizers.flush_interval_sec == 5
+    assert (got.storage.collection ?? blooddb.store.CollectionDefaults { }).vectors == .Some(blooddb.store.VectorDefaults { on_disk: .Some(true) })
+    // A port that isn't a number is refused.
+    assert (try settings_of(usual.under(vars))) is .Err(_)
+}
+
+test "the usual settings are those of a new storage" {
+    let got = settings_of(Tree.of_json(USUAL)?)?
+    assert got.storage == blooddb.store.Storage { collection: .Some(blooddb.store.CollectionDefaults { vectors: .Some(blooddb.store.VectorDefaults { }) }) }
+    assert got.service.host == "0.0.0.0" && got.service.http_port == 6333 && got.service.max_request_size_mb == 32
+}
+
+test "settings files are found by their names without an ending" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let path = "${folder.path()}/mine"
+        std.sys.Fs.write_atomic("$path.yaml", "service: {http_port: 7002}\nlog_level: DEBUG\n")?
+        let got = provide { std.sys.Env.Empty } { load(.Some(path.clone()))? }
+        assert got.settings.service.http_port == 7002 && got.settings.log_level == .Some("DEBUG")
+        assert got.remarks == [Remark { is_error: false, text: "Config file not found: config/config" }, Remark { is_error: false, text: "Config file not found: config/development" }].to_vec()
+        let without = provide { std.sys.Env.Empty } { load(.Some("$path-not"))? }
+        assert without.remarks[0] == Remark { is_error: true, text: "Config file via --config-path is not found: $path-not" }
+        assert without.settings.service.http_port == 6333
+    }
+}
