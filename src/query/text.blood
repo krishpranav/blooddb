@@ -1,0 +1,148 @@
+/// Ranking points by the words of a text (BM25).
+namespace blooddb.query
+
+/// A text to rank points by.
+pub struct Words {
+    /// The payload field with the texts, which must have an index that ranks.
+    pub field: blooddb.api.Path,
+    pub text: str,
+    /// How much a word that comes again still adds.
+    pub k: f32,
+    /// How much long texts are put at a disadvantage, from 0 to 1.
+    pub b: f32,
+}
+
+/// What [[Words]] has if nobody says otherwise.
+pub const USUAL_WORDS_K: f32 = 1.2
+pub const USUAL_WORDS_B: f32 = 0.75
+
+/// A text that has at least one of the words.
+priv struct Holder {
+    row: u32,
+    len: u32,
+    /// How often it has each word.
+    counts: Vec<u32>,
+}
+
+/// What the texts of a shard are like, or those that a filter lets through.
+priv struct Statistics { texts: u64, tokens: u64, holders: Vec<u64> }
+
+/// The length that Qdrant keeps for a text: the 13 highest bits of it, and at most 15 more.
+priv fn kept_length(len: u32) -> u32 {
+    if len < 4096 { return len }
+    if len >= 134_217_728 { return 134_201_344 }
+    let extra = 19 - len.leading_zeros()
+    (len >> extra) << extra
+}
+
+/// Goes through the texts of a payload. A field with entries has a text in each object of its list,
+/// any other field has one text at most: all its strings together.
+priv fn each_text(src: [u8], field: blooddb.field.FieldSpec, f: |blooddb.payload.Span| -> ()) {
+    if src.len() == 0 { return }
+    let list = field.list ?? { f(blooddb.payload.Span { from: 0, to: src.len().to_u32() }); return }
+    let _ = blooddb.payload.any_at(src, 0, blooddb.payload.Route.of(list).stops, |x: blooddb.payload.Span| -> bool { f(x); false })
+}
+
+/// The texts of a part that have any of the words. Adds all texts whose rows are in `corpus` to the
+/// statistics.
+priv fn holders_of(t: blooddb.segment.Table, field: blooddb.field.FieldSpec, words: [str], corpus: [u32], mut all: Statistics) -> Vec<Holder> {
+    let out: Vec<Holder> = []
+    let splitter = match field.kind { .Text { splitter, .. } => splitter.clone(), _ => blooddb.text.Tokenizer.plain() }
+    let route = blooddb.payload.Route.of(field.inner_path())
+    let at = 0u64
+    for row in 0..t.count().to_u32() {
+        while at < corpus.len() && corpus[at] < row { at = at + 1 }
+        if !t.is_visible(row) { continue }
+        let counts_here = at < corpus.len() && corpus[at] == row
+        let src = t.payload(row)
+        each_text(src, field, |entry: blooddb.payload.Span| -> () {
+            let counts = std.Vec.filled<u32>(words.len(), 0)
+            let len = 0u32
+            let _ = blooddb.payload.any_item_at(src, entry.from.to_u64(), route.stops, |x: blooddb.payload.Span| -> bool {
+                if blooddb.field.text_of(x.of(src)) is .Some(text) {
+                    splitter.each(.Document, std.bytes.of_str(text), |token: [u8], _apart: bool| -> () {
+                        len = len + 1
+                        for k in 0..words.len() { if std.bytes.of_str(words[k]) == token { counts[k] = counts[k] + 1 } }
+                    })
+                }
+                false
+            })
+            if len == 0 { return }
+            if counts_here {
+                all.texts = all.texts + 1
+                all.tokens = all.tokens + kept_length(len).to_u64()
+                for k in 0..words.len() { if counts[k] > 0 { all.holders[k] = all.holders[k] + 1 } }
+            }
+            if counts.any(|c: u32| -> bool { c > 0 }) { out.push(Holder { row, len: kept_length(len), counts: counts.clone() }) }
+        })
+    }
+    out
+}
+
+/// The score of a text. `order` tells in which order the words are added up.
+priv fn Words.score(w: Words, h: Holder, rarities: [f32], order: [u64], usual_len: Option<f32>) -> f32 {
+    let norm = w.k
+    if usual_len is .Some(usual) && w.b > 0.0 { norm = w.k * (1.0f32 - w.b + w.b * h.len.to_f32() / usual) }
+    let score = 0.0f32
+    for i in order {
+        let count = h.counts[i].to_f32()
+        if count > 0.0 { score = score + rarities[i] * count * (w.k + 1.0f32) / (count + norm) }
+    }
+    score
+}
+
+/// The best points of the shard for some words, sorted. How rare a word is, is counted in the whole
+/// shard, or only among the points that `corpus` lets through.
+pub fn OneShard.by_words(s: OneShard, w: Words, corpus: Option<blooddb.api.Filter>, scope: Scope, limit: u64, threshold: Option<f32>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let field = s.o.schema.fields[s.o.schema.field(w.field) ?? { return out }]
+    let words = match field.kind { .Text { splitter, .. } => splitter.tokens(.Ranking, w.text), _ => return out }
+    words.sort()
+    words.dedup()
+    if words.len() == 0 || limit == 0 { return out }
+    let counted = passing(corpus, s.o.schema)
+    let all = Statistics { texts: 0, tokens: 0, holders: std.Vec.filled<u64>(words.len(), 0) }
+    let found = [holders_of(s.o.parts[i].table, field, words, counted.rows(s.o, i), mut all) for i in s.from..s.to]
+    let rarities = [std.f32.max(rarity(all.texts, n), 0.0) for n in all.holders]
+    let order = [k for k in 0..words.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { compare_floats(rarities[a].to_f64(), rarities[b].to_f64()).then(a.cmp(b)) })
+    let usual_len: Option<f32> = if all.texts > 0 { .Some(all.tokens.to_f32() / all.texts.to_f32()) } else { .None }
+    for i in s.from..s.to {
+        let t = s.o.parts[i].table
+        let rows = scope.rows(s.o, i)
+        let at = 0u64
+        for h in found[i - s.from] {
+            while at < rows.len() && rows[at] < h.row { at = at + 1 }
+            if at == rows.len() { break }
+            if rows[at] != h.row { continue }
+            let score = w.score(h, rarities, order, usual_len)
+            // The best of a point's texts counts.
+            if out.len() > 0 && out[out.len() - 1].spot == (blooddb.shard.Spot { part: i.to_u32(), row: h.row }) {
+                out[out.len() - 1].score = std.f32.max(out[out.len() - 1].score, score)
+                continue
+            }
+            out.push(Hit { spot: blooddb.shard.Spot { part: i.to_u32(), row: h.row }, id: t.id(h.row), version: t.version(h.row), score })
+        }
+    }
+    best_hits(move out, .Highest, limit, threshold)
+}
+
+test "long texts keep only the highest bits of their length" {
+    for pair in [(0u32, 0u32), (4095, 4095), (4096, 4096), (8191, 8191), (8193, 8192), (8194, 8194), (100_001, 100_000), (134_217_727, 134_201_344), (4_000_000_000, 134_201_344)] {
+        let (len, kept) = pair
+        assert kept_length(len) == kept
+    }
+}
+
+/// What a text of `len` words gets that has the word `n` times, if texts usually have 10 words.
+priv fn score_of(n: u32, len: u32) -> f32 {
+    let w = Words { field: blooddb.api.Path.key("t"), text: "", k: USUAL_WORDS_K, b: USUAL_WORDS_B }
+    w.score(Holder { row: 0, len, counts: [n, 0] }, [1.0, 9.0], [0, 1], .Some(10.0))
+}
+
+test "a word counts less the more often it comes, and in long texts" {
+    assert (score_of(1, 10) - 1.0).abs() < 0.000001
+    assert (score_of(2, 10) - 1.375).abs() < 0.000001
+    assert score_of(1, 20) < score_of(1, 10) && score_of(1, 5) > score_of(1, 10)
+    assert score_of(0, 10) == 0.0
+}

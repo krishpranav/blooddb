@@ -5,9 +5,43 @@ namespace blooddb.rest
 pub struct Server {
     pub store: blooddb.store.Store,
     pub processors: u64,
+    priv routes: Routes,
+    /// The number that tells this server from others in a cluster.
+    priv peer: u64,
+    priv logger: std.sync.Mutex<blooddb.api.LoggerConfig>,
+    priv quotas: blooddb.machine.Quotas,
 }
 
-pub fn Server.close(move s: Server) { let Server { store, .. } = move s; store.close() }
+/// The largest number that a server can have: JavaScript can't count further.
+priv const MOST_PEER: u64 = 9_007_199_254_740_991
+
+/// What decides how the server works.
+pub struct Setup {
+    pub storage: blooddb.store.Storage = blooddb.store.Storage { },
+    pub logger: blooddb.api.LoggerConfig = blooddb.api.LoggerConfig { },
+    pub processors: u64,
+}
+
+pub fn Server.new(setup: Setup) -> Server needs { std.sys.Random } {
+    Server {
+        store: blooddb.store.Store.new(setup.storage),
+        processors: setup.processors,
+        routes: Routes.new(),
+        peer: 1 + (std.rand.below(MOST_PEER) ?? 0),
+        logger: std.sync.Mutex.new<blooddb.api.LoggerConfig>(setup.logger.clone()),
+        quotas: blooddb.machine.Quotas.new(setup.storage.storage_path, setup.storage.quotas),
+    }
+}
+
+/// Does what has to be done every now and then.
+pub fn Server.tend(s: Server) { s.quotas.look() }
+
+pub fn Server.close(move s: Server) {
+    let Server { store, logger, quotas, .. } = move s
+    store.close()
+    let _ = std.sync.Mutex.into_inner<blooddb.api.LoggerConfig>(move logger)
+    quotas.close()
+}
 
 /// An answer in the making.
 pub struct Reply {
@@ -15,6 +49,8 @@ pub struct Reply {
     pub content_type: str = JSON,
     /// Whether the body is a result that still needs the usual words around it.
     pub is_wrapped: bool = true,
+    /// Whether there is no result yet: the work goes on after the answer.
+    priv is_accepted: bool = false,
 }
 
 /// How the body of a wrapped answer starts.
@@ -34,6 +70,9 @@ pub fn Reply.unwrapped(mut r: Reply, content_type: str) {
     r.is_wrapped = false
 }
 
+/// Answers that the work will be done, without a result.
+pub fn Reply.accepted(mut r: Reply) { r.is_accepted = true }
+
 pub fn Reply.result<T: blooddb.json.Write>(mut r: Reply, x: T) { blooddb.json.write(mut r.body, x) }
 
 /// The value of a header.
@@ -50,18 +89,25 @@ priv fn request_of(req: http.WireRequest, rx: [u8]) -> Request {
         path: parts_of(http.path(rx, req.head)),
         query: http.query_text(rx, req.head),
         body: rx[req.body.off.to_u64()..][..req.body.len.to_u64()],
+        is_json: is_json(header(rx, req.head, "content-type") ?? ""),
     }
 }
 
+/// Whether a content type is JSON, or something that is written in it.
+priv fn is_json(kind: str) -> bool {
+    let name = std.text.ascii_lower_str(std.text.trim(std.text.split(kind, ";")[0]))
+    std.text.ends_with(name, "/json") || std.text.ends_with(name, "+json")
+}
+
 /// Answers the requests of all clients.
-pub layer Answers(server: std.sync.Shared<Server>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } {
+pub layer Answers(server: std.sync.Shared<Server>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
     fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.serve(req, rx, date, close, mut tx) })
     }
 }
 
-pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } {
+pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
     let from = std.sys.Clock.now()
     let w = Wish { date, close, origin: header(rx, req.head, "origin") }
     let reply = Reply.new()
@@ -69,33 +115,23 @@ pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], clos
     match done {
         .Err(why) => send_refusal(mut tx, why, from, w),
         .Ok(_) => {
+            if reply.is_accepted { send(mut tx, 202, JSON, accepted(from).view_of(), w); return }
             if reply.is_wrapped { finish(mut reply.body, from) }
             send(mut tx, 200, reply.content_type, reply.body.view_of(), w)
         }
     }
 }
 
-/// Fails unless the request has the one method that is allowed here.
-pub fn Request.only(r: Request, m: http.Method) fails { Refusal } {
-    if r.method != m { fail Refusal.WrongMethod { allowed: http.method_name(m) } }
-}
-
 pub fn failed(move f: blooddb.store.Failure) -> Refusal { .Failed(f) }
 
-pub fn Server.answer(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } fails { Refusal } {
-    if r.path.len() == 0 { r.only(.Get)?; s.version(mut reply); return }
-    let first = r.path[0]
-    if first == "collections" {
-        if r.path.len() > 1 { return s.collection(r, mut reply)? }
-        r.only(.Get)?
-        s.list_collections(mut reply)
-        return
+pub fn Server.answer(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } fails { Refusal } {
+    match s.routes.find(r.method, r.path)? {
+        .Search(t) => s.about_search(t, r, mut reply)?,
+        .Point(t) => s.about_points(t, r, mut reply)?,
+        .Collection(t) => s.about_collection(t, r, mut reply)?,
+        .Service(t) => s.about_service(t, r, mut reply)?,
+        .Cluster(t) => s.about_cluster(t, r, mut reply)?,
+        .Shard(t) => s.about_shard(t, r, mut reply)?,
+        .Snapshot(t) => s.about_snapshots(t, r, mut reply)?,
     }
-    if r.path.len() == 1 && s.service(first, r, mut reply)? { return }
-    if r.path.len() == 1 && first == "aliases" {
-        r.only(.Get)?
-        reply.result(blooddb.api.CollectionsAliasesResponse { aliases: s.store.aliases() })
-        return
-    }
-    fail .NoPath
 }

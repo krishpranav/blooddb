@@ -1,0 +1,94 @@
+/// Choosing points that are near to a query but not to each other.
+namespace blooddb.query
+
+/// The vector of a candidate, as 32-bit floats whatever is stored.
+priv struct Candidate {
+    hit: Hit,
+    vector: blooddb.segment.NewVector,
+    /// The same as a query would have it.
+    asked: blooddb.segment.NewVector,
+    relevance: f32,
+    /// How near it is to the nearest of those that were chosen already.
+    nearest: f32,
+}
+
+/// Changes all rows of a vector to 32-bit floats, scaled to length 1 if `is_scaled`.
+priv fn as_floats(v: blooddb.segment.NewVector, dim: u64, number: blooddb.math.Number, is_scaled: bool) -> blooddb.segment.NewVector {
+    let size = dim * number.size()
+    let row = std.Vec.filled<f32>(dim, 0.0)
+    let values = Vec.with_capacity_u8(v.values.len() / number.size() * 4)
+    for i in 0..v.values.len() / size {
+        blooddb.math.decode(v.values.view_of()[i * size..(i + 1) * size], number, mut row)
+        if is_scaled { blooddb.math.normalize(mut row) }
+        blooddb.math.encode(row, .F32, mut values)
+    }
+    blooddb.segment.NewVector { number: v.number, values, dims: [] }
+}
+
+priv fn candidate(h: Hit, v: blooddb.segment.NewVector, form: blooddb.segment.Form) -> Candidate {
+    match form {
+        .Sparse { .. } => Candidate { hit: h.clone(), vector: v.clone(), asked: v.clone(), relevance: 0.0, nearest: std.f32.NEG_INFINITY },
+        .Dense { dim, metric, number, .. } => Candidate {
+            hit: h.clone(),
+            vector: as_floats(v, dim, number, false),
+            asked: as_floats(v, dim, number, metric == .Cosine),
+            relevance: 0.0,
+            nearest: std.f32.NEG_INFINITY,
+        },
+    }
+}
+
+/// How near a point is to what a query, or another point as a query, asks for.
+priv fn nearness(form: blooddb.segment.Form, asked: blooddb.segment.NewVector, v: blooddb.segment.NewVector, mut room: Room) -> f32 {
+    match form {
+        .Sparse { .. } => sparse_product(v.dims, v.values, asked.dims, asked.values) ?? 0.0,
+        .Dense { dim, metric, is_multi, .. } => {
+            if !is_multi { return blooddb.math.score(metric, .F32, asked.values, v.values) }
+            let rows = blooddb.math.Rows { bytes: v.values, dim, number: .F32 }
+            rows_to_rows(metric, asked.values, rows, 0, v.values.len() / rows.stride(), mut room)
+        }
+    }
+}
+
+/// Each point once, if it has such a vector.
+priv fn candidates(o: blooddb.shard.Opened, hits: [Hit], spec: blooddb.segment.VectorSpec) -> Vec<Candidate> {
+    let out: Vec<Candidate> = Vec.with_capacity<Candidate>(hits.len())
+    let seen: std.Set<blooddb.api.PointId> = std.Set.new<blooddb.api.PointId>()
+    for h in hits {
+        if !seen.insert(h.id) { continue }
+        let v = o.parts[h.spot.part.to_u64()].table.vectors(spec) ?? { continue }
+        if v.of(h.spot.row) is .Some(x) { out.push(candidate(h, x, spec.form)) }
+    }
+    out
+}
+
+/// The place of the best one, the last one among equals.
+priv fn best_place(left: [u64], all: [Candidate], value: Candidate -> f32) -> u64 {
+    let best = 0u64
+    for i in 1..left.len() { if !(value(all[left[i]]) < value(all[left[best]])) { best = i } }
+    best
+}
+
+/// Chooses up to `limit` points, one after the other: each time the one that is nearest to the
+/// query, minus how near it is to those that were chosen before. With a `lambda` of 1 only the query
+/// counts, with 0 only the others. `query`: what's asked for, as 32-bit floats.
+pub fn choose_diverse(o: blooddb.shard.Opened, hits: [Hit], spec: blooddb.segment.VectorSpec, query: blooddb.segment.NewVector, lambda: f32, limit: u64) -> Vec<Hit> {
+    let all = candidates(o, hits, spec)
+    if all.len() < 2 { return [c.hit.clone() for c in all] }
+    let room = Room.new()
+    for i in 0..all.len() { all[i].relevance = nearness(spec.form, query, all[i].vector, mut room) }
+    let left: Vec<u64> = [i for i in 0..all.len()]
+    let out: Vec<Hit> = []
+    while out.len() < limit && left.len() > 0 {
+        let is_first = out.len() == 0
+        let place = best_place(left, all, |c: Candidate| -> f32 { if is_first { c.relevance } else { lambda * c.relevance - (1.0f32 - lambda) * c.nearest } })
+        let chosen = left[place]
+        let _: Option<u64> = try left.swap_remove(place)
+        out.push(all[chosen].hit.clone())
+        for i in left {
+            let near = nearness(spec.form, all[i].asked, all[chosen].vector, mut room)
+            if near > all[i].nearest { all[i].nearest = near }
+        }
+    }
+    out
+}

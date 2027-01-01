@@ -1,0 +1,61 @@
+/// What's wrong with a text that isn't a date.
+namespace blooddb.api
+
+priv struct NoDate { why: str }
+
+priv const OUT_OF_RANGE: str = "input is out of range"
+
+priv fn number_or_trouble(text: str, mut at: u64, most: u64) -> u64 fails { NoDate } {
+    if at >= text.len() { fail NoDate { why: "premature end of input" } }
+    let first = byte_at(text, at)
+    if first < '0' || first > '9' { fail NoDate { why: "input contains invalid characters" } }
+    take_digits(text, mut at, most) ?? { fail NoDate { why: OUT_OF_RANGE } }
+}
+
+priv fn year_or_trouble(text: str, mut at: u64) fails { NoDate } {
+    skip_spaces(text, mut at)
+    let first = byte_at(text, at)
+    if first != '-' && first != '+' { let _ = number_or_trouble(text, mut at, 4)?; return }
+    at += 1
+    let year = number_or_trouble(text, mut at, std.u64.MAX)?
+    if year > (if first == '-' { 2147483648 } else { 2147483647 }) { fail NoDate { why: OUT_OF_RANGE } }
+}
+
+/// A month or a day, with the dash before it.
+priv fn part_or_trouble(text: str, mut at: u64, most: u64) fails { NoDate } {
+    if at >= text.len() { fail NoDate { why: "premature end of input" } }
+    if byte_at(text, at) != '-' { fail NoDate { why: "input contains invalid characters" } }
+    at += 1
+    skip_spaces(text, mut at)
+    let n = number_or_trouble(text, mut at, 2)?
+    if n < 1 || n > most { fail NoDate { why: OUT_OF_RANGE } }
+}
+
+priv fn all_trouble(text: str) fails { NoDate } {
+    let at = 0u64
+    year_or_trouble(text, mut at)?
+    part_or_trouble(text, mut at, 12)?
+    part_or_trouble(text, mut at, 31)?
+    if at < text.len() { fail NoDate { why: "trailing input" } }
+}
+
+/// Why [[Moment.parse]] refuses a text, in the words that Rust's `chrono` has for its last try: a
+/// year, a month and a day.
+pub fn date_trouble(text: str) -> str {
+    match try all_trouble(text) {
+        // There is no such day in that month.
+        .Ok(_) => OUT_OF_RANGE,
+        .Err(e) => e.why.clone(),
+    }
+}
+
+test "a wrong date is explained like chrono does it" {
+    assert date_trouble("") == "premature end of input"
+    assert date_trouble("x") == "input contains invalid characters"
+    assert date_trouble("2024") == "premature end of input"
+    assert date_trouble("20245-01-01") == "input contains invalid characters"
+    assert date_trouble("2024-13-01") == "input is out of range"
+    assert date_trouble("2024-02-30") == "input is out of range"
+    assert date_trouble("2024-02-03x") == "trailing input"
+    assert date_trouble("+99999999999-02-03") == "input is out of range"
+}

@@ -1,0 +1,96 @@
+/// Making one vector of several examples.
+namespace blooddb.query
+
+/// The mean of some dense vectors. Shorter ones have nothing to add at the end.
+priv fn mean_of(rows: [Vec<f32>]) -> Vec<f32> {
+    let sum: Vec<f32> = []
+    for row in rows {
+        for i in 0..row.len() { if i < sum.len() { sum[i] = sum[i] + row[i] } else { sum.push(row[i]) } }
+    }
+    let count = rows.len().to_f32()
+    [x / count for x in sum]
+}
+
+/// A sparse vector, by its dimensions.
+priv fn sorted_sparse(v: blooddb.api.SparseVector) -> blooddb.api.SparseVector {
+    let order: Vec<u64> = [i for i in 0..v.indices.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { v.indices[a].cmp(v.indices[b]) })
+    blooddb.api.SparseVector { indices: [v.indices[i] for i in order], values: [v.values[i] for i in order] }
+}
+
+/// Two sorted sparse vectors in one. `f` gets 0 for what one of them doesn't have.
+priv fn combined(a: blooddb.api.SparseVector, b: blooddb.api.SparseVector, f: |f32, f32| -> f32) -> blooddb.api.SparseVector {
+    let (indices, values): (Vec<u32>, Vec<f32>) = ([], [])
+    let (i, k) = (0u64, 0u64)
+    while i < a.indices.len() || k < b.indices.len() {
+        let has_a = i < a.indices.len() && (k == b.indices.len() || a.indices[i] <= b.indices[k])
+        let has_b = k < b.indices.len() && (i == a.indices.len() || b.indices[k] <= a.indices[i])
+        indices.push(if has_a { a.indices[i] } else { b.indices[k] })
+        values.push(f(if has_a { a.values[i] } else { 0.0 }, if has_b { b.values[k] } else { 0.0 }))
+        if has_a { i = i + 1 }
+        if has_b { k = k + 1 }
+    }
+    blooddb.api.SparseVector { indices, values }
+}
+
+/// The average of examples of one kind. Of lists of vectors, all vectors together.
+priv fn average(examples: [blooddb.api.Vector]) -> blooddb.api.Vector fails { blooddb.store.Failure } {
+    let (dense, sparse, rows): (Vec<Vec<f32>>, Vec<blooddb.api.SparseVector>, Vec<Vec<f32>>) = ([], [], [])
+    let lists = 0u64
+    for v in examples {
+        match v {
+            .Dense(x) => dense.push(x.clone()),
+            .Sparse(x) => sparse.push(sorted_sparse(x)),
+            .MultiDense(x) => { rows.append_cloned(x); lists = lists + 1 }
+            .Document(_) | .Image(_) | .Object(_) => fail blooddb.store.no_model(),
+        }
+    }
+    let kinds = (if dense.len() > 0 { 1u64 } else { 0 }) + (if sparse.len() > 0 { 1u64 } else { 0 }) + (if lists > 0 { 1u64 } else { 0 })
+    if kinds == 0 { fail invalid("Positive vectors should not be empty with `average` strategy") }
+    if kinds > 1 { fail invalid("Can't average vectors with different types") }
+    if dense.len() > 0 { return .Dense(mean_of(dense)) }
+    if lists > 0 { return .MultiDense(rows) }
+    let sum = blooddb.api.SparseVector { indices: [], values: [] }
+    for v in sparse { sum = combined(v, sum, |x: f32, y: f32| -> f32 { x + y }) }
+    let count = sparse.len().to_f32()
+    .Sparse(blooddb.api.SparseVector { indices: sum.indices.clone(), values: [x / count for x in sum.values] })
+}
+
+/// One vector that is near to the wanted examples and far from the others.
+pub fn vector_between(wanted: [blooddb.api.Vector], unwanted: [blooddb.api.Vector]) -> blooddb.api.Vector fails { blooddb.store.Failure } {
+    let near = average(wanted)?
+    if unwanted.len() == 0 { return near }
+    let far = average(unwanted)?
+    match (near, far) {
+        (.Dense(a), .Dense(b)) => {
+            if a.len() != b.len() { fail blooddb.store.bad_input("Vector dimension error: expected dim: ${a.len()}, got ${b.len()}") }
+            .Dense([a[i] + a[i] - b[i] for i in 0..a.len()])
+        }
+        (.Sparse(a), .Sparse(b)) => .Sparse(combined(a, b, |x: f32, y: f32| -> f32 { x + x - y })),
+        (.MultiDense(a), .MultiDense(b)) => {
+            let rows = a.clone()
+            for row in b { rows.push([-x for x in row]) }
+            .MultiDense(rows)
+        }
+        _ => fail invalid("Positive and negative vectors should be of the same type, either all dense or all sparse or all multi"),
+    }
+}
+
+priv fn sparse_from(indices: [u32], values: [f32]) -> blooddb.api.Vector { .Sparse(blooddb.api.SparseVector { indices: indices.to_vec(), values: values.to_vec() }) }
+
+test "a vector between examples is twice the mean of the wanted ones minus that of the others" {
+    let v = vector_between([.Dense([1.0, 2.0]), .Dense([3.0, 4.0])], [.Dense([1.0, 1.0])])?
+    assert v == .Dense([3.0, 5.0])
+    assert vector_between([.Dense([1.0, 2.0])], [])? == .Dense([1.0, 2.0])
+    let s = vector_between([sparse_from([5, 1], [2.0, 4.0]), sparse_from([2], [6.0])], [sparse_from([1, 9], [1.0, 1.0])])?
+    assert s == sparse_from([1, 2, 5, 9], [3.0, 6.0, 2.0, -1.0])
+    let m = vector_between([.MultiDense([[1.0], [2.0]])], [.MultiDense([[3.0]])])?
+    assert m == .MultiDense([[1.0], [2.0], [-3.0]])
+}
+
+test "examples of different kinds have no average" {
+    assert (try vector_between([], [])) == .Err(invalid("Positive vectors should not be empty with `average` strategy"))
+    assert (try vector_between([.Dense([1.0]), sparse_from([1], [1.0])], [])) == .Err(invalid("Can't average vectors with different types"))
+    assert (try vector_between([.Dense([1.0])], [sparse_from([1], [1.0])])) == .Err(invalid("Positive and negative vectors should be of the same type, either all dense or all sparse or all multi"))
+    assert (try vector_between([.Dense([1.0])], [.Dense([1.0, 2.0])])) == .Err(blooddb.store.bad_input("Vector dimension error: expected dim: 1, got 2"))
+}

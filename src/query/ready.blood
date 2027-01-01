@@ -1,0 +1,132 @@
+/// Getting the vectors of a query ready to be compared with those of a shard.
+namespace blooddb.query
+
+/// What points should be like, as it was asked.
+pub struct Likeness {
+    /// The name of the vectors to compare with.
+    pub using: str,
+    pub way: Way,
+    /// In the order that [[Way]] tells.
+    pub vectors: Vec<blooddb.api.Vector>,
+}
+
+/// With so many points to look at, a sparse vector isn't compared with each of them, unless the
+/// settings of the collection say otherwise.
+priv const MANY: u64 = 5000
+
+/// One dimension of a sparse vector.
+@derive(Copy)
+priv struct Weight { dim: u32, value: f32 }
+
+priv fn weights_of(v: blooddb.segment.NewVector) -> Vec<Weight> {
+    [Weight { dim: std.bytes.load_u32_le(v.dims, at * 4), value: std.f32.from_bits(std.bytes.load_u32_le(v.values, at * 4)) } for at in 0..v.dims.len() / 4]
+}
+
+priv fn sparse_of(weights: [Weight], number: u32) -> blooddb.segment.NewVector {
+    let (dims, values) = (Vec.with_capacity_u8(weights.len() * 4), Vec.with_capacity_u8(weights.len() * 4))
+    for w in weights { dims.push_u32_le(w.dim); values.push_u32_le(w.value.to_bits()) }
+    blooddb.segment.NewVector { number, values, dims }
+}
+
+/// How much a dimension counts if `holders` of `total` vectors have it: the rarer, the more.
+priv fn rarity(total: u64, holders: u64) -> f32 {
+    let (n, h) = (total.to_f32(), holders.to_f32())
+    std.f32.ln((n - h + 0.5f32) / (h + 0.5f32) + 1.0f32)
+}
+
+/// Adds 1 for every dimension of the weights that a vector has.
+priv fn count_dims(dims: [u8], weights: [Weight], mut counts: Vec<u64>) {
+    let (i, k) = (0u64, 0u64)
+    while i < dims.len() && k < weights.len() {
+        let dim = std.bytes.load_u32_le(dims, i)
+        if dim == weights[k].dim { counts[k] = counts[k] + 1 }
+        if dim <= weights[k].dim { i = i + 4 } else { k = k + 1 }
+    }
+}
+
+/// Makes the dimensions of a query count more, the rarer they are in the shard, or only among the
+/// points that a filter lets through.
+priv fn OneShard.weigh(s: OneShard, mut weights: Vec<Weight>, spec: blooddb.segment.VectorSpec, corpus: Option<blooddb.api.Filter>) {
+    let counts = std.Vec.filled<u64>(weights.len(), 0)
+    let total = 0u64
+    let scope = passing(corpus, s.o.schema)
+    for i in s.from..s.to {
+        let v = s.o.parts[i].table.vectors(spec) ?? { continue }
+        for row in scope.rows(s.o, i) {
+            let slot = v.slot(row)
+            if slot == blooddb.segment.NOWHERE { continue }
+            let dims = v.dims_of(slot)
+            // A vector without dimensions isn't in Qdrant's index, but it is among its points.
+            if dims.len() == 0 && corpus is .None { continue }
+            total = total + 1
+            count_dims(dims, weights, mut counts)
+        }
+    }
+    for k in 0..weights.len() { weights[k].value = weights[k].value * rarity(total, counts[k]) }
+}
+
+/// Keeps the `most` dimensions that count most.
+priv fn cut(mut weights: Vec<Weight>, most: u64) {
+    if weights.len() <= most { return }
+    weights.sort_by(|a: Weight, b: Weight| -> std.Ordering { compare_floats(b.value.abs().to_f64(), a.value.abs().to_f64()).then(a.dim.cmp(b.dim)) })
+    weights.truncate(most)
+    weights.sort_by(|a: Weight, b: Weight| -> std.Ordering { a.dim.cmp(b.dim) })
+}
+
+/// Checks the vectors of a query and brings them into the form of what is stored.
+pub fn OneShard.ready(s: OneShard, l: Likeness, params: Option<blooddb.api.SearchParams>) -> Ready fails { blooddb.store.Failure } {
+    let (has_idf, many) = (false, MANY)
+    if s.config.params.sparse_vectors is .Some(all) && all.get(l.using) is .Some(x) {
+        has_idf = x.modifier is .Some(.Idf)
+        if x.index is .Some(index) { many = index.full_scan_threshold ?? MANY }
+    }
+    let wants_idf = params is .Some(p) && p.idf is .Some(_)
+    if wants_idf && !has_idf {
+        fail invalid("search param `idf` requires a sparse vector with the `idf` modifier, which vector ${blooddb.json.in_quotes(l.using)} is not")
+    }
+    let spec = s.o.schema.vectors[s.o.schema.vector(l.using) ?? { fail blooddb.store.no_vector(l.using) }]
+    let probes = stored_vectors(l, spec)?
+    if spec.form is .Sparse { .. } {
+        let corpus: Option<blooddb.api.Filter> = if params is .Some(p) && p.idf is .Some(.Corpus(x)) { .Some(x.corpus.clone()) } else { .None }
+        let most: Option<u64> = if params is .Some(p) && l.way is .Nearest { p.max_sparse_dims } else { .None }
+        for i in 0..probes.len() {
+            let weights = weights_of(probes[i])
+            if has_idf { s.weigh(mut weights, spec, corpus) }
+            if most is .Some(n) { cut(mut weights, n) }
+            probes[i] = sparse_of(weights, spec.number)
+        }
+    }
+    Ready { spec: spec.clone(), way: l.way.clone(), probes, many }
+}
+
+/// The vectors of a query as they would be stored. Feedback on examples is looked at before the
+/// target.
+priv fn stored_vectors(l: Likeness, spec: blooddb.segment.VectorSpec) -> Vec<blooddb.segment.NewVector> fails { blooddb.store.Failure } {
+    if l.way is .Feedback { .. } {
+        for i in 1..l.vectors.len() { let _ = blooddb.store.stored_query(l.vectors[i], spec)? }
+    }
+    let out: Vec<blooddb.segment.NewVector> = Vec.with_capacity<blooddb.segment.NewVector>(l.vectors.len())
+    for v in l.vectors { out.push(blooddb.store.stored_query(v, spec)?) }
+    out
+}
+
+test "rare dimensions count more" {
+    assert (rarity(10, 1) - 1.9924302f32).abs() < 0.000001
+    assert rarity(10, 10) < 0.05
+    assert rarity(0, 0) == std.f32.ln(2.0)
+}
+
+test "the dimensions with the largest values are kept, whatever their sign" {
+    let weights: Vec<Weight> = [Weight { dim: 1, value: 0.5 }, Weight { dim: 4, value: -3.0 }, Weight { dim: 6, value: 0.5 }, Weight { dim: 9, value: 2.0 }]
+    cut(mut weights, 3)
+    assert [w.dim for w in weights] == [1u32, 4, 9].to_vec()
+    cut(mut weights, 5)
+    assert weights.len() == 3
+}
+
+test "dimensions are counted in sorted lists" {
+    let v = sparse_of([Weight { dim: 2, value: 1.0 }, Weight { dim: 5, value: 1.0 }, Weight { dim: 7, value: 1.0 }], 0)
+    let counts = std.Vec.filled<u64>(3, 0)
+    count_dims(v.dims, [Weight { dim: 1, value: 1.0 }, Weight { dim: 5, value: 1.0 }, Weight { dim: 7, value: 1.0 }], mut counts)
+    assert counts == [0u64, 1, 1].to_vec()
+}

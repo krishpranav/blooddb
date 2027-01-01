@@ -1,0 +1,146 @@
+/// Formulas that make new scores out of old ones and of payloads: reading them.
+namespace blooddb.query
+
+/// How a value fades with its distance from a target.
+@derive(Copy, Eq, Show)
+pub enum Fading { Line, Bell, Curve }
+
+/// An expression that can be worked out. `field` and `Holds` are numbers of what its [[Formula]] lists.
+pub enum Term {
+    Fixed(f64),
+    /// The score that a source gave.
+    Score(u64),
+    /// A number in the payload.
+    Value { field: u64 },
+    /// 1 if a condition holds, otherwise 0.
+    Holds(u64),
+    /// The distance in meters to a place in the payload.
+    Distance { from: blooddb.api.GeoPoint, field: u64 },
+    /// A date in the payload, in seconds since 1970.
+    Date { field: u64 },
+    Product(Vec<Term>),
+    Sum(Vec<Term>),
+    Most(Vec<Term>),
+    Least(Vec<Term>),
+    Ratio { left: Term, right: Term, by_zero: Option<f64> },
+    Negative(Term),
+    Size(Term),
+    Root(Term),
+    Power { base: Term, exponent: Term },
+    Exp(Term),
+    Log10(Term),
+    Ln(Term),
+    Acosh(Term),
+    Faded { how: Fading, x: Term, target: Term, rate: f64 },
+}
+
+/// A field that a formula uses.
+pub struct Operand { pub path: blooddb.api.Path, pub route: blooddb.payload.Route, pub usual: Option<blooddb.api.Json> }
+
+pub struct Formula {
+    pub term: Term,
+    pub fields: Vec<Operand>,
+    pub conditions: Vec<blooddb.api.Condition>,
+    /// The scores of sources that don't have a point, if they aren't 0.
+    pub usual_scores: Vec<(u64, f64)>,
+}
+
+/// A query that makes no sense.
+pub fn invalid(why: str) -> blooddb.store.Failure { blooddb.store.bad_input("Validation failed: $why") }
+
+priv struct Reading { fields: Vec<Operand>, conditions: Vec<blooddb.api.Condition> }
+
+priv fn Reading.field(mut r: Reading, path: blooddb.api.Path) -> u64 {
+    let known = r.fields.find_index(|f: Operand| -> bool { f.path == path })
+    if known is .Some(i) { return i }
+    r.fields.push(Operand { path: path.clone(), route: blooddb.payload.Route.of(path), usual: .None })
+    r.fields.len() - 1
+}
+
+priv fn variable_of(name: str) -> blooddb.api.Variable fails { blooddb.store.Failure } {
+    match blooddb.api.Variable.parse(name) { .Ok(v) => v, .Err(why) => fail invalid("failed to parse variable ID $name: $why") }
+}
+
+priv fn Reading.all(mut r: Reading, list: [blooddb.api.Expression]) -> Vec<Term> fails { blooddb.store.Failure } {
+    let out: Vec<Term> = Vec.with_capacity<Term>(list.len())
+    for e in list { out.push(r.term(e)?) }
+    out
+}
+
+priv fn Reading.some(mut r: Reading, what: str, list: [blooddb.api.Expression]) -> Vec<Term> fails { blooddb.store.Failure } {
+    if list.len() == 0 { fail invalid("`$what` needs at least one operand") }
+    r.all(list)?
+}
+
+/// How fast a value fades. `scale`: the distance at which `midpoint` is left.
+priv fn rate_of(how: Fading, p: blooddb.api.DecayParamsExpression) -> f64 fails { blooddb.store.Failure } {
+    let midpoint = (p.midpoint ?? 0.5).to_f64()
+    let scale = (p.scale ?? 1.0).to_f64()
+    if how == .Line {
+        if !(midpoint >= 0.0 && midpoint <= 1.0) { fail invalid("Linear decay midpoint should be in the range [0.0, 1.0], got ${blooddb.api.plain_number(midpoint)}.") }
+    } else if midpoint <= 0.0 || midpoint >= 1.0 {
+        fail invalid("Decay midpoint should be in the range (0.0, 1.0), got ${blooddb.api.plain_number(midpoint)}.")
+    }
+    if scale <= 0.0 { fail invalid("Decay scale should be non-zero positive, got ${blooddb.api.plain_number(scale)}.") }
+    match how {
+        .Line => (1.0 - midpoint) / scale,
+        .Curve => std.f64.ln(midpoint) / scale,
+        .Bell => std.f64.ln(midpoint) / (scale * scale),
+    }
+}
+
+priv fn Reading.faded(mut r: Reading, how: Fading, p: blooddb.api.DecayParamsExpression) -> Term fails { blooddb.store.Failure } {
+    let rate = rate_of(how, p)?
+    let x = r.term(p.x)?
+    let target: Term = if p.target is .Some(t) { r.term(t)? } else { .Fixed(0.0) }
+    .Faded { how, x, target, rate }
+}
+
+priv fn Reading.term(mut r: Reading, e: blooddb.api.Expression) -> Term fails { blooddb.store.Failure } {
+    match e {
+        .Constant(x) => .Fixed(x.to_f64()),
+        .Variable(name) => match variable_of(name)? { .Score(i) => .Score(i), .Payload(path) => .Value { field: r.field(path) } },
+        .Condition(c) => { r.conditions.push(c.clone()); .Holds(r.conditions.len() - 1) }
+        .GeoDistance(x) => .Distance { from: x.geo_distance.origin, field: r.field(x.geo_distance.to) },
+        .Datetime(x) => {
+            let m = blooddb.api.Moment.parse(x.datetime) ?? { fail invalid("failed to parse date-time ${x.datetime}: ${blooddb.api.date_trouble(x.datetime)}") }
+            .Fixed(seconds_of(m))
+        }
+        .DatetimeKey(x) => .Date { field: r.field(x.datetime_key) },
+        .Mult(x) => .Product(r.all(x.mult)?),
+        .Sum(x) => .Sum(r.all(x.sum)?),
+        .Max(x) => .Most(r.some("max", x.max)?),
+        .Min(x) => .Least(r.some("min", x.min)?),
+        .Neg(x) => .Negative(r.term(x.neg)?),
+        .Abs(x) => .Size(r.term(x.abs)?),
+        .Div(x) => {
+            let (left, right) = (r.term(x.div.left)?, r.term(x.div.right)?)
+            .Ratio { left, right, by_zero: x.div.by_zero_default.map({ move d => d.to_f64() }) }
+        }
+        .Sqrt(x) => .Root(r.term(x.sqrt)?),
+        .Pow(x) => { let (base, exponent) = (r.term(x.pow.base)?, r.term(x.pow.exponent)?); .Power { base, exponent } }
+        .Exp(x) => .Exp(r.term(x.exp)?),
+        .Log10(x) => .Log10(r.term(x.log10)?),
+        .Ln(x) => .Ln(r.term(x.ln)?),
+        .Acosh(x) => .Acosh(r.term(x.acosh)?),
+        .LinDecay(x) => r.faded(.Line, x.lin_decay)?,
+        .ExpDecay(x) => r.faded(.Curve, x.exp_decay)?,
+        .GaussDecay(x) => r.faded(.Bell, x.gauss_decay)?,
+    }
+}
+
+priv fn seconds_of(m: blooddb.api.Moment) -> f64 { m.micros.to_f64() / 1_000_000.0 }
+
+pub fn Formula.of(q: blooddb.api.FormulaQuery) -> Formula fails { blooddb.store.Failure } {
+    let r = Reading { fields: [], conditions: [] }
+    let term = r.term(q.formula)?
+    let usual_scores: Vec<(u64, f64)> = []
+    for (name, value) in q.defaults.items {
+        match variable_of(name)? {
+            .Score(i) => if blooddb.field.number_of(value.text) is .Some(x) { usual_scores.push((i, x)) },
+            .Payload(path) => if r.fields.find_index(|f: Operand| -> bool { f.path == path }) is .Some(i) { r.fields[i].usual = .Some(value.clone()) },
+        }
+    }
+    let Reading { fields, conditions } = move r
+    Formula { term, fields, conditions, usual_scores }
+}

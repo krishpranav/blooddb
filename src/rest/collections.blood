@@ -1,19 +1,14 @@
 /// Requests about collections.
 namespace blooddb.rest
 
+@derive(Copy, Eq, Show)
+pub enum CollectionTask {
+    List, Info, Exists, Create, Update, Drop, AllAliases, Aliases, ChangeAliases, Optimizations, Memory, DropUnappliedLog,
+    CreateIndex, DropIndex, CreateVector, DropVector,
+}
+
 /// So many servers there are.
 priv const ALONE: u64 = 1
-
-pub fn Server.list_collections(s: Server, mut reply: Reply) {
-    reply.result(blooddb.api.CollectionsResponse { collections: [blooddb.api.CollectionDescription { name: name.clone() } for name in s.store.names()] })
-}
-
-/// The collection of a request.
-pub fn Request.collection_name(r: Request) -> str fails { Refusal } {
-    let name = r.path[1].clone()
-    if blooddb.store.name_trouble(name) is .Some(why) { fail bad_path("collection_name: $why") }
-    name
-}
 
 /// Lets `f` use the collection of a request as it is now.
 pub fn Server.with<R>(s: Server, name: str, f: |blooddb.store.State| -> R) -> R fails { Refusal } {
@@ -31,37 +26,38 @@ pub fn Server.with_collection(s: Server, name: str, f: |blooddb.store.Collection
     }
 }
 
-pub fn Server.collection(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } fails { Refusal } {
-    let count = r.path.len()
-    if count == 2 { return s.one_collection(r, mut reply)? }
-    let what = r.path[2]
-    if what == "points" { return s.points(r, mut reply)? }
-    if count == 3 { return s.part_of_collection(r, what, mut reply)? }
-    if count == 4 && what == "index" { return s.drop_index(r, mut reply)? }
-    if count == 4 && what == "vectors" { return s.vector_name(r, mut reply)? }
-    if what == "shards" { return s.shards(r, mut reply)? }
-    fail .NoPath
-}
-
-pub fn Server.one_collection(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
-    if r.path[1] == "aliases" && r.method == .Post { return s.change_aliases(r, mut reply)? }
-    match r.method {
-        .Get => {
+pub fn Server.about_collection(s: Server, t: CollectionTask, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } fails { Refusal } {
+    match t {
+        .List => reply.result(blooddb.api.CollectionsResponse { collections: [blooddb.api.CollectionDescription { name: name.clone() } for name in s.store.names()] }),
+        .Info => {
             let name = r.collection_name()?
             reply.result(s.with<blooddb.api.CollectionInfo>(name, |c: blooddb.store.State| -> blooddb.api.CollectionInfo { c.info(ALONE, s.processors) })?)
         }
-        .Put => s.create_collection(r, mut reply)?,
-        .Patch => s.update_collection(r, mut reply)?,
-        .Delete => {
+        .Exists => reply.result(blooddb.api.CollectionExistence { exists: s.store.has(r.collection_name()?) }),
+        .Create => s.create_collection(r, mut reply)?,
+        .Update => s.update_collection(r, mut reply)?,
+        .Drop => {
             let name = r.collection_name()?
             let _ = Options.of(r.query).at_least_one("timeout")?
             match try s.store.delete(name) { .Ok(is_there) => reply.result(is_there), .Err(e) => fail failed(move e) }
         }
-        _ => fail .WrongMethod { allowed: "GET, PUT, PATCH, DELETE" },
+        .AllAliases => reply.result(blooddb.api.CollectionsAliasesResponse { aliases: s.store.aliases() }),
+        .Aliases => {
+            let name = r.collection_name()?
+            reply.result(blooddb.api.CollectionsAliasesResponse { aliases: [a.clone() for a in s.store.aliases() if a.collection_name == name] })
+        }
+        .ChangeAliases => s.change_aliases(r, mut reply)?,
+        .Optimizations => s.optimizations(r, mut reply)?,
+        .Memory => fail .NoPath,
+        .DropUnappliedLog => s.drop_unapplied_log(r, mut reply)?,
+        .CreateIndex => s.create_index(r, mut reply)?,
+        .DropIndex => s.drop_index(r, mut reply)?,
+        .CreateVector => s.create_vector(r, mut reply)?,
+        .DropVector => s.drop_vector(r, mut reply)?,
     }
 }
 
-pub fn Server.create_collection(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+priv fn Server.create_collection(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     let name = r.path[1].clone()
     let troubles = blooddb.store.new_name_troubles(name)
     if troubles.len() > 0 { fail bad_path("collection_name: ${troubles[0]}") }
@@ -73,7 +69,7 @@ pub fn Server.create_collection(s: Server, r: Request, mut reply: Reply) needs {
     match try s.store.create(name, wanted, uuid, now) { .Ok(_) => reply.result(true), .Err(e) => fail failed(move e) }
 }
 
-pub fn Server.update_collection(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+priv fn Server.update_collection(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
     let name = r.collection_name()?
     let _ = Options.of(r.query).at_least_one("timeout")?
     let wanted = r.read<blooddb.api.UpdateCollection>()?
@@ -85,24 +81,47 @@ pub fn Server.update_collection(s: Server, r: Request, mut reply: Reply) fails {
     reply.result(true)
 }
 
-pub fn Server.change_aliases(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+priv fn Server.change_aliases(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
     let _ = Options.of(r.query).at_least_one("timeout")?
     let wanted = r.read<blooddb.api.ChangeAliasesOperation>()?
     match try s.store.change_aliases(wanted) { .Ok(_) => reply.result(true), .Err(e) => fail failed(move e) }
 }
 
-pub fn Server.part_of_collection(s: Server, r: Request, what: str, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
-    if what == "exists" {
-        r.only(.Get)?
-        reply.result(blooddb.api.CollectionExistence { exists: s.store.has(r.collection_name()?) })
-    } else if what == "aliases" {
-        r.only(.Get)?
-        let name = r.collection_name()?
-        reply.result(blooddb.api.CollectionsAliasesResponse { aliases: [a.clone() for a in s.store.aliases() if a.collection_name == name] })
-    } else if what == "index" {
-        r.only(.Put)?
-        s.create_index(r, mut reply)?
-    } else { fail .NoPath }
+/// So many finished optimizations are shown if nobody says how many.
+priv const USUAL_COMPLETED: u64 = 16
+
+priv fn Server.optimizations(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let name = r.collection_name()?
+    let o = Options.of(r.query)
+    let most = o.number("completed_limit")? ?? USUAL_COMPLETED
+    let wanted = blooddb.store.OptimizationsWanted { queued: false, completed: .None, idle: false }
+    for part in std.text.split(o.get("with") ?? "", ",") {
+        match part {
+            "" => (),
+            "queued" => { wanted.queued = true }
+            "completed" => { wanted.completed = .Some(most) }
+            "idle_segments" => { wanted.idle = true }
+            _ => fail failed(blooddb.store.bad_input("Unknown field in 'with' parameter: $part")),
+        }
+    }
+    reply.result(s.with<blooddb.api.OptimizationsResponse>(name, |c: blooddb.store.State| -> blooddb.api.OptimizationsResponse { c.optimizations(wanted, s.processors) })?)
+}
+
+/// Every change is applied before its answer, so there's never anything to drop.
+priv fn Server.drop_unapplied_log(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let name = r.collection_name()?
+    let is_waiting = Options.of(r.query).flag("wait")? ?? true
+    if !is_waiting { reply.accepted(); return }
+    reply.result(s.with<u64>(name, |_: blooddb.store.State| -> u64 { 0 })?)
+}
+
+/// The failure of whatever needs more room, if the computer is too full for that.
+pub fn Server.fullness(s: Server) -> Option<blooddb.store.Failure> needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } {
+    s.quotas.trouble().map({ move why => blooddb.store.Failure { kind: .NoSpace, why } })
+}
+
+priv fn Server.check_room(s: Server) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { Refusal } {
+    if s.fullness() is .Some(f) { fail failed(f.clone()) }
 }
 
 /// Writes what came of a change.
@@ -110,16 +129,16 @@ pub fn Reply.outcome(mut reply: Reply, o: blooddb.store.Outcome, is_waiting: boo
     match try o.result(is_waiting) { .Ok(x) => reply.result(x), .Err(e) => fail failed(move e) }
 }
 
-pub fn Server.create_index(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
+priv fn Server.create_index(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, blooddb.machine.Computer } fails { Refusal } {
     let name = r.collection_name()?
     let options = Options.of(r.query).of_change()?
     let wanted = r.read<blooddb.api.CreateFieldIndex>()?
+    s.check_room()?
     let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.create_index(wanted.field_name, wanted.field_schema) })?
     reply.outcome(outcome, options.is_waiting)?
 }
 
-pub fn Server.drop_index(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
-    r.only(.Delete)?
+priv fn Server.drop_index(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
     let name = r.collection_name()?
     let field = blooddb.api.Path.parse(r.path[3]) ?? { fail unread_path("Invalid json path: '${r.path[3]}'") }
     let options = Options.of(r.query).of_change()?
@@ -127,17 +146,25 @@ pub fn Server.drop_index(s: Server, r: Request, mut reply: Reply) needs { std.sy
     reply.outcome(outcome, options.is_waiting)?
 }
 
-pub fn Server.vector_name(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
-    if r.method != .Put && r.method != .Delete { fail .WrongMethod { allowed: "PUT, DELETE" } }
-    let name = r.collection_name()?
-    let vector = r.path[3].clone()
-    if blooddb.store.vector_name_trouble(vector) is .Some(why) { fail bad_path("vector_name: $why") }
+/// The name of the vector that an address is about.
+priv fn Request.vector_name(r: Request) -> str fails { Refusal } {
+    let name = r.path[3].clone()
+    if blooddb.store.vector_name_trouble(name) is .Some(why) { fail bad_path("vector_name: $why") }
+    name
+}
+
+priv fn Server.create_vector(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, blooddb.machine.Computer } fails { Refusal } {
+    let (name, vector) = (r.collection_name()?, r.vector_name()?)
     let options = Options.of(r.query).of_change()?
-    let outcome = if r.method == .Put {
-        let wanted = r.read<blooddb.api.VectorNameConfig>()?
-        s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.create_vector(vector, wanted, s.store.storage) })?
-    } else {
-        s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.delete_vector(vector) })?
-    }
+    let wanted = r.read<blooddb.api.VectorNameConfig>()?
+    s.check_room()?
+    let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.create_vector(vector, wanted, s.store.storage) })?
+    reply.outcome(outcome, options.is_waiting)?
+}
+
+priv fn Server.drop_vector(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
+    let (name, vector) = (r.collection_name()?, r.vector_name()?)
+    let options = Options.of(r.query).of_change()?
+    let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.delete_vector(vector) })?
     reply.outcome(outcome, options.is_waiting)?
 }

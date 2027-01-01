@@ -1,0 +1,103 @@
+/// Making one ranking of several.
+namespace blooddb.query
+
+/// The `k` of reciprocal ranks if nobody says.
+pub const USUAL_K: u64 = 2
+
+/// Points from several lists, each once, with the sum of their scores.
+priv struct Pool { hits: Vec<Hit>, places: std.Map<blooddb.api.PointId, u64> }
+
+priv fn Pool.new() -> Pool { Pool { hits: [], places: std.Map.new<blooddb.api.PointId, u64>() } }
+
+/// What's known of a point besides its score stays as the first list has it.
+priv fn Pool.add(mut p: Pool, move h: Hit, score: f32) {
+    if p.places.lookup(h.id) is .Some(at) { p.hits[at].score = p.hits[at].score + score; return }
+    let _ = p.places.put(h.id, p.hits.len())
+    h.score = score
+    p.hits.push(move h)
+}
+
+/// What a place in a list is worth: the less, the further down it is.
+priv fn worth(place: u64, k: u64, weight: f32) -> f32 {
+    if weight <= 0.0f32 { return 0.0 }
+    1.0f32 / ((place + 1).to_f32() / weight + k.to_f32() - 1.0f32)
+}
+
+/// Ranks points by the places that they have in the lists.
+pub fn by_places(move lists: Vec<Vec<Hit>>, k: u64, weights: Option<Vec<f32>>) -> Vec<Hit> {
+    let pool = Pool.new()
+    let number = 0u64
+    for list in move lists {
+        let weight = if weights is .Some(all) { all[number] } else { 1.0f32 }
+        let place = 0u64
+        for h in move list { pool.add(move h, worth(place, k, weight)); place = place + 1 }
+        number = number + 1
+    }
+    let Pool { hits, .. } = move pool
+    hits.sort_by(|a: Hit, b: Hit| -> std.Ordering { compare_floats(b.score.to_f64(), a.score.to_f64()).then(b.id.cmp(a.id)) })
+    hits
+}
+
+/// The mean and the variance of the scores of a list.
+priv fn spread_of(list: [Hit]) -> (f32, f32) {
+    let (mean, sum) = (0.0f32, 0.0f32)
+    for i in 0..list.len() {
+        let before = list[i].score - mean
+        mean = mean + before / (i + 1).to_f32()
+        sum = sum + before * (list[i].score - mean)
+    }
+    (mean, sum / (list.len().to_f32() - 1.0f32))
+}
+
+/// Where a score is between those that are three standard deviations below and above the mean.
+priv fn standings(list: [Hit]) -> Vec<f32> {
+    if list.len() < 2 { return [0.5f32 for _ in list] }
+    let (mean, variance) = spread_of(list)
+    let reach = 3.0f32 * variance.sqrt()
+    let (low, high) = (mean - reach, mean + reach)
+    if low == high { return [0.5f32 for _ in list] }
+    [(h.score - low) / (high - low) for h in list]
+}
+
+/// Ranks points by their scores, after bringing those of each list to the same scale.
+pub fn by_scores(move lists: Vec<Vec<Hit>>, weights: Option<Vec<f32>>) -> Vec<Hit> {
+    let pool = Pool.new()
+    let number = 0u64
+    for list in move lists {
+        let weight = if weights is .Some(all) { all[number] } else { 1.0f32 }
+        let scores = standings(list)
+        let i = 0u64
+        for h in move list { pool.add(move h, scores[i] * weight); i = i + 1 }
+        number = number + 1
+    }
+    let Pool { hits, .. } = move pool
+    hits.sort_by(|a: Hit, b: Hit| -> std.Ordering { Rank.Highest.compare(a, b) })
+    hits
+}
+
+priv fn found(id: u64, score: f32) -> Hit {
+    Hit { spot: blooddb.shard.Spot { part: 0, row: id.to_u32() }, id: blooddb.api.PointId.number(id), version: id, score }
+}
+
+priv fn shown(hits: [Hit]) -> Vec<(u64, f32)> { [(h.id.low, h.score) for h in hits] }
+
+test "a point that is high up in two lists beats the first one of a single list" {
+    let lists: Vec<Vec<Hit>> = [[found(1, 9.0), found(2, 8.0)], [found(3, 5.0), found(2, 4.0)]]
+    let out = by_places(move lists, 2, .None)
+    assert shown(out) == [(2u64, 1.0f32 / 3.0 + 1.0f32 / 3.0), (3, 0.5), (1, 0.5)].to_vec()
+}
+
+test "a list counts as much as its weight says" {
+    let lists: Vec<Vec<Hit>> = [[found(1, 9.0)], [found(3, 5.0)], [found(4, 5.0)]]
+    let out = by_places(move lists, 2, .Some([1.0f32, 3.0, 0.0].to_vec()))
+    assert shown(out) == [(3u64, 1.0f32 / (1.0f32 / 3.0 + 2.0 - 1.0)), (1, 0.5), (4, 0.0)].to_vec()
+}
+
+test "scores of different scales are made comparable" {
+    let lists: Vec<Vec<Hit>> = [[found(1, 100.0), found(2, 50.0), found(3, 0.0)], [found(2, 0.5)], [found(4, 1.0), found(5, 1.0)]]
+    let out = by_scores(move lists, .None)
+    assert [h.id.low for h in out] == [2u64, 1, 5, 4, 3].to_vec()
+    assert out[0].score == 1.0f32
+    // The highest score is one standard deviation above the mean here.
+    assert (out[1].score - 4.0f32 / 6.0).abs() < 0.000001
+}

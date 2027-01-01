@@ -22,6 +22,8 @@ pub struct Request {
     /// What follows the question mark, as it came.
     pub query: str,
     pub body: [u8],
+    /// Whether the client says that the body is JSON. Only a few addresses care.
+    pub is_json: bool = true,
 }
 
 /// Text from an address, with `%20` and the like turned into what they stand for.
@@ -53,12 +55,35 @@ pub fn Request.read<T: blooddb.json.Read + blooddb.json.Check>(r: Request) -> T 
     x
 }
 
+/// Reads the body where Qdrant doesn't check it: mistakes are answered with nothing but a text.
+pub fn Request.read_plainly<T: blooddb.json.Read>(r: Request) -> T fails { Refusal } {
+    if !r.is_json { fail Refusal.Plain { status: 415, why: "Content type error" } }
+    try { blooddb.json.parse<T>(r.body)? } catch { e => fail Refusal.Plain { status: 400, why: "Json deserialize error: ${e.describe(r.body)}" } }
+}
+
+/// The collection of a request.
+pub fn Request.collection_name(r: Request) -> str fails { Refusal } {
+    let name = r.path[1].clone()
+    if blooddb.store.name_trouble(name) is .Some(why) { fail bad_path("collection_name: $why") }
+    name
+}
+
+/// A number in an address where it has no checks of its own. `kind` is what Rust calls it.
+pub fn plain_number(text: str, most: u64, kind: str) -> u64 fails { Refusal } {
+    if whole(text) is .Ok(n) && n <= most { return n }
+    fail Refusal.Plain { status: 404, why: "can not parse ${blooddb.json.in_quotes(text)} to a $kind" }
+}
+
 priv fn bad_path(why: str) -> Refusal { Refusal.Unreadable { status: 422, why: "Validation error in path parameters: [$why]" } }
 priv fn unread_path(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in path parameters: $why" } }
 priv fn unread_query(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in query parameters: $why" } }
 
 /// The settings that an address can end with.
-pub struct Options { pairs: Vec<(str, str)> }
+pub struct Options {
+    priv pairs: Vec<(str, str)>,
+    /// Mistakes are answered with nothing but a text.
+    priv is_plain: bool = false,
+}
 
 priv fn form_decoded(text: [u8]) -> str {
     let out = ""
@@ -82,6 +107,13 @@ pub fn Options.of(query: str) -> Options {
     Options { pairs }
 }
 
+/// The settings of an address where Qdrant doesn't check them further.
+pub fn Options.plainly(query: str) -> Options { Options { is_plain: true, ..Options.of(query) } }
+
+priv fn Options.unread(o: Options, why: str) -> Refusal {
+    if o.is_plain { Refusal.Plain { status: 400, why: "Query deserialize error: $why" } } else { unread_query(why) }
+}
+
 pub fn Options.get(o: Options, name: str) -> Option<str> {
     for (key, value) in o.pairs { if key == name { return .Some(value.clone()) } }
     .None
@@ -91,28 +123,28 @@ pub fn Options.flag(o: Options, name: str) -> Option<bool> fails { Refusal } {
     let text = o.get(name) ?? { return .None }
     if text == "true" { return .Some(true) }
     if text == "false" { return .Some(false) }
-    fail unread_query("provided string was not `true` or `false`")
+    fail o.unread("provided string was not `true` or `false`")
 }
 
 pub fn Options.number(o: Options, name: str) -> Option<u64> fails { Refusal } {
     let text = o.get(name) ?? { return .None }
-    .Some(whole(text)?)
+    match whole(text) { .Ok(n) => .Some(n), .Err(why) => fail o.unread(why) }
 }
 
-/// A whole number as Rust reads one, with its words for what isn't.
-priv fn whole(text: str) -> u64 fails { Refusal } {
+/// A whole number as Rust reads one, or its words for what isn't.
+pub fn whole(text: str) -> Result<u64, str> {
     let digits: [u8] = text
-    if digits.len() == 0 { fail unread_query("cannot parse integer from empty string") }
+    if digits.len() == 0 { return .Err("cannot parse integer from empty string") }
     let n = 0u64
     for i in 0..digits.len() {
         let c = digits[i]
         if c == '+' && i == 0 && digits.len() > 1 { continue }
-        if c < '0' || c > '9' { fail unread_query("invalid digit found in string") }
+        if c < '0' || c > '9' { return .Err("invalid digit found in string") }
         let digit = (c - '0').to_u64()
-        if n > (u64.MAX - digit) / 10 { fail unread_query("number too large to fit in target type") }
+        if n > (u64.MAX - digit) / 10 { return .Err("number too large to fit in target type") }
         n = n * 10 + digit
     }
-    n
+    .Ok(n)
 }
 
 /// How long a change may take, in seconds. At least one.
@@ -128,9 +160,16 @@ pub struct ChangeOptions { pub is_waiting: bool, pub timeout: Option<u64> }
 pub fn Options.of_change(o: Options) -> ChangeOptions fails { Refusal } {
     let is_waiting = o.flag("wait")? ?? false
     if o.get("ordering") is .Some(text) && text != "weak" && text != "medium" && text != "strong" {
-        fail unread_query("unknown variant `$text`, expected one of `weak`, `medium`, `strong`")
+        fail o.unread("unknown variant `$text`, expected one of `weak`, `medium`, `strong`")
     }
-    ChangeOptions { is_waiting, timeout: o.at_least_one("timeout")? }
+    ChangeOptions { is_waiting, timeout: o.number("timeout")? }
+}
+
+/// A number that can't even be read if it's 0.
+pub fn Options.nonzero(o: Options, name: str) -> Option<u64> fails { Refusal } {
+    let n = o.number(name)?
+    if n == .Some(0) { fail o.unread("invalid value: integer `0`, expected a nonzero u64") }
+    n
 }
 
 /// How long a search may take, in seconds.
@@ -138,16 +177,13 @@ pub struct ReadOptions { pub timeout: Option<u64> }
 
 pub fn Options.of_read(o: Options) -> ReadOptions fails { Refusal } {
     if o.get("consistency") is .Some(text) && !is_consistency(text) {
-        fail unread_query("failed to deserialize read consistency query parameter value '$text'")
+        fail o.unread("failed to deserialize read consistency query parameter value '$text'")
     }
-    let timeout = o.number("timeout")?
-    if timeout == .Some(0) { fail unread_query("invalid value: integer `0`, expected a nonzero u64") }
-    ReadOptions { timeout }
+    ReadOptions { timeout: o.nonzero("timeout")? }
 }
 
 /// How many copies of the points have to agree. Empty means the usual.
 priv fn is_consistency(text: str) -> bool {
     if text == "" || text == "majority" || text == "quorum" || text == "all" { return true }
-    let n: Option<u64> = try whole(text)
-    (n ?? 0) > 0
+    whole(text) is .Ok(n) && n > 0
 }

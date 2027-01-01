@@ -126,10 +126,14 @@ priv fn State.refuse_name(s: State, of: blooddb.shard.Which, name: str, key: Opt
     }
 }
 
-/// Carries out one change after the other, until one fails.
-pub fn State.update_all(s: State, r: blooddb.api.UpdateOperations, is_waiting: bool) -> Vec<blooddb.api.UpdateResult> needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+/// Carries out one change after the other, until one fails. `full`: the failure of changes that need
+/// more room, if there is none.
+pub fn State.update_all(s: State, r: blooddb.api.UpdateOperations, full: Option<Failure>, is_waiting: bool) -> Vec<blooddb.api.UpdateResult> needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
     let out: Vec<blooddb.api.UpdateResult> = Vec.with_capacity<blooddb.api.UpdateResult>(r.operations.len())
-    for one in r.operations { out.push(s.update_one(one)?.result(is_waiting)?) }
+    for one in r.operations {
+        if full is .Some(f) && !(one is .Delete(_)) { fail f.clone() }
+        out.push(s.update_one(one)?.result(is_waiting)?)
+    }
     out
 }
 

@@ -9,11 +9,13 @@ pub struct Shown {
     pub payload: Option<blooddb.payload.Wanted>,
     /// Nothing if vectors aren't wanted.
     pub vectors: Option<Vectors>,
+    /// The first vector that is wanted but doesn't exist.
+    priv unknown: Option<str>,
 }
 
 priv fn routes(paths: [blooddb.api.Path]) -> Vec<blooddb.payload.Route> { [blooddb.payload.Route.of(p) for p in paths] }
 
-pub fn wanted_payload(w: Option<blooddb.api.WithPayloadInterface>, usual: bool) -> Option<blooddb.payload.Wanted> {
+priv fn wanted_payload(w: Option<blooddb.api.WithPayloadInterface>, usual: bool) -> Option<blooddb.payload.Wanted> {
     match w {
         .None => if usual { .Some(.Everything) } else { .None },
         .Some(.Bool(flag)) => if flag { .Some(.Everything) } else { .None },
@@ -23,17 +25,31 @@ pub fn wanted_payload(w: Option<blooddb.api.WithPayloadInterface>, usual: bool) 
     }
 }
 
-pub fn wanted_vectors(w: blooddb.api.WithVector, schema: blooddb.segment.Schema) -> Option<Vectors> fails { blooddb.store.Failure } {
-    match w {
-        .Bool(flag) => if flag { .Some(.All) } else { .None },
+/// All that there is of a point.
+pub fn everything() -> Shown { Shown { payload: .Some(.Everything), vectors: .Some(.All), unknown: .None } }
+
+/// What a request wants to see. `usual`: whether that includes the payload if nothing is said.
+pub fn Shown.of(payload: Option<blooddb.api.WithPayloadInterface>, usual: bool, vector: blooddb.api.WithVector, schema: blooddb.segment.Schema) -> Shown {
+    let shown = Shown { payload: wanted_payload(payload, usual), vectors: .None, unknown: .None }
+    match vector {
+        .Bool(flag) => if flag { shown.vectors = .Some(.All) },
         .Selector(names) => {
-            let out: Vec<u64> = []
-            for name in names { out.push(schema.vector(name) ?? { fail blooddb.store.no_vector(name) }) }
-            out.sort()
-            out.dedup()
-            .Some(.Some(out))
+            let places: Vec<u64> = []
+            for name in names {
+                if schema.vector(name) is .Some(at) { places.push(at) } else if shown.unknown is .None { shown.unknown = .Some(name.clone()) }
+            }
+            places.sort()
+            places.dedup()
+            shown.vectors = .Some(.Some(places))
         }
     }
+    shown
+}
+
+/// Fails if a vector is wanted that doesn't exist. Nobody minds as long as there is no point to show
+/// it of.
+pub fn Shown.check(s: Shown, count: u64) fails { blooddb.store.Failure } {
+    if count > 0 && s.unknown is .Some(name) { fail blooddb.store.no_vector(name) }
 }
 
 /// Writes numbers as a list.
@@ -114,11 +130,3 @@ pub fn Shown.write(s: Shown, t: blooddb.segment.Table, row: u32, schema: blooddb
 }
 
 pub fn write_id(id: blooddb.api.PointId, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, id) }
-
-/// Writes a point as an answer that has no scores shows it.
-pub fn Shown.write_record(s: Shown, t: blooddb.segment.Table, row: u32, schema: blooddb.segment.Schema, mut out: std.bytes.Bytes) {
-    out.push_str("{\"id\":")
-    write_id(t.id(row), mut out)
-    s.write(t, row, schema, mut out)
-    out.push_byte('}')
-}

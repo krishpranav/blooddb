@@ -1,0 +1,96 @@
+/// Putting points in the order of a field's values, or in none.
+namespace blooddb.query
+
+/// Where the order starts.
+priv enum Start { Whole(blooddb.filter.WholeRange), Float(blooddb.filter.FloatRange) }
+
+/// What one of the values of a field counts as, nothing if the order starts after it.
+priv fn Start.value(s: Start, kind: blooddb.field.Kind, text: [u8]) -> Option<OrderValue> {
+    match s {
+        .Float(range) => { let x = blooddb.field.number_of(text)?; if range.has(x) { .Some(.Float(x)) } else { .None } }
+        .Whole(range) => {
+            let x = (if kind is .Date { blooddb.field.date_of(text) } else { blooddb.field.whole_of(text) })?
+            if range.has(x) { .Some(.Int(x)) } else { .None }
+        }
+    }
+}
+
+priv fn start_of(by: blooddb.api.OrderBy, is_float: bool) -> Start {
+    let is_down = by.direction is .Some(.Desc)
+    if by.start_from is .Some(.Datetime(x)) {
+        let (low, high): (Option<blooddb.api.Moment>, Option<blooddb.api.Moment>) = if is_down { (.None, .Some(x)) } else { (.Some(x), .None) }
+        let range = blooddb.api.DateRange { lt: .None, gt: .None, gte: low, lte: high }
+        return if is_float { .Float(blooddb.filter.FloatRange.of_dates(range)) } else { .Whole(blooddb.filter.WholeRange.of_dates(range)) }
+    }
+    let x: Option<f64> = match by.start_from { .Some(.Integer(n)) => .Some(n.to_f64()), .Some(.Float(f)) => .Some(f), _ => .None }
+    let none: Option<f64> = .None
+    let range = blooddb.api.NumberRange { lt: .None, gt: .None, gte: if is_down { none } else { x }, lte: if is_down { x } else { none } }
+    if is_float { .Float(blooddb.filter.FloatRange.of(range)) } else { .Whole(blooddb.filter.WholeRange.of_floats(range)) }
+}
+
+priv fn no_order(key: blooddb.api.Path) -> blooddb.store.Failure {
+    blooddb.store.bad_input("No range index for `order_by` key: `${key.text()}`. Please create one to use `order_by`. Check https://qdrant.tech/documentation/concepts/indexing/#payload-index to see which payload schemas support Range conditions")
+}
+
+/// The place of the index that can put points in order.
+priv fn ordering_field(schema: blooddb.segment.Schema, key: blooddb.api.Path) -> u64 fails { blooddb.store.Failure } {
+    let i = schema.field(key) ?? { fail no_order(key) }
+    match schema.fields[i].kind {
+        .Whole { ranges, .. } => if ranges { i } else { fail no_order(key) },
+        .Float | .Date => i,
+        _ => fail no_order(key),
+    }
+}
+
+pub fn order_rank(by: blooddb.api.OrderBy) -> Rank { if by.direction is .Some(.Desc) { .Highest } else { .Lowest } }
+
+/// The first `limit` points of a shard in the order of a field. A point with several values comes
+/// once for each of them.
+pub fn OneShard.in_order(s: OneShard, by: blooddb.api.OrderBy, scope: Scope, limit: u64) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let field = s.o.schema.fields[ordering_field(s.o.schema, by.key)?]
+    let start = start_of(by, field.kind is .Float)
+    let stops = blooddb.payload.Route.of(field.path)
+    let out: Vec<Hit> = []
+    for i in s.from..s.to {
+        let t = s.o.parts[i].table
+        for row in scope.rows(s.o, i) {
+            let src = t.payload(row)
+            if src.len() == 0 { continue }
+            let _ = blooddb.payload.any_item_at(src, 0, stops.stops, |x: blooddb.payload.Span| -> bool {
+                if start.value(field.kind, x.of(src)) is .Some(value) {
+                    out.push(Hit { spot: blooddb.shard.Spot { part: i.to_u32(), row }, id: t.id(row), version: 0, score: 1.0, order: .Some(value) })
+                }
+                false
+            })
+        }
+    }
+    each_once(move out, order_rank(by), limit)
+}
+
+/// Points without any order: `limit` of those in the scope, each with the same chance.
+pub fn OneShard.at_random(s: OneShard, scope: Scope, limit: u64, mut random: std.rand.Rng) -> Vec<Hit> {
+    let all: Vec<blooddb.shard.Spot> = []
+    for i in s.from..s.to { for row in scope.rows(s.o, i) { all.push(blooddb.shard.Spot { part: i.to_u32(), row }) } }
+    let count = std.num.min<u64>(limit, all.len())
+    let out: Vec<Hit> = Vec.with_capacity<Hit>(count)
+    for i in 0..count {
+        all.swap(i, i + random.below(all.len() - i))
+        out.push(Hit { spot: all[i], id: s.o.parts[all[i].part.to_u64()].table.id(all[i].row), version: 0, score: 1.0 })
+    }
+    out
+}
+
+/// The first `limit` points of a shard by their ids.
+pub fn OneShard.by_id(s: OneShard, scope: Scope, limit: u64) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in s.from..s.to {
+        let t = s.o.parts[i].table
+        let count = 0u64
+        for row in scope.rows(s.o, i) {
+            if count == limit { break }
+            out.push(Hit { spot: blooddb.shard.Spot { part: i.to_u32(), row }, id: t.id(row), version: 0, score: 1.0 })
+            count = count + 1
+        }
+    }
+    best_hits(move out, .Ids, limit, .None)
+}

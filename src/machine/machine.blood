@@ -1,0 +1,79 @@
+/// How much room the computer has, and how much of it is taken.
+namespace blooddb.machine
+
+shareable extern service Computer {
+    fn disk(@ptr path: [u8], @ptr mut room: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
+    fn setting(what: i32) -> i64 fails { std.os.Errno } = "sysconf"
+    fn page_size() -> i32 = "getpagesize"
+}
+
+/// What `sysconf` calls the number of memory pages.
+priv const PAGES_LINUX: i32 = 85
+priv const PAGES_MACOS: i32 = 200
+
+/// Room for what `statvfs` tells. It needs less.
+priv const DISK_ROOM: u64 = 256
+
+pub struct Space { pub total: u64, pub free: u64 }
+
+/// The disk that `path` is on. Nothing if there is no such path.
+pub fn disk_space(path: str) -> Option<Space> needs { Computer } {
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    let room = [0u8 for _ in 0..DISK_ROOM]
+    if (try Computer.disk(name, mut room)) is .Err(_) { return .None }
+    let piece = std.bytes.load_u64_le(room, 8)
+    // The counts are short numbers on macOS and long ones on Linux.
+    if std.os.target() is .MacOs { return .Some(Space { total: piece * std.bytes.load_u32_le(room, 16).to_u64(), free: piece * std.bytes.load_u32_le(room, 24).to_u64() }) }
+    .Some(Space { total: piece * std.bytes.load_u64_le(room, 16), free: piece * std.bytes.load_u64_le(room, 32) })
+}
+
+/// The memory that the server can have: the computer's, or less in a container.
+pub fn memory_size() -> u64 needs { Computer, std.sys.Fs } {
+    let pages = Computer.setting(if std.os.target() is .MacOs { PAGES_MACOS } else { PAGES_LINUX }) ?? 0
+    let all = pages.to_u64() * Computer.page_size().to_u64()
+    let limit: Option<u64> = container_limit()
+    std.num.min<u64>(limit ?? all, all)
+}
+
+priv fn container_limit() -> Option<u64> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+        let text: Option<Vec<u8>> = try std.sys.Fs.read(path)
+        if text is .Some(t) {
+            let n: Option<u64> = try std.num.parse_u64(std.text.trim(std.text.from_utf8_lossy(t)))
+            if n is .Some(_) { return n }
+        }
+    }
+    .None
+}
+
+priv const UNIT: u64 = 1024
+
+/// So much of `total` that `used` is, in percent. Nothing if there's nothing in total.
+pub fn percent_of(used: u64, total: u64) -> Option<u8> {
+    if total == 0 { return .None }
+    // Huge numbers are counted in bigger units, so that a hundred times as much still fits.
+    let unit: u64 = if used > u64.MAX / 100 && total > UNIT { UNIT } else { 1 }
+    .Some(std.num.min<u64>((used / unit).saturating_mul(100) / (total / unit), 100).to_u8())
+}
+
+test "the computer tells its memory and disk" {
+    provide { Computer, std.sys.SystemFs } {
+        let memory = memory_size()
+        assert memory > 1 << 30
+        let disk = disk_space("/").unwrap_or(Space { total: 0, free: 0 })
+        assert disk.total > disk.free
+        assert disk.free > 0
+        assert disk_space("/no/such/folder") is .None
+        assert percent_of(std.perf.rss_bytes() ?? 0, memory) is .Some(p) && p < 90
+    }
+}
+
+test "percentages are whole and at most 100" {
+    assert percent_of(0, 100) == .Some(0)
+    assert percent_of(999, 1000) == .Some(99)
+    assert percent_of(200, 100) == .Some(100)
+    assert percent_of(0, 0) == .None
+    assert percent_of(u64.MAX, u64.MAX) == .Some(100)
+}

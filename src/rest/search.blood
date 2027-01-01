@@ -1,0 +1,90 @@
+/// Older requests that search.
+namespace blooddb.rest
+
+priv fn question_of(r: blooddb.api.SearchRequest) -> blooddb.query.Question {
+    blooddb.query.search_question(r.vector, r.filter, r.limit, blooddb.query.Shape {
+        params: r.params.clone(), threshold: r.score_threshold, offset: r.offset ?? 0, payload: r.with_payload.clone(), vector: r.with_vector.clone(), shard_key: r.shard_key.clone(),
+    })
+}
+
+priv fn recommend_of(r: blooddb.api.RecommendRequest) -> blooddb.query.Recommend {
+    blooddb.query.Recommend {
+        wanted: r.positive.clone(),
+        unwanted: r.negative.clone(),
+        strategy: r.strategy.clone() ?? .AverageVector,
+        filter: r.filter.clone(),
+        limit: r.limit,
+        examples: blooddb.query.Examples { from: r.lookup_from.clone(), using: r.using.clone() },
+        shape: blooddb.query.Shape { params: r.params.clone(), threshold: r.score_threshold, offset: r.offset ?? 0, payload: r.with_payload.clone(), vector: r.with_vector.clone(), shard_key: r.shard_key.clone() },
+    }
+}
+
+priv fn discover_of(r: blooddb.api.DiscoverRequest) -> blooddb.query.Discover {
+    blooddb.query.Discover {
+        target: r.target.clone(),
+        pairs: r.context.clone() ?? [],
+        filter: r.filter.clone(),
+        limit: r.limit,
+        examples: blooddb.query.Examples { from: r.lookup_from.clone(), using: r.using.clone() },
+        shape: blooddb.query.Shape { params: r.params.clone(), threshold: .None, offset: r.offset ?? 0, payload: r.with_payload.clone(), vector: r.with_vector.clone(), shard_key: r.shard_key.clone() },
+    }
+}
+
+/// Answers questions that `f` makes once the collection is there. `is_batch`: whether the answer is
+/// a list of answers.
+priv fn Server.answer_old(s: Server, name: str, is_batch: bool, mut reply: Reply, f: |blooddb.store.State, str| -> Result<Vec<blooddb.query.Question>, blooddb.store.Failure>) needs { std.sys.Random } fails { Refusal } {
+    if is_batch { reply.body.push_byte('[') }
+    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+        match f(c, own) {
+            .Ok(all) => try blooddb.query.answer(s.store, c, own, all, false, .List, mut reply.body),
+            .Err(e) => .Err(e.clone()),
+        }
+    })?
+    if is_batch { reply.body.push_byte(']') }
+}
+
+pub fn Server.search_these(s: Server, name: str, all: [blooddb.api.SearchRequest], is_batch: bool, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    s.answer_old(name, is_batch, mut reply, |_: blooddb.store.State, _: str| -> Result<Vec<blooddb.query.Question>, blooddb.store.Failure> { .Ok([question_of(x) for x in all]) })?
+}
+
+pub fn Server.recommend_these(s: Server, name: str, all: [blooddb.api.RecommendRequest], is_batch: bool, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let wanted = [recommend_of(x) for x in all]
+    s.answer_old(name, is_batch, mut reply, |c: blooddb.store.State, own: str| -> Result<Vec<blooddb.query.Question>, blooddb.store.Failure> { try blooddb.query.recommend_questions(s.store, c, own, wanted, false) })?
+}
+
+pub fn Server.discover_these(s: Server, name: str, all: [blooddb.api.DiscoverRequest], is_batch: bool, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let wanted = [discover_of(x) for x in all]
+    s.answer_old(name, is_batch, mut reply, |c: blooddb.store.State, own: str| -> Result<Vec<blooddb.query.Question>, blooddb.store.Failure> { try blooddb.query.discover_questions(s.store, c, own, wanted) })?
+}
+
+pub fn Server.search_groups(s: Server, r: Request, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let Wanted { name, body: q } = r.wanted<blooddb.api.SearchGroupsRequest>()?
+    let shape = blooddb.query.Shape { params: q.params.clone(), threshold: q.score_threshold, offset: 0, payload: q.with_payload.clone(), vector: q.with_vector.clone(), shard_key: q.shard_key.clone() }
+    let grouped = blooddb.query.GroupQuestion {
+        search: blooddb.query.search_question(q.vector, q.filter, q.limit.to_u64(), shape),
+        wanted: blooddb.query.Grouping { field: q.group_by.clone(), limit: q.limit.to_u64(), size: q.group_size.to_u64() },
+        lookup: q.with_lookup.clone(),
+    }
+    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer_groups(s.store, c, own, grouped, mut reply.body) })?
+}
+
+pub fn Server.recommend_groups(s: Server, r: Request, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let Wanted { name, body: q } = r.wanted<blooddb.api.RecommendGroupsRequest>()?
+    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.groups_like(c, own, q, mut reply) })?
+}
+
+priv fn Server.groups_like(s: Server, c: blooddb.store.State, own: str, q: blooddb.api.RecommendGroupsRequest, mut reply: Reply) needs { std.sys.Random } fails { blooddb.store.Failure } {
+    let wanted = blooddb.query.Recommend {
+        wanted: q.positive.clone(),
+        unwanted: q.negative.clone(),
+        strategy: q.strategy.clone() ?? .AverageVector,
+        filter: q.filter.clone(),
+        limit: q.limit.to_u64(),
+        examples: blooddb.query.Examples { from: q.lookup_from.clone(), using: q.using.clone() },
+        shape: blooddb.query.Shape { params: q.params.clone(), threshold: q.score_threshold, offset: 0, payload: q.with_payload.clone(), vector: q.with_vector.clone(), shard_key: q.shard_key.clone() },
+    }
+    for search in blooddb.query.recommend_questions(s.store, c, own, [wanted], true)? {
+        let grouped = blooddb.query.GroupQuestion { search: search.clone(), wanted: blooddb.query.Grouping { field: q.group_by.clone(), limit: q.limit.to_u64(), size: q.group_size.to_u64() }, lookup: q.with_lookup.clone() }
+        blooddb.query.answer_groups(s.store, c, own, grouped, mut reply.body)?
+    }
+}

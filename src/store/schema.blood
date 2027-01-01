@@ -130,3 +130,17 @@ pub fn Collection.delete_index(c: Collection, field: blooddb.api.Path) -> Outcom
         try s.with_schema(blooddb.segment.Schema { vectors: s.schema.vectors.clone(), fields }, s.config, s.next_number)
     })?
 }
+
+/// A failure for a vector name that the collection doesn't have, with those that it has.
+pub fn State.no_such_vector(s: State, name: str) -> Failure {
+    let (dense, sparse): (Vec<str>, Vec<str>) = ([], [])
+    for v in s.schema.vectors { if v.form is .Sparse { .. } { sparse.push(v.name.clone()) } else { dense.push(v.name.clone()) } }
+    dense.sort()
+    sparse.sort()
+    dense.append_move(sparse)
+    if dense.len() == 0 { return bad_input("Vectors are not configured in this collection") }
+    if dense.len() == 1 && dense[0] == "" { return bad_input("Vector with name $name is not configured in this collection") }
+    let names = std.text.join(dense, ", ")
+    if name == "" { return bad_input("Collection requires specified vector name in the request, available names: $names") }
+    bad_input("Vector with name `$name` is not configured in this collection, available names: $names")
+}

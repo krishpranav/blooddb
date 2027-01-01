@@ -1,22 +1,62 @@
 /// Requests about the server itself.
 namespace blooddb.rest
 
+@derive(Copy, Eq, Show)
+pub enum ServiceTask {
+    Version, Health, Ready, Telemetry, Metrics, Stacktrace, Logger, SetLogger, Issues, ClearIssues, Debugger, SetDebugger, SlowRequests, AuditLogs, Quotas, SetQuotas,
+}
+
 /// The version of Qdrant whose interface this is. Clients check that it's not too far from theirs.
 pub const API_VERSION: str = "1.21.0"
 
 @derive(blooddb.json.Write)
 priv struct VersionInfo { title: str, version: str }
 
-pub fn Server.version(s: Server, mut reply: Reply) {
-    reply.unwrapped(JSON)
-    reply.result(VersionInfo { title: "blooddb - vector search engine", version: API_VERSION })
-}
+/// What every thread does at the moment. Like Qdrant on most systems, BloodDB doesn't tell.
+@derive(blooddb.json.Write)
+priv struct Stacks { threads: Vec<str> }
 
-/// Answers questions whether the server is fine. False if `name` is something else.
-pub fn Server.service(s: Server, name: str, r: Request, mut reply: Reply) -> bool fails { Refusal } {
-    let text = if name == "healthz" || name == "livez" { "healthz check passed" } else if name == "readyz" { "all shards are ready" } else { return false }
-    r.only(.Get)?
+@derive(blooddb.json.Write)
+priv struct IssuesReport { issues: Vec<str> }
+
+@derive(blooddb.json.Write)
+priv struct SlowRequests { requests: Vec<str> }
+
+priv fn Reply.plain(mut reply: Reply, text: str) {
     reply.unwrapped(TEXT)
     reply.body.push_str(text)
-    true
+}
+
+pub fn Server.about_service(s: Server, t: ServiceTask, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { Refusal } {
+    match t {
+        .Version => {
+            reply.unwrapped(JSON)
+            reply.result(VersionInfo { title: "blooddb - vector search engine", version: API_VERSION })
+        }
+        .Health => reply.plain("healthz check passed"),
+        .Ready => reply.plain("all shards are ready"),
+        .Stacktrace => reply.result(Stacks { threads: [] }),
+        .Logger => reply.result(std.sync.Mutex.with<blooddb.api.LoggerConfig, blooddb.api.LoggerConfig>(s.logger, |mut c: blooddb.api.LoggerConfig| -> blooddb.api.LoggerConfig { c.clone() })),
+        .SetLogger => {
+            let wanted = r.read_plainly<blooddb.api.LoggerConfig>()?
+            std.sync.Mutex.with<blooddb.api.LoggerConfig, ()>(s.logger, |mut c: blooddb.api.LoggerConfig| -> () { c = c.changed(wanted) })
+            reply.result(true)
+        }
+        .Issues => reply.result(IssuesReport { issues: [] }),
+        .ClearIssues => reply.result(true),
+        .Debugger => reply.result(blooddb.api.DebuggerConfig { pyroscope: .None }),
+        .SetDebugger => { let _ = r.read_plainly<blooddb.api.DebugConfigPatch>()?; reply.result(false) }
+        .SlowRequests => { let _ = Options.of(r.query).number("limit")?; reply.result(SlowRequests { requests: [] }) }
+        .AuditLogs => {
+            let _ = (Options.of(r.query).at_least_one("timeout")?, r.read<blooddb.api.AuditLogRequest>()?)
+            fail failed(blooddb.store.bad_request("Audit logging is not configured"))
+        }
+        .Quotas => reply.result(s.quotas.status()),
+        .SetQuotas => {
+            let _ = Options.of(r.query).flag("wait")?
+            if r.read<blooddb.api.UpdateQuotas>()?.config is .Some(c) { s.quotas.set(c) }
+            reply.result(true)
+        }
+        .Telemetry | .Metrics => fail .NoPath,
+    }
 }

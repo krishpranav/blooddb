@@ -142,3 +142,6 @@ PATHS = [
 ]
 
 REQUESTS = BASE + BROKEN_JSON + BROKEN_POINTS + NOT_ALLOWED + CHANGES + COLLECTIONS + PATHS
+
+AS_SPARSE = "Qdrant takes lists of whole numbers for a sparse vector here, because serde also reads an object from a list of its values."
+MEANT = {place: AS_SPARSE for place in (123, 124, 130, 132, 133, 134, 192)} | {231: "A list isn't taken for an object."}

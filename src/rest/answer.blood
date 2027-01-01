@@ -13,6 +13,15 @@ pub fn finish(mut body: std.bytes.Bytes, from: u64) needs { std.sys.Clock } {
     body.push_byte('}')
 }
 
+/// The body of an answer that doesn't wait for the work to be done.
+pub fn accepted(from: u64) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let body = std.bytes.Bytes.with_capacity(USUAL_ANSWER)
+    body.push_str("{\"status\":\"accepted\",\"time\":")
+    blooddb.json.write_f64(mut body, seconds(from))
+    body.push_byte('}')
+    body
+}
+
 /// The body for a mistake. `time` is 0 for requests that can't be read.
 priv fn mistake(why: str, time: f64) -> std.bytes.Bytes {
     let body = std.bytes.Bytes.with_capacity(USUAL_ANSWER)

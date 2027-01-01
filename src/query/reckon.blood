@@ -1,0 +1,234 @@
+/// Formulas that make new scores out of old ones and of payloads: working them out.
+namespace blooddb.query
+
+/// What a formula can use of one point.
+priv struct Sheet {
+    f: view Formula,
+    schema: view blooddb.segment.Schema,
+    payload: [u8],
+    /// What each source gave the point.
+    scores: [Option<f32>],
+    /// Which of the conditions hold for it.
+    holds: [bool],
+}
+
+/// Whether an index that keeps each value once takes two for the same.
+priv fn is_same(kind: blooddb.field.Kind, a: [u8], b: [u8]) -> bool {
+    match kind {
+        .Word => blooddb.field.text_of(a) == blooddb.field.text_of(b),
+        .Whole { finds, .. } => finds && blooddb.field.whole_of(a) == blooddb.field.whole_of(b),
+        .Uuid => blooddb.field.uuid_of(a) == blooddb.field.uuid_of(b),
+        .Bool => a[0] == b[0],
+        _ => false,
+    }
+}
+
+/// The values of a field that count: if it has an index, those that the index keeps.
+priv fn Sheet.values(s: Sheet, field: u64) -> Vec<blooddb.payload.Span> {
+    let out: Vec<blooddb.payload.Span> = []
+    if s.payload.len() == 0 { return out }
+    let f = s.f.fields[field]
+    let at = s.schema.field(f.path) ?? s.schema.fields.len()
+    let src = s.payload
+    if at < s.schema.fields.len() && !(s.schema.fields[at].kind is .Text { .. }) {
+        let kind = s.schema.fields[at].kind
+        let _ = blooddb.payload.any_item_at(src, 0, f.route.stops, |x: blooddb.payload.Span| -> bool {
+            if kind.takes(x.of(src)) && !out.any(|y: blooddb.payload.Span| -> bool { is_same(kind, y.of(src), x.of(src)) }) { out.push(x) }
+            false
+        })
+    } else if f.path.has_all_suffix() {
+        let _ = blooddb.payload.any_at(src, 0, f.route.stops, |x: blooddb.payload.Span| -> bool { out.push(x); false })
+    } else {
+        let _ = blooddb.payload.any_item_at(src, 0, f.route.stops, |x: blooddb.payload.Span| -> bool { out.push(x); false })
+    }
+    out
+}
+
+priv fn Sheet.no_value(s: Sheet, field: u64, kind: str, why: str) -> blooddb.store.Failure {
+    blooddb.store.bad_input("Expected $kind value for ${s.f.fields[field].path.text()} in the payload and/or in the formula defaults. Error: $why")
+}
+
+/// The one value of a field as JSON, from the payload or else from the defaults of the formula. A
+/// list if there are several.
+priv fn Sheet.value(s: Sheet, field: u64, kind: str) -> Vec<u8> fails { blooddb.store.Failure } {
+    let found = s.values(field)
+    if found.len() == 0 {
+        if s.f.fields[field].usual is .Some(x) { return x.text.clone() }
+        fail s.no_value(field, kind, "No value found in a payload nor defaults")
+    }
+    if found.len() == 1 { return found[0].of(s.payload).to_vec() }
+    let out: Vec<u8> = []
+    for x in found { out.push(if out.len() == 0 { '[' } else { ',' }); out.push_bytes(x.of(s.payload)) }
+    out.push(']')
+    out
+}
+
+priv fn Sheet.number(s: Sheet, field: u64) -> f64 fails { blooddb.store.Failure } {
+    blooddb.field.number_of(s.value(field, "number")?) ?? { fail s.no_value(field, "number", "Value is not a number") }
+}
+
+priv fn Sheet.date(s: Sheet, field: u64) -> f64 fails { blooddb.store.Failure } {
+    let text = blooddb.field.text_of(s.value(field, "datetime")?) ?? { fail s.no_value(field, "datetime", "Value is not a string") }
+    seconds_of(blooddb.api.Moment.parse(text) ?? { fail s.no_value(field, "datetime", blooddb.api.date_trouble(text)) })
+}
+
+priv fn whole_span(text: [u8]) -> blooddb.payload.Span { blooddb.payload.Span { from: 0, to: text.len().to_u32() } }
+
+/// The items of a list, which is never nested deeply here.
+priv fn items_of(list: [u8]) -> Vec<blooddb.payload.Span> {
+    let out: Vec<blooddb.payload.Span> = []
+    let items = blooddb.payload.Items.of(list, whole_span(list))
+    loop { out.push(items.next(list) ?? { break }) }
+    out
+}
+
+/// A place, which is an object or a list of its longitude and latitude.
+priv fn place_from(text: [u8]) -> Option<blooddb.api.GeoPoint> {
+    if text[0] == '{' { let p: Option<blooddb.api.GeoPoint> = try blooddb.json.parse<blooddb.api.GeoPoint>(text); return p }
+    let items = items_of(text)
+    if items.len() != 2 { return .None }
+    let p = blooddb.api.GeoPoint { lon: blooddb.field.number_of(items[0].of(text))?, lat: blooddb.field.number_of(items[1].of(text))? }
+    if blooddb.field.is_on_earth(p) { .Some(p) } else { .None }
+}
+
+/// The distance to the nearest of the places in a JSON value, which is a place or a list of them.
+priv fn nearest(from: blooddb.api.GeoPoint, text: [u8]) -> Option<f64> {
+    let items = items_of(text)
+    if items.all(|x: blooddb.payload.Span| -> bool { blooddb.field.number_of(x.of(text)) is .Some(_) }) { return .Some(blooddb.filter.distance(from, place_from(text)?)) }
+    let best = std.f64.INFINITY
+    for x in items { best = std.f64.min(best, blooddb.filter.distance(from, place_from(x.of(text))?)) }
+    .Some(best)
+}
+
+priv fn Sheet.distance(s: Sheet, from: blooddb.api.GeoPoint, field: u64) -> f64 fails { blooddb.store.Failure } {
+    nearest(from, s.value(field, "geo point")?) ?? { fail s.no_value(field, "geo point", "Value is not a valid geo point or a list of geo points") }
+}
+
+priv fn Sheet.score(s: Sheet, source: u64) -> f64 {
+    if source < s.scores.len() && s.scores[source] is .Some(x) { return x.to_f64() }
+    for (i, x) in s.f.usual_scores { if i == source { return x } }
+    0.0
+}
+
+priv fn not_finite(what: str) -> blooddb.store.Failure { blooddb.store.bad_input("The expression $what produced a non-finite number") }
+
+/// A number in an error.
+priv fn n(x: f64) -> str { blooddb.api.plain_number(x) }
+
+/// The result of a function of one number, if it is a number at all.
+priv fn checked(x: f64, before: str, after: str, y: f64) -> f64 fails { blooddb.store.Failure } {
+    if std.f64.is_finite(y) { y } else { fail not_finite("$before${n(x)}$after = ${n(y)}") }
+}
+
+priv fn acosh(x: f64) -> f64 { if x < 1.0 { std.f64.NAN } else { std.f64.ln(x + (x - 1.0).sqrt() * (x + 1.0).sqrt()) } }
+
+priv fn faded(how: Fading, x: f64, target: f64, rate: f64) -> f64 {
+    let gap = x - target
+    match how {
+        .Line => std.f64.max(1.0 - rate * gap.abs(), 0.0),
+        .Curve => std.f64.exp(rate * gap.abs()),
+        .Bell => std.f64.exp(rate * gap * gap),
+    }
+}
+
+priv fn Sheet.product(s: Sheet, all: [Term]) -> f64 fails { blooddb.store.Failure } {
+    let out = 1.0
+    for t in all {
+        let x = s.work_out(t)?
+        // What comes after that isn't even looked at.
+        if x == 0.0 { return 0.0 }
+        out = out * x
+    }
+    out
+}
+
+priv fn Sheet.ratio(s: Sheet, left: Term, right: Term, by_zero: Option<f64>) -> f64 fails { blooddb.store.Failure } {
+    let l = s.work_out(left)?
+    if l == 0.0 { return 0.0 }
+    let r = s.work_out(right)?
+    if r == 0.0 && by_zero is .Some(x) { return x }
+    let out = l / r
+    if std.f64.is_finite(out) { out } else { fail not_finite("${n(l)}/${n(r)} = ${n(out)}") }
+}
+
+priv fn Sheet.power(s: Sheet, base: Term, exponent: Term) -> f64 fails { blooddb.store.Failure } {
+    let (b, e) = (s.work_out(base)?, s.work_out(exponent)?)
+    let out = std.f64.pow(b, e)
+    if std.f64.is_finite(out) { out } else { fail not_finite("${n(b)}^${n(e)} = ${n(out)}") }
+}
+
+priv fn Sheet.work_out(s: Sheet, t: Term) -> f64 fails { blooddb.store.Failure } {
+    match t {
+        .Fixed(x) => x,
+        .Score(source) => s.score(source),
+        .Value { field } => s.number(field)?,
+        .Holds(i) => if s.holds[i] { 1.0 } else { 0.0 },
+        .Distance { from, field } => s.distance(from, field)?,
+        .Date { field } => s.date(field)?,
+        .Product(all) => s.product(all)?,
+        .Sum(all) => { let sum = 0.0; for x in all { sum = sum + s.work_out(x)? }; sum }
+        .Most(all) => { let out = std.f64.NEG_INFINITY; for x in all { out = std.f64.max(out, s.work_out(x)?) }; out }
+        .Least(all) => { let out = std.f64.INFINITY; for x in all { out = std.f64.min(out, s.work_out(x)?) }; out }
+        .Ratio { left, right, by_zero } => s.ratio(left, right, by_zero)?,
+        .Negative(a) => -s.work_out(a)?,
+        .Size(a) => s.work_out(a)?.abs(),
+        .Root(a) => { let x = s.work_out(a)?; checked(x, "√", "", x.sqrt())? }
+        .Power { base, exponent } => s.power(base, exponent)?,
+        .Exp(a) => { let x = s.work_out(a)?; checked(x, "exp(", ")", std.f64.exp(x))? }
+        .Log10(a) => { let x = s.work_out(a)?; checked(x, "log10(", ")", std.f64.log10(x))? }
+        .Ln(a) => { let x = s.work_out(a)?; checked(x, "ln(", ")", std.f64.ln(x))? }
+        .Acosh(a) => { let x = s.work_out(a)?; checked(x, "acosh(", ")", acosh(x))? }
+        .Faded { how, x, target, rate } => { let (a, b) = (s.work_out(x)?, s.work_out(target)?); faded(how, a, b, rate) }
+    }
+}
+
+/// Which conditions of a formula hold for some points: one after the other for each point.
+priv fn truths(o: blooddb.shard.Opened, conditions: [blooddb.api.Condition], spots: [blooddb.shard.Spot]) -> Vec<bool> {
+    let out = std.Vec.filled<bool>(conditions.len() * spots.len(), false)
+    for i in 0..conditions.len() {
+        let only: Vec<blooddb.api.Condition> = [conditions[i].clone()]
+        let rule = blooddb.filter.Rule.of(blooddb.api.Filter { should: .None, min_should: .None, must: .Some(only), must_not: .None }, o.schema)
+        let k = 0u64
+        while k < spots.len() {
+            let part = spots[k].part
+            let matcher = blooddb.filter.Matcher.new(rule, o.parts[part.to_u64()].table, o.schema)
+            while k < spots.len() && spots[k].part == part { out[k * conditions.len() + i] = matcher.has(spots[k].row); k = k + 1 }
+        }
+    }
+    out
+}
+
+/// The scores that some sources gave to points: one after the other for each point.
+priv fn scores_of(lists: [Vec<Hit>], spots: [blooddb.shard.Spot]) -> Vec<Option<f32>> {
+    let none: Option<f32> = .None
+    let out = std.Vec.filled<Option<f32>>(lists.len() * spots.len(), none)
+    for i in 0..lists.len() {
+        for h in lists[i] {
+            let k = spots.partition_point(|s: blooddb.shard.Spot| -> bool { s.part < h.spot.part || (s.part == h.spot.part && s.row < h.spot.row) })
+            out[k * lists.len() + i] = .Some(h.score)
+        }
+    }
+    out
+}
+
+/// The best points among those that the sources found, by what a formula makes of them.
+pub fn OneShard.by_formula(s: OneShard, f: Formula, lists: [Vec<Hit>], limit: u64, threshold: Option<f32>) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let spots = spots_of(lists)
+    let holds = truths(s.o, f.conditions, spots)
+    let scores = scores_of(lists, spots)
+    let out: Vec<Hit> = []
+    for k in 0..spots.len() {
+        let t = s.o.parts[spots[k].part.to_u64()].table
+        let sheet = Sheet {
+            f, schema: s.o.schema, payload: t.payload(spots[k].row),
+            scores: scores.view_of()[k * lists.len()..(k + 1) * lists.len()],
+            holds: holds.view_of()[k * f.conditions.len()..(k + 1) * f.conditions.len()],
+        }
+        let exact = sheet.work_out(f.term)?
+        let score = exact.to_f32()
+        if !std.f32.is_finite(score) { fail not_finite("${n(exact)} as f32 = ${blooddb.api.plain_float(score)}") }
+        if threshold is .Some(least) && !(score >= least) { continue }
+        out.push(Hit { spot: spots[k], id: t.id(spots[k].row), version: t.version(spots[k].row), score })
+    }
+    best_hits(move out, .Highest, limit, .None)
+}

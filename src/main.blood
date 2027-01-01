@@ -18,16 +18,18 @@ priv fn http_config(s: blooddb.settings.Service) -> http.Config {
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError, CantStart } {
-    provide { std.os.Libc, blooddb.disk.Pages } { run()? }
+    provide { std.os.Libc, blooddb.disk.Pages, blooddb.machine.Computer } { run()? }
 }
 
-priv fn run() needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError, CantStart } {
+priv fn run() needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Pages, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError, CantStart } {
     let loaded = try { blooddb.settings.load(option("--config-path"))? } catch { blooddb.settings.Unusable { why } => fail CantStart { why } }
     let s = loaded.settings
     let processors = std.os.cpu_count()
     let address = std.sys.SocketAddr.parse_ip(s.service.host, s.service.http_port) ?? { fail CantStart { why: "`service.host` isn't an address: ${s.service.host}" } }
     std.sys.Stdio.write_out("blooddb 0.1.0, HTTP on ${address.text()}\n")?
-    let server = blooddb.rest.Server { store: blooddb.store.Store.new(s.storage), processors }
+    std.sys.Fs.make_dir_all(s.storage.storage_path)?
+    let logger = blooddb.api.LoggerConfig { log_level: s.log_level.clone() }
+    let server = blooddb.rest.Server.new(blooddb.rest.Setup { storage: s.storage, logger, processors })
     let workers = s.service.max_workers ?? 0
     serve(move server, address, http_config(s.service), if workers > 0 { workers } else { processors * 2 })?
 }

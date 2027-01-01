@@ -1,0 +1,131 @@
+/// What a query asks of the shards, once everything is looked up that it refers to.
+namespace blooddb.query
+
+/// Which points are wanted, and where their scores come from.
+pub enum What {
+    /// Any points, by their ids.
+    Ids,
+    Like(Likeness),
+    /// Points that are near to a vector but not to each other. `candidates`: among how many of the
+    /// nearest to choose. With a `lambda` of 1, it doesn't matter how near they are to each other.
+    Diverse { like: Likeness, lambda: f32, candidates: u64 },
+    Order(blooddb.api.OrderBy),
+    Random,
+    /// The places that points have in the lists of the sources.
+    Places { k: u64, weights: Option<Vec<f32>> },
+    /// The scores that the sources gave.
+    Scores { weights: Option<Vec<f32>> },
+    Formula(Formula),
+    Text(Words),
+}
+
+/// A search, or a new ranking of what other searches found.
+pub struct Ask {
+    pub what: What,
+    /// The searches whose points are ranked again. None: all points are searched.
+    pub sources: Vec<Ask>,
+    /// Which points to search, together with the filters of all searches that use this one.
+    pub filter: Option<blooddb.api.Filter>,
+    pub threshold: Option<f32>,
+    pub limit: u64,
+    pub params: Option<blooddb.api.SearchParams>,
+}
+
+/// How many searches may come one before the other.
+priv const DEEPEST: u64 = 64
+
+/// How many levels of searches come before this one.
+priv fn Ask.depth(a: Ask) -> u64 {
+    let most = 0u64
+    for x in a.sources { most = std.num.max<u64>(most, x.depth() + 1) }
+    most
+}
+
+priv fn check_weights(name: str, weights: Option<Vec<f32>>, sources: u64, allows_negative: bool) fails { blooddb.store.Failure } {
+    let w = weights ?? { return }
+    if w.len() != sources { fail invalid("$name weights length (${w.len()}) does not match number of prefetches ($sources)") }
+    for i in 0..w.len() { if !std.f32.is_finite(w[i]) { fail invalid("$name weight at index $i must be a finite number, got ${blooddb.api.plain_float(w[i])}") } }
+    if allows_negative { return }
+    for i in 0..w.len() { if w[i] < 0.0 { fail invalid("$name weight at index $i must be non-negative, got ${blooddb.api.plain_float(w[i])}") } }
+}
+
+priv fn Ask.check_level(a: Ask) fails { blooddb.store.Failure } {
+    for x in a.sources { x.check_level()? }
+    let count = a.sources.len()
+    match a.what {
+        .Places { weights, .. } => {
+            if count == 0 { fail invalid("cannot apply Fusion without prefetches") }
+            check_weights("RRF", weights, count, true)?
+        }
+        .Scores { weights } => {
+            if count == 0 { fail invalid("cannot apply Fusion without prefetches") }
+            check_weights("DBSF", weights, count, false)?
+        }
+        .Formula(_) => if count == 0 { fail invalid("cannot apply Formula without prefetches") },
+        .Ids | .Like(_) | .Diverse { .. } | .Order(_) | .Random | .Text(_) => (),
+    }
+}
+
+/// Refuses what no shard can carry out, whatever points it has.
+pub fn Ask.check(a: Ask) fails { blooddb.store.Failure } {
+    let depth = a.depth()
+    if depth > DEEPEST { fail invalid("prefetches depth $depth exceeds max depth $DEEPEST") }
+    a.check_level()?
+}
+
+priv fn both<T: std.Clone>(a: Option<Vec<T>>, b: Option<Vec<T>>) -> Option<Vec<T>> {
+    let first = a ?? { return b.clone() }
+    let second = b ?? { return .Some(first.clone()) }
+    let all = first.clone()
+    all.append_cloned(second)
+    .Some(all)
+}
+
+/// Both filters in one. Of conditions that only some have to hold, the lists are put together, as
+/// Qdrant does.
+pub fn joined(a: Option<blooddb.api.Filter>, b: Option<blooddb.api.Filter>) -> Option<blooddb.api.Filter> {
+    let x = a ?? { return b.clone() }
+    let y = b ?? { return .Some(x.clone()) }
+    let few: Option<blooddb.api.MinShould> = match x.min_should {
+        .None => y.min_should.clone(),
+        .Some(m) => match y.min_should {
+            .None => .Some(m.clone()),
+            .Some(n) => {
+                let conditions = m.conditions.clone()
+                conditions.append_cloned(n.conditions)
+                .Some(blooddb.api.MinShould { conditions, min_count: std.num.max<u64>(m.min_count, n.min_count) })
+            }
+        },
+    }
+    .Some(blooddb.api.Filter { should: both(x.should, y.should), min_should: few, must: both(x.must, y.must), must_not: both(x.must_not, y.must_not) })
+}
+
+priv fn ask_for(what: What, sources: Vec<Ask>) -> Ask { Ask { what: what.clone(), sources: sources.clone(), filter: .None, threshold: .None, limit: 10, params: .None } }
+
+priv fn why_refused(a: Ask) -> str { match try a.check() { .Ok(_) => "", .Err(f) => f.why } }
+
+test "a fusion needs sources, and a weight for each" {
+    let leaf = ask_for(.Ids, [])
+    assert why_refused(ask_for(.Places { k: 2, weights: .None }, [])) == "Validation failed: cannot apply Fusion without prefetches"
+    assert why_refused(ask_for(.Places { k: 2, weights: .None }, [leaf.clone()])) == ""
+    assert why_refused(ask_for(.Places { k: 2, weights: .Some([1.0, 2.0]) }, [leaf.clone()])) == "Validation failed: RRF weights length (2) does not match number of prefetches (1)"
+    assert why_refused(ask_for(.Places { k: 2, weights: .Some([-1.0]) }, [leaf.clone()])) == ""
+    assert why_refused(ask_for(.Scores { weights: .Some([-1.5]) }, [leaf.clone()])) == "Validation failed: DBSF weight at index 0 must be non-negative, got -1.5"
+    // What's wrong with the sources is said first.
+    let inner = ask_for(.Places { k: 2, weights: .None }, [])
+    assert why_refused(ask_for(.Scores { weights: .Some([]) }, [inner])) == "Validation failed: cannot apply Fusion without prefetches"
+}
+
+test "searches can't be nested too deeply" {
+    let a = ask_for(.Ids, [])
+    for _ in 0..64 { a = ask_for(.Places { k: 2, weights: .None }, [a]) }
+    assert why_refused(a) == ""
+    assert why_refused(ask_for(.Places { k: 2, weights: .None }, [a])) == "Validation failed: prefetches depth 65 exceeds max depth 64"
+}
+
+test "joined filters have the conditions of both" {
+    let (.Ok(a), .Ok(b)) = (try blooddb.json.parse<blooddb.api.Filter>(r#"{"must":{"has_id":[1]},"min_should":{"conditions":[{"has_id":[2]}],"min_count":1}}"#), try blooddb.json.parse<blooddb.api.Filter>(r#"{"must":{"has_id":[3]},"should":{"has_id":[4]},"min_should":{"conditions":[{"has_id":[5]}],"min_count":2}}"#)) else { assert false; return }
+    let .Some(all) = joined(.Some(a), .Some(b)) else { assert false; return }
+    assert blooddb.json.to_text(all) == r#"{"should":[{"has_id":[4]}],"min_should":{"conditions":[{"has_id":[2]},{"has_id":[5]}],"min_count":2},"must":[{"has_id":[1]},{"has_id":[3]}]}"#
+    assert joined(.None, .None) is .None
+}

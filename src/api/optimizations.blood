@@ -1,0 +1,81 @@
+/// How the work on segments is going.
+namespace blooddb.api
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct OptimizationSegmentInfo {
+    /// Unique identifier of the segment.
+    pub uuid: str,
+    /// Number of non-deleted points in the segment.
+    pub points_count: u64,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct PendingOptimization {
+    /// Name of the optimizer that scheduled this optimization.
+    pub optimizer: str,
+    /// Segments that will be optimized.
+    pub segments: Vec<OptimizationSegmentInfo>,
+}
+
+/// How far a piece of work is, and the pieces that it's made of.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ProgressTree {
+    pub name: str,
+    @blooddb.json.Read(omit: true)
+    pub started_at: Option<Moment>,
+    @blooddb.json.Read(omit: true)
+    pub finished_at: Option<Moment>,
+    /// For finished operations, how long they took, in seconds.
+    @blooddb.json.Read(omit: true)
+    pub duration_sec: Option<f64>,
+    /// Number of completed units of work, if applicable.
+    @blooddb.json.Read(omit: true)
+    pub done: Option<u64>,
+    /// Total number of units of work, if applicable and known.
+    @blooddb.json.Read(omit: true)
+    pub total: Option<u64>,
+    @blooddb.json.Read(omit: true)
+    pub children: Option<Vec<ProgressTree>>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "lowercase")
+pub enum OptimizationStatus { Optimizing, Done }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct Optimization {
+    /// The segment that comes out of it will have the same one.
+    pub uuid: str,
+    /// Name of the optimizer that performed this optimization.
+    pub optimizer: str,
+    pub status: OptimizationStatus,
+    pub segments: Vec<OptimizationSegmentInfo>,
+    pub progress: ProgressTree,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct OptimizationsSummary {
+    /// Number of pending optimizations in the queue.
+    pub queued_optimizations: u64,
+    /// Number of unoptimized segments in the queue.
+    pub queued_segments: u64,
+    /// Number of points in unoptimized segments in the queue.
+    pub queued_points: u64,
+    /// Number of segments that don't require optimization.
+    pub idle_segments: u64,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct OptimizationsResponse {
+    pub summary: OptimizationsSummary,
+    /// Currently running optimizations.
+    pub running: Vec<Optimization>,
+    /// An estimated queue of pending optimizations.
+    @blooddb.json.Read(omit: true)
+    pub queued: Option<Vec<PendingOptimization>>,
+    @blooddb.json.Read(omit: true)
+    pub completed: Option<Vec<Optimization>>,
+    /// Segments that don't require optimization.
+    @blooddb.json.Read(omit: true)
+    pub idle_segments: Option<Vec<OptimizationSegmentInfo>>,
+}

@@ -69,12 +69,6 @@ impl blooddb.json.Read for Condition {
     fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Condition> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
 }
 
-/// A number as Rust prints it: never with an exponent, and without a fraction if it has none.
-pub fn plain_number(x: f64) -> str {
-    let text = blooddb.json.to_text(x)
-    if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text }
-}
-
 impl blooddb.json.Sound for GeoPoint {
     fn trouble(x: GeoPoint) -> Option<str> {
         if x.lat >= -90.0 && x.lat <= 90.0 && x.lon >= -180.0 && x.lon <= 180.0 { return .None }

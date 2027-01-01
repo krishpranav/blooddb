@@ -1,0 +1,94 @@
+/// Requests that search.
+namespace blooddb.rest
+
+@derive(Copy, Eq, Show)
+pub enum SearchTask {
+    Query, QueryBatch, QueryGroups, Search, SearchBatch, SearchGroups, Recommend, RecommendBatch, RecommendGroups, Discover, DiscoverBatch,
+    MatrixPairs, MatrixOffsets, Facet,
+}
+
+pub fn Server.about_search(s: Server, t: SearchTask, r: Request, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    match t {
+        .Query => s.query(r, mut reply)?,
+        .QueryBatch => s.query_batch(r, mut reply)?,
+        .QueryGroups => s.query_groups(r, mut reply)?,
+        .MatrixPairs => s.matrix(r, .Pairs, mut reply)?,
+        .MatrixOffsets => s.matrix(r, .Offsets, mut reply)?,
+        .Facet => s.facet(r, mut reply)?,
+        .Search => { let w = r.wanted<blooddb.api.SearchRequest>()?; s.search_these(w.name, [w.body.clone()], false, mut reply)? }
+        .SearchBatch => { let w = r.wanted<blooddb.api.SearchRequestBatch>()?; s.search_these(w.name, w.body.searches, true, mut reply)? }
+        .SearchGroups => s.search_groups(r, mut reply)?,
+        .Recommend => { let w = r.wanted<blooddb.api.RecommendRequest>()?; s.recommend_these(w.name, [w.body.clone()], false, mut reply)? }
+        .RecommendBatch => { let w = r.wanted<blooddb.api.RecommendRequestBatch>()?; s.recommend_these(w.name, w.body.searches, true, mut reply)? }
+        .RecommendGroups => s.recommend_groups(r, mut reply)?,
+        .Discover => { let w = r.wanted<blooddb.api.DiscoverRequest>()?; s.discover_these(w.name, [w.body.clone()], false, mut reply)? }
+        .DiscoverBatch => { let w = r.wanted<blooddb.api.DiscoverRequestBatch>()?; s.discover_these(w.name, w.body.searches, true, mut reply)? }
+    }
+}
+
+/// Lets `f` read a collection. It also gets the collection's own name, as requests may use another.
+pub fn Server.read(s: Server, name: str, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) fails { Refusal } {
+    let done = try s.store.with<Result<(), blooddb.store.Failure>>(name, |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> {
+        c.with<Result<(), blooddb.store.Failure>>(|now: blooddb.store.State| -> Result<(), blooddb.store.Failure> { f(now, c.name) })
+    })
+    match move done {
+        .Ok(.Ok(_)) => (),
+        .Ok(.Err(e)) => fail failed(move e),
+        .Err(e) => fail failed(move e),
+    }
+}
+
+/// What the address of a request to read tells, and its body.
+pub struct Wanted<T> { pub name: str, pub body: T }
+
+pub fn Request.wanted<T: blooddb.json.Read + blooddb.json.Check>(r: Request) -> Wanted<T> fails { Refusal } {
+    let name = r.collection_name()?
+    let _ = Options.of(r.query).of_read()?
+    Wanted { name, body: r.read<T>()? }
+}
+
+priv fn check_all(all: [blooddb.query.Question]) fails { Refusal } {
+    for q in all { if (try q.check()) is .Err(e) { fail failed(e.clone()) } }
+}
+
+priv fn Server.query(s: Server, r: Request, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let Wanted { name, body } = r.wanted<blooddb.api.QueryRequest>()?
+    let questions = [blooddb.query.Question.of(move body)].to_vec()
+    check_all(questions)?
+    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer(s.store, c, own, questions, false, .Points, mut reply.body) })?
+}
+
+priv fn Server.query_batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let Wanted { name, body } = r.wanted<blooddb.api.QueryRequestBatch>()?
+    let blooddb.api.QueryRequestBatch { searches, on_error } = move body
+    let questions: Vec<blooddb.query.Question> = Vec.with_capacity<blooddb.query.Question>(searches.len())
+    for q in move searches { questions.push(blooddb.query.Question.of(move q)) }
+    check_all(questions)?
+    let keeps_going = on_error is .Some(.FailQuery)
+    reply.body.push_byte('[')
+    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer(s.store, c, own, questions, keeps_going, .Points, mut reply.body) })?
+    reply.body.push_byte(']')
+}
+
+/// How many groups there are, and how many points each has, if nobody says.
+priv const USUAL_GROUPS: u64 = 10
+priv const USUAL_GROUP_SIZE: u64 = 3
+
+priv fn Server.query_groups(s: Server, r: Request, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let Wanted { name, body } = r.wanted<blooddb.api.QueryGroupsRequest>()?
+    let wanted = blooddb.query.Grouping { field: body.group_by.clone(), limit: body.limit ?? USUAL_GROUPS, size: body.group_size ?? USUAL_GROUP_SIZE }
+    let lookup = body.with_lookup.clone()
+    let grouped = blooddb.query.GroupQuestion { search: blooddb.query.Question.of_groups(move body), wanted, lookup }
+    check_all([grouped.search.clone()])?
+    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer_groups(s.store, c, own, grouped, mut reply.body) })?
+}
+
+priv fn Server.matrix(s: Server, r: Request, form: blooddb.query.MatrixForm, mut reply: Reply) needs { std.sys.Random } fails { Refusal } {
+    let Wanted { name, body } = r.wanted<blooddb.api.SearchMatrixRequest>()?
+    s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_matrix(c, body, form, mut reply.body) })?
+}
+
+priv fn Server.facet(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let Wanted { name, body } = r.wanted<blooddb.api.FacetRequest>()?
+    s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_facet(c, body, mut reply.body) })?
+}

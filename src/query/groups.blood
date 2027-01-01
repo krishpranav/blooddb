@@ -1,0 +1,153 @@
+/// Putting the points that a search finds into groups by the values of a field.
+namespace blooddb.query
+
+/// The value that the points of a group have in common: text or a whole number.
+@derive(Eq, Ord, Hash, Show)
+pub enum GroupValue { Word(str), Number(u64), Below(i64) }
+
+/// What a request for groups wants besides its search.
+pub struct Grouping {
+    pub field: blooddb.api.Path,
+    /// How many groups there are at most.
+    pub limit: u64,
+    /// How many points a group has at most.
+    pub size: u64,
+}
+
+/// A group of points. `best` decides about its place among the others.
+pub struct Group { pub value: GroupValue, pub hits: Vec<Hit>, best: Hit }
+
+/// So many searches may look for groups, and after that so many may fill them up.
+priv const MOST_SEARCHES: u64 = 5
+
+/// The groups that were found so far.
+priv struct Groups {
+    wanted: Grouping,
+    route: blooddb.payload.Route,
+    /// Nothing if the points come in no order.
+    rank: Option<Rank>,
+    all: Vec<Group>,
+    places: std.Map<GroupValue, u64>,
+    /// All points that were seen, also those that are in no group.
+    ids: std.Set<blooddb.api.PointId>,
+}
+
+/// What a value of a payload counts as, nothing if no group can have it.
+priv fn group_value(text: [u8]) -> Option<GroupValue> {
+    if blooddb.field.text_of(text) is .Some(word) { return .Some(.Word(word)) }
+    if text.len() == 0 || text[0] == '"' { return .None }
+    if text[0] != '-' {
+        let n: Option<u64> = try std.num.parse_u64(std.bytes.to_str(text) ?? "")
+        return .Some(.Number(n?))
+    }
+    let n = blooddb.field.exact_whole_of(text)?
+    // A zero with a sign is a fraction.
+    if n == 0 { .None } else { .Some(.Below(n)) }
+}
+
+/// The groups that a point belongs to. None at all if one of its values can't have a group.
+priv fn Groups.values_of(g: Groups, payload: [u8]) -> Vec<GroupValue> {
+    let out: Vec<GroupValue> = []
+    if payload.len() == 0 { return out }
+    let is_odd = blooddb.payload.any_item_at(payload, 0, g.route.stops, |x: blooddb.payload.Span| -> bool {
+        let value = group_value(x.of(payload)) ?? { return true }
+        if !out.contains(value) { out.push(value) }
+        false
+    })
+    if is_odd { [] } else { out }
+}
+
+priv fn Groups.is_full(g: Groups, at: u64) -> bool { g.all[at].hits.len() >= g.wanted.size }
+
+priv fn Groups.add(mut g: Groups, h: Hit, o: blooddb.shard.Opened) {
+    let _ = g.ids.insert(h.id)
+    for value in g.values_of(o.parts[h.spot.part.to_u64()].table.payload(h.spot.row)) {
+        let at = g.places.lookup(value) ?? {
+            let _ = g.places.put(value.clone(), g.all.len())
+            g.all.push(Group { value: value.clone(), hits: [], best: h.clone() })
+            g.all.len() - 1
+        }
+        if g.all[at].hits.any(|x: Hit| -> bool { x.id == h.id }) { continue }
+        g.all[at].hits.push(h.clone())
+        if g.rank is .Some(r) && r.compare(h, g.all[at].best) == .Less { g.all[at].best = h.clone() }
+    }
+}
+
+/// The places of the best groups, the best one first.
+priv fn Groups.best(g: Groups) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..g.all.len()]
+    if g.rank is .Some(r) { out.sort_by(|a: u64, b: u64| -> std.Ordering { r.compare(g.all[a].best, g.all[b].best) }) }
+    out.truncate(g.wanted.limit)
+    out
+}
+
+/// A condition for each type of values: one of them for `.Any`, another one for `.Except`.
+priv fn Groups.conditions(g: Groups, places: [u64], is_any: bool) -> Vec<blooddb.api.Condition> {
+    let (numbers, words): (Vec<i64>, Vec<str>) = ([], [])
+    for at in places {
+        match g.all[at].value {
+            .Word(x) => words.push(x.clone()),
+            .Number(n) => if n <= i64.MAX.to_u64() { numbers.push(n.to_i64()) },
+            .Below(n) => numbers.push(n),
+        }
+    }
+    let lists: Vec<blooddb.api.AnyVariants> = []
+    if numbers.len() > 0 { lists.push(.Integers(numbers)) }
+    if words.len() > 0 { lists.push(.Strings(words)) }
+    [g.condition(if is_any { .Any(blooddb.api.MatchAny { any: x.clone() }) } else { .Except(blooddb.api.MatchExcept { except: x.clone() }) }) for x in lists]
+}
+
+priv fn Groups.condition(g: Groups, m: blooddb.api.Match) -> blooddb.api.Condition {
+    .Field(blooddb.api.FieldCondition { key: g.wanted.field.clone(), r#match: .Some(m.clone()), range: .None, geo_bounding_box: .None, geo_radius: .None, geo_polygon: .None, values_count: .None, is_empty: .None, is_null: .None })
+}
+
+/// The same search for points that `f` lets through as well, and with more of them from each of its
+/// sources.
+priv fn Ask.narrowed(a: Ask, f: blooddb.api.Filter, times: u64) -> Ask {
+    let sources: Vec<Ask> = []
+    for x in a.sources {
+        let y = x.narrowed(f, times)
+        y.limit = x.limit.saturating_mul(times)
+        sources.push(y)
+    }
+    Ask { what: a.what.clone(), sources, filter: joined(a.filter, .Some(f.clone())), threshold: a.threshold, limit: a.limit, params: a.params.clone() }
+}
+
+/// The next search: for more groups, or for more points of the best ones.
+priv fn Groups.next(g: Groups, a: Ask, is_filling: bool) -> Ask {
+    let places = if is_filling { [at for at in g.best() if !g.is_full(at)] } else { [at for at in 0..g.all.len() if g.is_full(at)] }
+    let must = g.conditions(places, is_filling)
+    let must_not: Vec<blooddb.api.Condition> = [.IsEmpty(blooddb.api.IsEmptyCondition { is_empty: blooddb.api.PayloadField { key: g.wanted.field.clone() } })]
+    if g.ids.len() > 0 { must_not.push(.HasId(blooddb.api.HasIdCondition { has_id: [id for id in g.ids.items_view()] })) }
+    let next = a.narrowed(blooddb.api.Filter { should: .None, min_should: .None, must: if must.len() > 0 { .Some(must) } else { .None }, must_not: .Some(must_not) }, g.wanted.size)
+    next.limit = g.wanted.limit.saturating_mul(g.wanted.size)
+    next
+}
+
+/// Carries out up to [[MOST_SEARCHES]] searches. Returns whether all groups are full.
+priv fn Ground.gather_groups(w: Ground, mut g: Groups, a: Ask, is_filling: bool, mut random: std.rand.Rng) -> bool fails { blooddb.store.Failure } {
+    for _ in 0..MOST_SEARCHES {
+        let hits = w.run(g.next(a, is_filling), false, mut random)?
+        for h in hits { g.add(h, w.o) }
+        if g.best().count(|at: u64| -> bool { g.is_full(at) }) >= g.wanted.limit { return true }
+        if hits.len() == 0 { return false }
+    }
+    false
+}
+
+/// Whether and how the points of a search are ordered.
+priv fn Ground.group_rank(w: Ground, a: Ask) -> Option<Rank> { if a.what is .Random { .None } else { .Some(rank_of(a.what, w.o.schema)) } }
+
+/// The best groups of the points that a search finds, each with its best points.
+pub fn Ground.group(w: Ground, a: Ask, wanted: Grouping, mut random: std.rand.Rng) -> Vec<Group> fails { blooddb.store.Failure } {
+    let g = Groups { wanted: wanted.clone(), route: blooddb.payload.Route.of(wanted.field), rank: w.group_rank(a), all: [], places: std.Map.new<GroupValue, u64>(), ids: std.Set.new<blooddb.api.PointId>() }
+    if wanted.limit == 0 || wanted.size == 0 { return [] }
+    if !w.gather_groups(mut g, a, false, mut random)? { let _ = w.gather_groups(mut g, a, true, mut random)? }
+    let out: Vec<Group> = []
+    for at in g.best() {
+        let hits = g.all[at].hits.clone()
+        if g.rank is .Some(r) { hits.sort_by(|x: Hit, y: Hit| -> std.Ordering { r.compare(x, y) }) }
+        out.push(Group { value: g.all[at].value.clone(), hits: first(move hits, wanted.size), best: g.all[at].best.clone() })
+    }
+    out
+}

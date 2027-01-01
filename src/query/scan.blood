@@ -1,0 +1,131 @@
+/// Comparing a query with the vectors of a part, one after the other.
+namespace blooddb.query
+
+/// A query that can be compared with what is stored.
+pub struct Ready {
+    pub spec: blooddb.segment.VectorSpec,
+    pub way: Way,
+    /// The vectors of the query, stored like those of the points.
+    pub probes: Vec<blooddb.segment.NewVector>,
+    /// If a filter lets so many points through, a sparse vector isn't compared with each of them.
+    pub many: u64,
+}
+
+/// So many points are scored at once.
+priv const BATCH: u64 = 256
+
+/// Room for what comes up while vectors are compared.
+pub struct Room { priv ids: Vec<u32>, priv scores: Vec<f32> }
+
+pub fn Room.new() -> Room { Room { ids: [], scores: [] } }
+
+/// Lower scores are better if they are distances.
+pub fn Ready.rank(r: Ready) -> Rank {
+    let is_distance = match r.spec.form { .Dense { metric, .. } => metric == .Euclid || metric == .Manhattan, .Sparse { .. } => false }
+    if is_distance && r.way is .Nearest { .Lowest } else { .Highest }
+}
+
+/// A score as answers show it.
+pub fn Ready.shown(r: Ready, score: f32) -> f32 {
+    if !(r.way is .Nearest) { return score }
+    match r.spec.form { .Dense { metric, .. } => blooddb.math.shown_score(metric, score), .Sparse { .. } => score }
+}
+
+/// How near the rows from `from` to `to` are to those of a query: for each row of the query the
+/// nearest one counts, and all of that together.
+pub fn rows_to_rows(metric: blooddb.math.Metric, probe: [u8], rows: blooddb.math.Rows, from: u64, to: u64, mut room: Room) -> f32 {
+    room.ids.clear()
+    for row in from..to { room.ids.push(row.to_u32()) }
+    if room.scores.len() < room.ids.len() { room.scores = std.Vec.filled<f32>(room.ids.len(), 0.0) }
+    let size = rows.stride()
+    let sum = 0.0f32
+    for i in 0..probe.len() / size {
+        blooddb.math.score_each(metric, probe[i * size..(i + 1) * size], rows, room.ids, mut room.scores)
+        let best = std.f32.NEG_INFINITY
+        for k in 0..room.ids.len() { if room.scores[k] > best { best = room.scores[k] } }
+        sum = sum + best
+    }
+    sum
+}
+
+/// The product of two sparse vectors, nothing if they have no dimension in common.
+pub fn sparse_product(dims: [u8], values: [u8], other_dims: [u8], other_values: [u8]) -> Option<f32> {
+    let (i, k) = (0u64, 0u64)
+    let sum = 0.0f32
+    let has_common = false
+    while i < dims.len() && k < other_dims.len() {
+        let (a, b) = (std.bytes.load_u32_le(dims, i), std.bytes.load_u32_le(other_dims, k))
+        if a == b {
+            sum = sum + std.f32.from_bits(std.bytes.load_u32_le(values, i)) * std.f32.from_bits(std.bytes.load_u32_le(other_values, k))
+            has_common = true
+        }
+        if a <= b { i = i + 4 }
+        if b <= a { k = k + 4 }
+    }
+    if has_common { .Some(sum) } else { .None }
+}
+
+/// How near one vector of a query is to some vectors of a part.
+priv fn compare(v: blooddb.segment.Vectors, probe: blooddb.segment.NewVector, slots: [u32], mut room: Room, mut out: [f32]) {
+    if v.is_sparse {
+        for i in 0..slots.len() { out[i] = sparse_product(v.dims_of(slots[i]), v.values(slots[i]), probe.dims, probe.values) ?? 0.0 }
+    } else if v.is_multi {
+        for i in 0..slots.len() {
+            let (from, to) = v.span(slots[i])
+            out[i] = rows_to_rows(v.metric, probe.values, v.rows, from, to, mut room)
+        }
+    } else {
+        blooddb.math.score_each(v.metric, probe.values, v.rows, slots, mut out)
+    }
+}
+
+/// Scores some vectors of a part.
+priv fn Ready.score_each(r: Ready, v: blooddb.segment.Vectors, slots: [u32], mut room: Room, mut out: Vec<f32>) {
+    if r.way is .Nearest { compare(v, r.probes[0], slots, mut room, mut out); return }
+    let points = slots.len()
+    let values = std.Vec.filled<f32>(points * r.probes.len(), 0.0)
+    for i in 0..r.probes.len() { compare(v, r.probes[i], slots, mut room, mut values.slice_mut(i * points, (i + 1) * points)) }
+    let likenesses = Likenesses { values, points }
+    for i in 0..points { out[i] = r.way.score(likenesses, i) }
+}
+
+/// The best of some rows, packed, the very best first. Among equals the lowest row comes first if
+/// low scores are better, and the highest one otherwise: that's how lists are merged later.
+pub fn Ready.best_of(r: Ready, v: blooddb.segment.Vectors, rows: [u32], limit: u64) -> Vec<u64> {
+    let flip = r.flip()
+    let best = Best.new(limit)
+    let room = Room.new()
+    let (slots, owners) = (Vec.with_capacity<u32>(BATCH), Vec.with_capacity<u32>(BATCH))
+    let scores = std.Vec.filled<f32>(BATCH, 0.0)
+    let at = 0u64
+    while at < rows.len() {
+        slots.clear()
+        owners.clear()
+        while at < rows.len() && slots.len() < BATCH {
+            let slot = v.slot(rows[at])
+            if slot != blooddb.segment.NOWHERE { slots.push(slot); owners.push(rows[at]) }
+            at = at + 1
+        }
+        r.score_each(v, slots, mut room, mut scores)
+        for i in 0..slots.len() { best.see(blooddb.math.pack(owners[i] ^ flip, scores[i])) }
+    }
+    best.list()
+}
+
+/// What to change in a row before it's packed, and back again.
+pub fn Ready.flip(r: Ready) -> u32 { if r.rank() == .Lowest { 0 } else { 0xFFFF_FFFF } }
+
+/// [[Ready.best_of]] for a sparse vector, which only finds what it has something in common with.
+/// `has_zeros`: whether points with a score of 0 are found.
+pub fn Ready.best_sparse(r: Ready, v: blooddb.segment.Vectors, rows: [u32], limit: u64, has_zeros: bool) -> Vec<u64> {
+    let best = Best.new(limit)
+    let flip = r.flip()
+    let probe = r.probes[0]
+    for row in rows {
+        let slot = v.slot(row)
+        if slot == blooddb.segment.NOWHERE { continue }
+        let score = sparse_product(v.dims_of(slot), v.values(slot), probe.dims, probe.values) ?? { continue }
+        if score != 0.0 || has_zeros { best.see(blooddb.math.pack(row ^ flip, score)) }
+    }
+    best.list()
+}
