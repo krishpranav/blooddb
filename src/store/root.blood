@@ -1,6 +1,6 @@
 /// The folder of a server:
 ///
-///     .lock                          held while a server uses the folder
+///     .blooddb.lock                  held while a server uses the folder
 ///     state.json                     what the server has to remember about itself
 ///     aliases/data.json              every alias with its collection
 ///     collections/N/collection.json  the settings of a collection
@@ -44,7 +44,7 @@ fn sync_folder(path: str) needs { std.sys.Fs } fails { Failure } { try { std.sys
 /// Takes a folder for this server alone.
 fn Root.open(path: str) -> Root needs { std.sys.Fs } fails { Failure } {
     try { for d in ["collections", "aliases", "deleted"] { std.sys.Fs.make_dir_all("$path/$d")? } } catch { e => fail disk_failure(e) }
-    let lock = match try std.sys.Fs.try_lock_path("$path/.lock") {
+    let lock = match try std.sys.Fs.try_lock_path("$path/blooddb") {
         .Ok(.Some(l)) => move l,
         .Ok(.None) => fail Failure { kind: .Locked, why: "another server uses the folder $path" },
         .Err(e) => fail disk_failure(e),

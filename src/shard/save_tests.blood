@@ -1,6 +1,19 @@
 /// Shards that are closed, or lose their power, and are opened again.
 namespace blooddb.shard
 
+test "an entry's head comes back the same" {
+    let uuid = blooddb.api.PointId { is_uuid: true, high: 7, low: 9 }
+    let told = read_head(head_of([blooddb.api.PointId.number(5), uuid, blooddb.api.PointId.number(u64.MAX)], .Some(test_schema())))?
+    assert told.gone == [blooddb.api.PointId.number(5), blooddb.api.PointId.number(u64.MAX), uuid].to_vec()
+    assert told.schema is .Some(s) && s.vectors == test_schema().vectors
+    let plain = read_head(head_of([], .None))?
+    assert plain.gone.len() == 0 && plain.schema is .None
+    assert (try read_head([1u8, 0u8, 0u8])) is .Err(_)
+    let lying = Vec.zeroed_u8(16)
+    lying[0] = 9u8
+    assert (try read_head(lying)) is .Err(_)
+}
+
 priv fn Shard.last_op(s: Shard) -> u64 { std.sync.Mutex.with<Writer, u64>(s.writer, |mut w: Writer| -> u64 { w.op }) }
 
 test "a shard that's closed and opened again has the same points" (seed: u64) {
