@@ -2,7 +2,7 @@
 namespace blooddb.query
 
 /// Where the order starts.
-priv enum Start { Whole(blooddb.filter.WholeRange), Float(blooddb.filter.FloatRange) }
+enum Start { Whole(blooddb.filter.WholeRange), Float(blooddb.filter.FloatRange) }
 
 /// What one of the values of a field counts as, nothing if the order starts after it.
 priv fn Start.value(s: Start, kind: blooddb.field.Kind, text: [u8]) -> Option<OrderValue> {
@@ -53,6 +53,10 @@ pub fn OneShard.in_order(s: OneShard, by: blooddb.api.OrderBy, scope: Scope, lim
     let out: Vec<Hit> = []
     for i in s.from..s.to {
         let t = s.o.parts[i].table
+        if s.o.parts[i].piece.field_at(field.mark) is .Some(at) {
+            order_by_index(s.o, i, s.o.parts[i].piece.fields[at], start, order_rank(by), scope, limit, mut out)
+            continue
+        }
         for row in scope.rows(s.o, i) {
             let src = t.payload(row)
             if src.len() == 0 { continue }

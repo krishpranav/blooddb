@@ -122,10 +122,10 @@ test "linking stops if nobody needs it any more, and leaves no file" {
 test "a file that isn't a whole index is refused" {
     provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied } {
         std.sim.Disk.run(.Reset)?
-        for (what, why) in [(0u64, "the graph has no head"), (1, "the graph has no head"), (2, "the graph has no centre"), (3, "the graph has too few sketches")] {
+        for (what, why) in [(0u64, "the graph has no head"), (1, "the graph has no head"), (2, "the graph has no centre"), (3, "the graph has too few sketches"), (4, "the graph has no links")] {
             let w = blooddb.disk.PartsWriter.in_memory(0)
             w.begin(blooddb.disk.Key { kind: if what == 0 { 7 } else { HEAD } })
-            let head = [10u64, 16, 100, 1, 0, 0, 0]
+            let head = [10u64, 16, 100, if what == 4 { 0 } else { 1 }, 0, 0, 0]
             let centre = std.Vec.filled<u32>(40, 0)
             let done = try { w.add_u64s(head[0..if what == 1 { 6 } else { 7 }])?; w.begin(blooddb.disk.Key { kind: if what == 2 { 7 } else { CENTRE } }); w.add_u32s(centre)? }
             let parts = w.finish(.Often)?

@@ -1,0 +1,115 @@
+/// Collecting keys: each one that hasn't been there before gets the next number.
+namespace blooddb.terms
+
+struct Dictionary {
+    priv bytes: Vec<u8>,
+    /// Where each key ends in `bytes`.
+    priv ends: Vec<u64>,
+    /// A hash table: one more than the number of a key, or 0. Never more than half full.
+    priv places: Vec<u32>,
+    priv seed: u64,
+}
+
+priv const FIRST_PLACES: u64 = 64
+
+/// Looking for a key never takes so many steps by chance. If it does, somebody chose the keys so that
+/// it would, and another seed spreads them again.
+priv const MOST_STEPS: u64 = 256
+
+fn Dictionary.new() -> Dictionary { Dictionary { bytes: [], ends: [], places: std.Vec.filled<u32>(FIRST_PLACES, 0), seed: 0 } }
+fn Dictionary.len(d: Dictionary) -> u64 { d.ends.len() }
+
+@inline
+fn Dictionary.key(d: Dictionary, n: u32) -> [u8] {
+    let i = n.to_u64()
+    d.bytes[(if i == 0 { 0u64 } else { d.ends[i - 1] })..d.ends[i]]
+}
+
+/// The number of a key.
+fn Dictionary.number(mut d: Dictionary, key: [u8]) -> u32 {
+    let at = d.find(key) ?? { d.fill(d.places.len(), d.seed + 1); return d.number(key) }
+    if d.places[at] != 0 { return d.places[at] - 1 }
+    let n = d.ends.len().to_u32()
+    d.places[at] = n + 1
+    d.bytes.push_bytes(key)
+    d.ends.push(d.bytes.len())
+    if d.ends.len() * 2 > d.places.len() { d.fill(d.places.len() * 2, d.seed) }
+    n
+}
+
+/// The place where a key is or would be. None if that takes too long.
+@inline
+priv fn Dictionary.find(d: Dictionary, key: [u8]) -> Option<u64> {
+    let mask = d.places.len() - 1
+    let first = std.hash.wyhash(key, d.seed) & mask
+    for step in 0u64..MOST_STEPS {
+        let at = (first + step) & mask
+        if d.places[at] == 0 || d.key(d.places[at] - 1) == key { return .Some(at) }
+    }
+    .None
+}
+
+/// Spreads the keys over `count` places, a power of two.
+priv fn Dictionary.fill(mut d: Dictionary, count: u64, seed: u64) {
+    let places = std.Vec.filled<u32>(count, 0)
+    for n in 0..d.ends.len().to_u32() {
+        let at = std.hash.wyhash(d.key(n), seed) & (count - 1)
+        while places[at] != 0 { at = (at + 1) & (count - 1) }
+        places[at] = n + 1
+    }
+    d.places = places
+    d.seed = seed
+}
+
+/// The first 8 bytes of a key, as a number in the same order.
+priv fn start_of(key: [u8]) -> u64 {
+    if key.len() >= 8 { return std.bytes.load_u64_be(key, 0) }
+    let x = 0u64
+    for i in 0u64..8 { x = (x << 8) | (if i < key.len() { key[i].to_u64() } else { 0u64 }) }
+    x
+}
+
+/// The numbers of all keys, in the order of the keys.
+fn Dictionary.sorted(d: Dictionary) -> Vec<u32> {
+    // Most keys differ in their first bytes already.
+    let all: Vec<(u64, u32)> = [(start_of(d.key(n)), n) for n in 0..d.ends.len().to_u32()]
+    all.sort_unstable_by(|a: (u64, u32), b: (u64, u32)| -> std.Ordering {
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        std.bytes.cmp(d.key(a.1), d.key(b.1))
+    })
+    [x.1 for x in all]
+}
+
+test "equal keys get the same number, and they can be sorted" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let d = Dictionary.new()
+    let seen: std.Map<str, u32> = std.Map.new<str, u32>()
+    for _ in 0u64..3000 {
+        // Many words that start in the same way, and some that are the start of others.
+        let word = std.text.repeat("ab", random.below(7))
+        if random.below(3) == 0 { word = "$word${random.below(500)}" }
+        let n = d.number(std.bytes.of_str(word))
+        assert n == (seen.lookup(word) ?? d.len().to_u32() - 1)
+        seen.put(word, n)
+    }
+    assert d.len() == seen.len()
+    let words: Vec<str> = [std.text.from_utf8_lossy(d.key(n)) for n in d.sorted()]
+    let expected: Vec<str> = [w.clone() for w in seen.keys_view()]
+    expected.sort()
+    assert words == expected
+}
+
+test "keys that were chosen to meet at the same place are spread again" {
+    // All of them have the same place for the first seed, as long as the table has so many places.
+    let (chosen, i, places): (Vec<Vec<u8>>, u64, u64) = ([], 0, 2048)
+    while chosen.len() < 700 {
+        let key: Vec<u8> = []
+        key.push_u64_le(i)
+        if std.hash.wyhash(key, 0) & (places - 1) == 5 { chosen.push(key) }
+        i = i + 1
+    }
+    let d = Dictionary.new()
+    for k in 0..chosen.len() { assert d.number(chosen[k]) == k.to_u32() }
+    assert d.seed > 0 && d.places.len() == places
+    for k in 0..chosen.len() { assert d.number(chosen[k]) == k.to_u32() }
+}

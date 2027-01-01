@@ -1,0 +1,240 @@
+/// Answers that come from the indexes of fields have to be the same as those that come from the payloads.
+namespace blooddb.query
+
+priv fn body<T: blooddb.json.Read>(text: str) -> T fails { blooddb.json.Bad } { blooddb.json.parse<T>(text)? }
+
+/// The fields that get an index.
+priv fn indexed_fields() -> Vec<(str, str)> {
+    [
+        ("w", r#""keyword""#), ("n", r#""integer""#), ("f", r#""float""#), ("d", r#""datetime""#), ("u", r#""uuid""#), ("b", r#""bool""#),
+        ("t", r#"{"type":"text","scoring":true}"#), ("l[].n", r#""integer""#), ("l[].w", r#"{"type":"keyword","nested":"l"}"#),
+        ("l[].f", r#"{"type":"float","nested":"l"}"#), ("l[].t", r#"{"type":"text","scoring":true,"nested":"l"}"#),
+    ]
+}
+
+priv fn one_of(mut random: std.rand.Rng, all: [str]) -> str { all[random.below(all.len())].clone() }
+
+priv fn text(mut random: std.rand.Rng, least: u64) -> str {
+    std.text.join([one_of(mut random, ["red", "blue", "cat", "dog", "the", "a", "owl", "sea"]) for _ in 0..least + random.below(6)], " ")
+}
+
+/// Mostly a value that the index of the field keeps.
+priv fn one_value(mut random: std.rand.Rng, field: str) -> str {
+    if random.below(10) == 0 { return one_of(mut random, ["null", "[]", "{}", "\"x\"", "true", "4", "[[2]]"]) }
+    match field {
+        // Some fields have far more values than a filter lets points through.
+        "w" => if random.below(2) == 0 { "\"v${random.below(5000)}\"" } else { "\"${one_of(mut random, ["red", "blue", "", "a\\\"b", "\\u00e9", "x1", "x2", "x3", "x4"])}\"" },
+        "n" => one_of(mut random, ["0", "1", "2.0", "-7", "3", "9223372036854775807", "2.5"]),
+        "f" => one_of(mut random, ["0", "-0.0", "0.0", "1.5", "-1.5", "1e300", "7"]),
+        "d" => "\"${one_of(mut random, ["2020-01-01", "2020-01-01T10:00:00Z", "1969-05-05", "2021-07-01T00:00:00+02:00"])}\"",
+        "u" => "\"550e8400-e29b-41d4-a716-44665544000${random.below(4)}\"",
+        "b" => "${random.below(2) == 0}",
+        _ => "\"${text(mut random, 0)}\"",
+    }
+}
+
+/// One value, several of them, or none.
+priv fn one_member(mut random: std.rand.Rng, field: str) -> str {
+    match random.below(4) {
+        0 => "",
+        1 => "\"$field\":[${std.text.join([one_value(mut random, field) for _ in 0..random.below(5)], ",")}]",
+        _ => "\"$field\":${one_value(mut random, field)}",
+    }
+}
+
+priv fn members(mut random: std.rand.Rng, fields: [str]) -> str {
+    let all: Vec<str> = []
+    for f in fields { let m = one_member(mut random, f); if m != "" { all.push(m) } }
+    std.text.join(all, ",")
+}
+
+priv fn some_payload(mut random: std.rand.Rng) -> str {
+    let items = std.text.join(["{${members(mut random, ["n", "w", "f", "t"])}}" for _ in 0..random.below(4)], ",")
+    let own = members(mut random, ["w", "n", "f", "d", "u", "b", "t"])
+    if own == "" { "{\"l\":[$items]}" } else { "{$own,\"l\":[$items]}" }
+}
+
+/// A few changes to the points from 0 to `most`.
+priv fn some_changes(mut random: std.rand.Rng, most: u64) -> str {
+    let points = std.text.join(["{\"id\":${random.below(most)},\"vector\":[1],\"payload\":${some_payload(mut random)}}" for _ in 0u64..25], ",")
+    let gone = std.text.join(["${random.below(most)}" for _ in 0u64..6], ",")
+    let changed = random.below(most)
+    "{\"operations\":[{\"upsert\":{\"points\":[$points]}},{\"delete\":{\"points\":[$gone]}},{\"set_payload\":{\"payload\":${some_payload(mut random)},\"filter\":{\"must\":[{\"has_id\":[$changed]}]}}}]}"
+}
+
+priv fn some_filter(mut random: std.rand.Rng) -> str {
+    one_of(mut random, [
+        r#"{}"#, r#"{}"#, r#"{}"#, r#"{"must":[{"key":"w","match":{"value":"red"}}]}"#, r#"{"must_not":[{"key":"b","match":{"value":true}}]}"#,
+        r#"{"must":[{"key":"n","range":{"gte":1}}]}"#, r#"{"must":[{"has_id":[1,2,3,5,8,13,21,34]}]}"#, r#"{"must":[{"key":"w","match":{"value":"none"}}]}"#,
+        r#"{"must":[{"has_id":[4,55]}]}"#, r#"{"must":[{"has_id":[7,31,62]}]}"#,
+        r#"{"should":[{"is_empty":{"key":"w"}},{"key":"t","match":{"text":"cat"}}]}"#, r#"{"must":[{"key":"other","match":{"value":1}}]}"#,
+    ])
+}
+
+/// What a question about the collection is, and what it's asked with.
+priv struct Asked { kind: str, body: str }
+
+priv fn some_question(mut random: std.rand.Rng) -> Asked {
+    let filter = some_filter(mut random)
+    let limit = [0u64, 1, 2, 3, 10, 50, 1000][random.below(7)]
+    match random.below(3) {
+        0 => {
+            let key = one_of(mut random, ["w", "n", "u", "b", "l[].n", "l[].w"])
+            Asked { kind: "facet", body: "{\"key\":\"$key\",\"limit\":${std.num.max<u64>(limit, 1)},\"filter\":$filter,\"exact\":true}" }
+        }
+        1 => {
+            let key = one_of(mut random, ["n", "f", "f", "d", "l[].n", "l[].f"])
+            let start = if key == "d" { one_of(mut random, ["", ",\"start_from\":\"2020-01-01\""]) } else { one_of(mut random, ["", "", ",\"start_from\":0", ",\"start_from\":1.5", ",\"start_from\":-7"]) }
+            let way = one_of(mut random, ["asc", "desc"])
+            Asked { kind: "scroll", body: "{\"limit\":${std.num.max<u64>(limit, 1)},\"filter\":$filter,\"with_payload\":false,\"order_by\":{\"key\":\"$key\",\"direction\":\"$way\"$start}}" }
+        }
+        _ => {
+            let corpus = if random.below(3) == 0 { ",\"params\":{\"idf\":{\"corpus\":${some_filter(mut random)}}}" } else { "" }
+            let least = one_of(mut random, ["", "", ",\"score_threshold\":0.6"])
+            Asked { kind: "text", body: "{\"query\":{\"text\":\"${text(mut random, 1)}\"},\"using\":\"${one_of(mut random, ["t", "l[].t"])}\",\"limit\":$limit,\"filter\":$filter$corpus$least}" }
+        }
+    }
+}
+
+priv fn replied(store: blooddb.store.Store, s: blooddb.store.State, q: Asked) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    match try reply(store, s, q, mut out) { .Ok(_) => (), .Err(r) => return "refused: ${r.why}" }
+    // Which of two zeros a point shows is up to the order of its payload, or of the index.
+    (std.bytes.to_str(out.view_of()) ?? "?").replace("-0.0", "0.0")
+}
+
+priv struct Refusal { why: str }
+
+priv fn reply(store: blooddb.store.Store, s: blooddb.store.State, q: Asked, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+    try {
+        match q.kind {
+            "facet" => write_facet(s, body<blooddb.api.FacetRequest>(q.body)?, mut out)?,
+            "scroll" => write_scroll(s, .None, body<blooddb.api.ScrollRequest>(q.body)?, mut out)?,
+            _ => answer(store, s, "p", [Question.of(body<blooddb.api.QueryRequest>(q.body)?)], false, .Points, mut out)?,
+        }
+    } catch {
+        blooddb.json.Bad { why, .. } => fail Refusal { why: why.clone() },
+        blooddb.store.Failure { why, .. } => fail Refusal { why: why.clone() },
+    }
+}
+
+/// Carries out something with the collection "p" of a store.
+priv fn with_state<R>(s: blooddb.store.Store, f: |blooddb.store.State| -> R) -> R needs { std.sys.Fs } fails { blooddb.store.Failure } {
+    s.with<R>("p", |c: blooddb.store.Collection| -> R { c.with<R>(f) })?
+}
+
+priv fn set_up(s: blooddb.store.Store, shards: u64) needs { std.sys.Fs, blooddb.disk.Files } fails { blooddb.store.Failure, blooddb.json.Bad } {
+    let uuid = blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail blooddb.store.bad_input("uuid") }
+    s.create("p", body<blooddb.api.CreateCollection>("{\"vectors\":{\"size\":1,\"distance\":\"Dot\"},\"shard_number\":$shards}")?, uuid, blooddb.api.Moment { micros: 0 })?
+    for (path, schema) in indexed_fields() {
+        let wanted = body<blooddb.api.PayloadFieldSchema>(schema)?
+        let made = s.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>("p", |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+            try c.create_index(blooddb.api.Path.parse(path) ?? blooddb.api.Path.key("?"), .Some(wanted.clone()))
+        })?
+        if made is .Err(f) { fail f.clone() }
+    }
+}
+
+priv fn change(s: blooddb.store.Store, all: blooddb.api.UpdateOperations) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { blooddb.store.Failure } {
+    with_state<()>(s, |x: blooddb.store.State| -> () { for one in all.operations { let _ = try x.update(one, .None) } })?
+}
+
+/// How many parts have all indexes, and how many have none.
+priv fn parts_with(s: blooddb.store.State) -> (u64, u64) {
+    let (with_all, without) = (0u64, 0u64)
+    s.read([i for i in 0..s.slots.len()], |o: blooddb.shard.Opened| -> () {
+        for p in o.parts { if p.piece.has_fields(o.schema) { with_all = with_all + 1 } else { without = without + 1 } }
+    })
+    (with_all, without)
+}
+
+priv fn counts_of(s: blooddb.store.State) -> Vec<u64> { s.counted([i for i in 0..s.slots.len()]).values }
+
+@timeout(ms: 180000)
+test "facets, orders, texts and counts are the same with and without indexes" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let random = std.rand.seeded(seed)
+        let (plain, indexed) = (blooddb.store.Store.new(blooddb.store.Storage { }), blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?)
+        defer { plain.close(); indexed.close() }
+        let shards = 1 + random.below(3)
+        set_up(plain, shards)?
+        set_up(indexed, shards)?
+        let used = 0u64
+        for round in 0u64..8 {
+            let all = body<blooddb.api.UpdateOperations>(some_changes(mut random, 90))?
+            change(plain, all)?
+            change(indexed, all)?
+            // The newest points often aren't in any file yet.
+            if random.below(3) > 0 { indexed.save_all() }
+            if random.below(4) == 0 { let _ = indexed.improve(round, u64.MAX) }
+            used = used + with_state<(u64, u64)>(indexed, parts_with)?.0
+            assert with_state<Vec<u64>>(plain, counts_of)? == with_state<Vec<u64>>(indexed, counts_of)?
+            for _ in 0u64..60 {
+                let q = some_question(mut random)
+                let right = with_state<str>(plain, |s: blooddb.store.State| -> str { replied(plain, s, q) })?
+                let found = with_state<str>(indexed, |s: blooddb.store.State| -> str { replied(indexed, s, q) })?
+                if right != found { dbg("${q.kind} ${q.body}\n$right\n$found") }
+                assert right == found && !std.text.starts_with(right, "refused")
+            }
+        }
+        assert used > 0 && with_state<(u64, u64)>(plain, parts_with)?.0 == 0
+    }
+}
+
+test "a point with several texts comes once, with the score of its best one" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let s = blooddb.store.Store.new(blooddb.store.Storage { })
+        defer s.close()
+        set_up(s, 1)?
+        change(s, body<blooddb.api.UpdateOperations>(r#"{"operations":[{"upsert":{"points":[
+            {"id":1,"vector":[1],"payload":{"l":[{"t":"red cat dog owl"},{"t":"red red"},{"t":"cat red sea"}]}},
+            {"id":2,"vector":[1],"payload":{"l":[{"t":"red red"},{"t":"cat"}]}},
+            {"id":3,"vector":[1],"payload":{"l":[{"t":"cat"},{"t":"sea"},{"t":"dog"},{"t":"owl"},{"t":"a"},{"t":"the"}]}},
+            {"id":4,"vector":[1],"payload":{"l":[{"t":"red sea owl"}]}}
+        ]}}]}"#)?)?
+        let found = with_state<str>(s, |x: blooddb.store.State| -> str { replied(s, x, Asked { kind: "text", body: "{\"query\":{\"text\":\"red\"},\"using\":\"l[].t\"}" }) })?
+        let ids: Vec<str> = [std.text.split(part, ",")[0].clone() for part in std.text.split(found, "\"id\":")[1..]]
+        assert ids == ["2", "1", "4"]
+        let scores: Vec<str> = [std.text.split(part, "}")[0].clone() for part in std.text.split(found, "\"score\":")[1..]]
+        assert scores[0] == scores[1] && scores[1] != scores[2]
+    }
+}
+
+/// A text in a made-up language, in which a few words are in most texts and others in hardly any.
+priv fn skewed_text(mut random: std.rand.Rng, count: u64) -> str {
+    std.text.join([{ let u = random.unit(); "w${(u * u * u * u * 300.0).to_u64()}" } for _ in 0..count], " ")
+}
+
+@timeout(ms: 180000)
+test "the best of many texts are the same with and without an index" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let random = std.rand.seeded(seed)
+        let (plain, indexed) = (blooddb.store.Store.new(blooddb.store.Storage { }), blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?)
+        defer { plain.close(); indexed.close() }
+        set_up(plain, 1)?
+        set_up(indexed, 1)?
+        for round in 0u64..4 {
+            let points = std.text.join(["{\"id\":${random.below(3000)},\"vector\":[1],\"payload\":{\"n\":${random.below(200)},\"t\":\"${skewed_text(mut random, 1 + random.below(20))}\",\"l\":[{\"t\":\"${skewed_text(mut random, 3)}\"},{\"t\":\"${skewed_text(mut random, 2)}\"}]}}" for _ in 0u64..800], ",")
+            let all = body<blooddb.api.UpdateOperations>("{\"operations\":[{\"upsert\":{\"points\":[$points]}}]}")?
+            change(plain, all)?
+            change(indexed, all)?
+            if round != 2 { indexed.save_all() }
+            for _ in 0u64..25 {
+                let share = [1u64, 20, 150][random.below(3)]
+                let filter = one_of(mut random, ["{}", "{\"must\":[{\"key\":\"n\",\"range\":{\"lt\":$share}}]}", "{\"must\":[{\"has_id\":[1,2,3,4,5,6,7,8,9,10]}]}"])
+                let corpus = if random.below(4) == 0 { ",\"params\":{\"idf\":{\"corpus\":{\"must\":[{\"key\":\"n\",\"range\":{\"lt\":$share}}]}}}" } else { "" }
+                let words = skewed_text(mut random, if random.below(20) == 0 { 2000 } else { 1 + random.below(4) })
+                let how = one_of(mut random, ["\"$words\"", "\"$words\"", "{\"query\":\"$words\",\"scoring\":{\"bm25\":{\"k\":${one_of(mut random, ["0", "0.3", "9", "1e38"])},\"b\":${one_of(mut random, ["0", "0.5", "1"])}}}}"])
+                let q = Asked { kind: "text", body: "{\"query\":{\"text\":$how},\"using\":\"${one_of(mut random, ["t", "t", "l[].t"])}\",\"limit\":${1 + random.below(20)},\"filter\":$filter$corpus}" }
+                let right = with_state<str>(plain, |s: blooddb.store.State| -> str { replied(plain, s, q) })?
+                let found = with_state<str>(indexed, |s: blooddb.store.State| -> str { replied(indexed, s, q) })?
+                if right != found || std.text.starts_with(right, "refused") { dbg("${q.body}\n$right\n$found") }
+                assert right == found && !std.text.starts_with(right, "refused")
+            }
+        }
+    }
+}

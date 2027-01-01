@@ -1,0 +1,165 @@
+/// Counting how many rows have each value of a field.
+namespace blooddb.query
+
+/// The values that rows of one part have in a field, in order, and how many rows have each.
+struct Tally {
+    /// Which of the part's indexes knows the values. They are some of its terms then.
+    at: Option<u64>,
+    terms: Vec<u32>,
+    /// Without an index, the values themselves as one would keep them.
+    keys: Vec<Vec<u8>>,
+    counts: Vec<u32>,
+}
+
+/// With so many times as many values as rows, the values of the rows are sorted. Otherwise there's a
+/// counter for each value.
+priv const SPARSE: u64 = 16
+/// The row of a value that no row has had yet.
+priv const NO_ROW: u32 = 0xFFFF_FFFF
+
+/// Counts the values of the field in those rows of a part that are in the scope.
+fn tally(o: blooddb.shard.Opened, part: u64, field: blooddb.field.FieldSpec, scope: Scope) -> Tally {
+    let p = o.parts[part]
+    let at = p.piece.field_at(field.mark) ?? { return tally_payloads(p.table, field, scope.rows(o, part)) }
+    let x: view blooddb.terms.FieldIndex = p.piece.fields[at]
+    if scope.is_all() && p.table.is_whole() && x.is_by_row() {
+        return Tally { at: .Some(at), terms: [n for n in 0..x.terms.to_u32()], keys: [], counts: [x.count_of(n).to_u32() for n in 0..x.terms.to_u32()] }
+    }
+    let rows = scope.rows(o, part)
+    let (terms, counts) = if rows.len() * SPARSE < x.terms { count_few(x, rows) } else { count_many(x, rows) }
+    Tally { at: .Some(at), terms, keys: [], counts }
+}
+
+/// Calls `f` with every term of a row, more than once if several of its entries have it.
+priv fn each_term(x: blooddb.terms.FieldIndex, row: u32, f: |u32| -> ()) {
+    let (from, to) = x.entries_of(row)
+    for entry in from..to {
+        let terms = x.terms_of(entry)
+        for i in 0..terms.len() / 4 { f(std.bytes.load_u32_le(terms, i * 4)) }
+    }
+}
+
+priv fn count_few(x: blooddb.terms.FieldIndex, rows: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let (all, of_row): (Vec<u32>, Vec<u32>) = ([], [])
+    for row in rows {
+        of_row.clear()
+        each_term(x, row, |t: u32| -> () { of_row.push(t) })
+        if of_row.len() > 1 { of_row.sort(); of_row.dedup() }
+        all.append_cloned(of_row)
+    }
+    all.sort()
+    let (terms, counts): (Vec<u32>, Vec<u32>) = ([], [])
+    for t in all {
+        if terms.len() == 0 || terms[terms.len() - 1] != t { terms.push(t); counts.push(0) }
+        counts[counts.len() - 1] = counts[counts.len() - 1] + 1
+    }
+    (terms, counts)
+}
+
+priv fn count_many(x: blooddb.terms.FieldIndex, rows: [u32]) -> (Vec<u32>, Vec<u32>) {
+    let all = std.Vec.filled<u32>(x.terms, 0)
+    // The terms of an entry differ, but those of a row with several entries may not.
+    let last = std.Vec.filled<u32>(if x.is_by_row() { 0 } else { x.terms }, NO_ROW)
+    for row in rows {
+        each_term(x, row, |t: u32| -> () {
+            if last.len() > 0 { if last[t.to_u64()] == row { return }; last[t.to_u64()] = row }
+            all[t.to_u64()] = all[t.to_u64()] + 1
+        })
+    }
+    let terms: Vec<u32> = [t for t in 0..x.terms.to_u32() if all[t.to_u64()] > 0]
+    let counts: Vec<u32> = [all[t.to_u64()] for t in terms]
+    (terms, counts)
+}
+
+priv fn tally_payloads(t: blooddb.segment.Table, field: blooddb.field.FieldSpec, rows: [u32]) -> Tally {
+    let route = blooddb.payload.Route.of(field.path)
+    let d = blooddb.terms.Dictionary.new()
+    let (counts, last, key): (Vec<u32>, Vec<u32>, Vec<u8>) = ([], [], [])
+    for row in rows {
+        let payload = t.payload(row)
+        if payload.len() == 0 { continue }
+        let _ = blooddb.payload.any_item_at(payload, 0, route.stops, |x: blooddb.payload.Span| -> bool {
+            key.clear()
+            if !blooddb.terms.push_key(field.kind, x.of(payload), mut key) { return false }
+            let n = d.number(key).to_u64()
+            if n == counts.len() { counts.push(0); last.push(NO_ROW) }
+            if last[n] != row { last[n] = row; counts[n] = counts[n] + 1 }
+            false
+        })
+    }
+    let order = d.sorted()
+    Tally { at: .None, terms: [], keys: [d.key(n).to_vec() for n in order], counts: [counts[n.to_u64()] for n in order] }
+}
+
+/// The value number `i` as an index keeps it. `p`: the part that was counted.
+priv fn Tally.key(t: Tally, p: blooddb.shard.Part, i: u64) -> [u8] { if t.at is .Some(at) { p.piece.fields[at].key(t.terms[i]) } else { t.keys[i][..] } }
+
+/// A value, and how many points have it.
+struct Counted { key: Vec<u8>, count: u64 }
+
+/// Where a value is, and how often it comes in all parts together.
+@derive(Copy)
+priv struct Place { count: u64, part: u32, at: u32 }
+
+/// The most frequent values, the smaller ones first among those that are equally frequent.
+priv struct Top { limit: u64, all: Vec<Place>, least: u64 }
+
+/// Takes the next value. They have to come in order.
+priv fn Top.offer(mut t: Top, p: Place) {
+    if p.count <= t.least { return }
+    t.all.push(p)
+    if t.all.len() >= t.limit.saturating_mul(2).saturating_add(64) { t.settle() }
+}
+
+priv fn Top.settle(mut t: Top) {
+    t.all.sort_by(|a: Place, b: Place| -> std.Ordering { b.count.cmp(a.count) })
+    t.all.truncate(t.limit)
+    if t.all.len() == t.limit && t.limit > 0 { t.least = t.all[t.limit - 1].count }
+}
+
+/// The `limit` most frequent values of all parts together. `tallies` has one for each of `parts`.
+fn most_frequent(parts: [blooddb.shard.Part], tallies: [Tally], limit: u64) -> Vec<Counted> {
+    let top = Top { limit, all: [], least: 0 }
+    if limit == 0 { return [] }
+    if tallies.len() == 1 {
+        for i in 0..tallies[0].counts.len() { top.offer(Place { count: tallies[0].counts[i].to_u64(), part: 0, at: i.to_u32() }) }
+    } else { merge_tallies(parts, tallies, mut top) }
+    top.settle()
+    [Counted { key: tallies[x.part.to_u64()].key(parts[x.part.to_u64()], x.at.to_u64()).to_vec(), count: x.count } for x in top.all]
+}
+
+/// Goes through the values of all parts at once, in order.
+priv fn merge_tallies(parts: [blooddb.shard.Part], tallies: [Tally], mut top: Top) {
+    let next = std.Vec.filled<u64>(tallies.len(), 0)
+    loop {
+        // The parts whose next value is the smallest one.
+        let same: Vec<u64> = []
+        for i in 0..tallies.len() {
+            if next[i] == tallies[i].counts.len() { continue }
+            if same.len() == 0 { same.push(i); continue }
+            let first = same[0]
+            match std.bytes.cmp(tallies[i].key(parts[i], next[i]), tallies[first].key(parts[first], next[first])) {
+                .Less => { same.clear(); same.push(i) }
+                .Equal => same.push(i),
+                .Greater => (),
+            }
+        }
+        if same.len() == 0 { return }
+        let sum = Place { count: 0, part: same[0].to_u32(), at: next[same[0]].to_u32() }
+        for i in same { sum.count = sum.count + tallies[i].counts[next[i]].to_u64(); next[i] = next[i] + 1 }
+        top.offer(sum)
+    }
+}
+
+test "the most frequent values are those that sorting all of them puts first" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for _ in 0u64..50 {
+        let all: Vec<(u64, u32)> = [(random.below(6), at) for at in 0..random.below(400).to_u32()]
+        let t = Top { limit: 1 + random.below(40), all: [], least: 0 }
+        for (count, at) in all { t.offer(Place { count, part: 0, at }) }
+        t.settle()
+        let right: Vec<(u64, u32)> = [x for x in all if x.0 > 0]
+        right.sort_by(|a: (u64, u32), b: (u64, u32)| -> std.Ordering { b.0.cmp(a.0).then(a.1.cmp(b.1)) })
+        assert [(p.count, p.at) for p in t.all] == right[0..std.num.min<u64>(right.len(), t.limit)].to_vec()
+    }
+}

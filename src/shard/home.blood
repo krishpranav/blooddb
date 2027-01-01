@@ -3,6 +3,7 @@
 ///     manifest.json  what of all the other files counts
 ///     N.rows         the rows of a piece
 ///     N.graph        the links between the vectors of a piece, for one vector name
+///     N.field        the index of a payload field, for the rows of a piece
 ///     N.gone         which rows are gone
 ///     N.log          changes that the pieces don't know of yet
 namespace blooddb.shard
@@ -18,14 +19,24 @@ priv struct SavedGraph { of: u32, file: u64 }
 
 /// The files of a piece. That with the rows has the piece's number.
 @derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
-priv struct SavedPiece { number: u64, graphs: Vec<SavedGraph> }
+priv struct SavedPiece { number: u64, graphs: Vec<SavedGraph>, fields: Vec<SavedField> = [] }
 
-fn Piece.saved(p: Piece) -> SavedPiece { SavedPiece { number: p.number, graphs: [SavedGraph { of: p.indexes[i].of, file: p.indexes[i].file } for i in 0..p.indexes.len()] } }
+fn Piece.saved(p: Piece) -> SavedPiece {
+    SavedPiece { number: p.number, graphs: [SavedGraph { of: p.indexes[i].of, file: p.indexes[i].file } for i in 0..p.indexes.len()], fields: saved_fields(p.fields) }
+}
+
+fn saved_fields(all: [blooddb.terms.FieldIndex]) -> Vec<SavedField> { [SavedField { of: x.of, file: x.file } for x in all] }
+
+priv fn SavedPiece.field_file(p: SavedPiece, of: u64) -> Option<u64> {
+    for x in p.fields { if x.of == of { return .Some(x.file) } }
+    .None
+}
 
 /// The numbers of all files of a piece.
 fn Piece.files(p: Piece) -> Vec<u64> {
     let out: Vec<u64> = [p.number]
     for i in 0..p.indexes.len() { out.push(p.indexes[i].file) }
+    for x in p.fields { out.push(x.file) }
     out
 }
 
@@ -145,7 +156,12 @@ priv fn Home.open_into(h: Home, m: Manifest, mut out: Vec<Piece>) needs { bloodd
             // If the links can't be read, nothing is lost: the vectors get new ones.
             if (try h.open_graph(g.file, spec, segment)) is .Ok(x) { indexes.push_linear(move x) }
         }
-        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes })
+        let fields: Vec<blooddb.terms.FieldIndex> = []
+        for f in schema.fields {
+            let file = p.field_file(f.mark) ?? { continue }
+            if (try h.open_field(file, f, segment)) is .Ok(x) { fields.push(x) }
+        }
+        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes, fields, unfit: [] })
     }
     h.mark_all(m, out.view_linear())?
 }

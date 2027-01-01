@@ -17,6 +17,8 @@ pub struct Facts {
     pub bare: u64,
     /// The bytes of its largest vectors that have links.
     pub linked: u64,
+    /// Whether its payload fields have other indexes than they should have.
+    pub is_off: bool = false,
 }
 
 /// What the settings say about it.
@@ -80,6 +82,8 @@ pub enum Why {
     Gone,
     /// There are too many of them.
     Many,
+    /// A payload field has an index now, or none any more. Only the index is written, and no rows.
+    Fields,
 }
 
 /// Some pieces that should become one.
@@ -96,6 +100,8 @@ pub struct Choice {
 pub fn choose(all: [Facts], r: Rules, p: Pace) -> Option<Choice> {
     let order: Vec<u64> = [i for i in 0..all.len()]
     order.sort_by(|a: u64, b: u64| -> std.Ordering { all[b].size.cmp(all[a].size).then(a.cmp(b)) })
+    // That's quick, and helps every search with a filter.
+    for i in order { if all[i].is_off { return .Some(Choice { places: [i], why: .Fields, is_linked: all[i].linked > 0 }) } }
     let is_linking = is_due(all, r, p)
     for i in 0..order.len() {
         let first = all[order[i]]

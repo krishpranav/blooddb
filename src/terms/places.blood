@@ -1,0 +1,118 @@
+/// Places on a map in an order in which near ones are often near each other.
+///
+/// The map is cut into four parts, each of them into four again, and so on. The code of a place tells in
+/// which part it is on every level, so the places in any such part follow each other.
+namespace blooddb.terms
+
+/// The code of the place, and then its longitude and latitude, 8 bytes each.
+priv const PLACE_BYTES: u64 = 24
+
+/// A part of the map. It has its edges, except those at the 180th meridian and the north pole that
+/// belong to no other part.
+@derive(Copy, Eq, Show)
+pub struct Area { pub west: f64, pub south: f64, pub east: f64, pub north: f64 }
+
+priv const WORLD: Area = Area { west: -180.0, south: -90.0, east: 180.0, north: 90.0 }
+
+/// How many times the map is cut in both directions.
+priv const LEVELS: u64 = 32
+priv const STEPS: f64 = 4294967296.0
+
+/// The number of the step that `x` is on, of 2^32 steps between `low` and `high`.
+priv fn step_of(x: f64, low: f64, high: f64) -> u64 { std.num.min<u64>(((x - low) / (high - low) * STEPS).to_u64(), 0xFFFF_FFFF) }
+
+/// Puts a 0 before each of the 32 bits.
+priv fn spread(x: u64) -> u64 {
+    let a = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF
+    let b = (a | (a << 8)) & 0x00FF_00FF_00FF_00FF
+    let c = (b | (b << 4)) & 0x0F0F_0F0F_0F0F_0F0F
+    let d = (c | (c << 2)) & 0x3333_3333_3333_3333
+    (d | (d << 1)) & 0x5555_5555_5555_5555
+}
+
+priv fn code_of(p: blooddb.api.GeoPoint) -> u64 { (spread(step_of(p.lat, WORLD.south, WORLD.north)) << 1) | spread(step_of(p.lon, WORLD.west, WORLD.east)) }
+
+pub fn push_place(mut out: Vec<u8>, p: blooddb.api.GeoPoint) {
+    out.push_u64_be(code_of(p))
+    push_float(mut out, p.lon)
+    push_float(mut out, p.lat)
+}
+pub fn place_of(key: [u8]) -> blooddb.api.GeoPoint { blooddb.api.GeoPoint { lon: float_of(key[8..16]), lat: float_of(key[16..24]) } }
+
+/// A square of the map: the first of its codes, and on which level it is.
+@derive(Copy)
+priv struct Square { code: u64, level: u64, area: Area }
+
+priv fn Square.child(s: Square, i: u64) -> Square {
+    let a = s.area
+    let (x, y) = ((a.west + a.east) / 2.0, (a.south + a.north) / 2.0)
+    let (is_east, is_north) = (i & 1 == 1, i & 2 == 2)
+    let area = Area { west: if is_east { x } else { a.west }, east: if is_east { a.east } else { x }, south: if is_north { y } else { a.south }, north: if is_north { a.north } else { y } }
+    Square { code: s.code | (i << (62 - 2 * s.level)), level: s.level + 1, area }
+}
+
+priv fn Area.meets(a: Area, b: Area) -> bool { a.west <= b.east && b.west <= a.east && a.south <= b.north && b.south <= a.north }
+priv fn Area.has_all_of(a: Area, b: Area) -> bool { a.west <= b.west && a.east >= b.east && a.south <= b.south && a.north >= b.north }
+
+/// Areas are taken to be larger by so many degrees on each side: a place next to the edge of a square can
+/// have the code of the next one, because of rounding.
+priv const MARGIN: f64 = 1.0e-9
+
+/// Which of the sorted places may be in any of the areas: ranges of them, in order. Parts of the map with
+/// up to `few` places aren't cut any further. `before` tells how many places come before a code.
+pub fn cover(areas: [Area], count: u32, few: u32, before: |u64| -> u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let wide: Vec<Area> = [Area { west: a.west - MARGIN, south: a.south - MARGIN, east: a.east + MARGIN, north: a.north + MARGIN } for a in areas]
+    cover_square(wide, Square { code: 0, level: 0, area: WORLD }, (0, count), few, before, mut out)
+    out
+}
+
+priv fn cover_square(areas: [Area], s: Square, span: (u32, u32), few: u32, before: |u64| -> u32, mut out: Vec<(u32, u32)>) {
+    let (from, to) = span
+    if from >= to || !areas.any(|a: Area| -> bool { a.meets(s.area) }) { return }
+    if to - from <= few || s.level == LEVELS || areas.any(|a: Area| -> bool { a.has_all_of(s.area) }) {
+        // Together with the last range if they touch.
+        if out.len() > 0 && out[out.len() - 1].1 == from { out[out.len() - 1].1 = to } else { out.push((from, to)) }
+        return
+    }
+    let start = from
+    for i in 0u64..4 {
+        let end = if i == 3 { to } else { before(s.child(i + 1).code) }
+        cover_square(areas, s.child(i), (start, end), few, before, mut out)
+        start = end
+    }
+}
+
+priv fn code(lon: f64, lat: f64) -> u64 { code_of(blooddb.api.GeoPoint { lon, lat }) }
+
+test "the code of a place tells in which part of the map it is" {
+    assert spread(0xFFFF_FFFF) == 0x5555_5555_5555_5555 && spread(5) == 17
+    assert code(-180.0, -90.0) == 0 && code(180.0, 90.0) == u64.MAX
+    assert code(-1.0, -1.0) >> 62 == 0 && code(1.0, -1.0) >> 62 == 1 && code(-1.0, 1.0) >> 62 == 2 && code(1.0, 1.0) >> 62 == 3
+    let (p, key): (blooddb.api.GeoPoint, Vec<u8>) = (blooddb.api.GeoPoint { lon: 13.404954, lat: -52.520008 }, [])
+    push_place(mut key, p)
+    assert key.len() == PLACE_BYTES && place_of(key) == p
+}
+
+test "a cover has all places of the areas, and not many others" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let places: Vec<(u64, blooddb.api.GeoPoint)> = []
+    for _ in 0u64..3000 { let p = blooddb.api.GeoPoint { lon: random.unit() * 360.0 - 180.0, lat: random.unit() * 180.0 - 90.0 }; places.push((code_of(p), p)) }
+    places.sort_by(|a: (u64, blooddb.api.GeoPoint), b: (u64, blooddb.api.GeoPoint)| -> std.Ordering { a.0.cmp(b.0) })
+    let areas: Vec<Area> = []
+    for _ in 0..1 + seed % 2 {
+        let (west, south) = (random.unit() * 300.0 - 180.0, random.unit() * 150.0 - 90.0)
+        areas.push(Area { west, south, east: west + random.unit() * 60.0, north: south + random.unit() * 30.0 })
+    }
+    let ranges = cover(areas, 3000, 8, |code: u64| -> u32 { places.view_of().partition_point(|x: (u64, blooddb.api.GeoPoint)| -> bool { x.0 < code }).to_u32() })
+    let (inside, covered) = (0u64, 0u64)
+    for i in 0..places.len() {
+        let p = places[i].1
+        let is_wanted = areas.any(|a: Area| -> bool { a.has_all_of(Area { west: p.lon, east: p.lon, south: p.lat, north: p.lat }) })
+        let is_covered = ranges.any(|r: (u32, u32)| -> bool { r.0.to_u64() <= i && i < r.1.to_u64() })
+        if is_wanted { inside = inside + 1; assert is_covered }
+        if is_covered { covered = covered + 1 }
+    }
+    assert covered <= inside * 2 + 200
+    for i in 1..ranges.len() { assert ranges[i - 1].1 < ranges[i].0 }
+}

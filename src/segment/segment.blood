@@ -12,6 +12,8 @@ pub struct Segment {
     priv vectors: Vec<VectorPlaces>,
     /// For every row the number of the change that replaced or deleted it, 0 if none did.
     priv gone: Vec<std.sync.Atomic<u64>>,
+    /// A bit for every row that has such a number. Most have none, and then this is quicker to look at.
+    priv gone_bits: Vec<std.sync.Atomic<u64>>,
     priv gone_count: std.sync.Atomic<u64>,
     /// How many blocks the payloads take, and those of the rows that are gone.
     priv blocks: u64,
@@ -68,7 +70,7 @@ pub fn Segment.new(move parts: blooddb.disk.Parts) -> Segment fails { blooddb.di
         fail blooddb.disk.Damaged { why: "the segment's parts don't fit together" }
     }
     let (places, vectors) = (places_of(parts), vector_places(parts))
-    Segment { parts, count, numbers, version, places, vectors, gone: Vec.zeroed_atomic_u64(count), gone_count: std.sync.Atomic.new<u64>(0), blocks, gone_blocks: std.sync.Atomic.new<u64>(0) }
+    Segment { parts, count, numbers, version, places, vectors, gone: Vec.zeroed_atomic_u64(count), gone_bits: Vec.zeroed_atomic_u64(blooddb.math.steps(count, 64)), gone_count: std.sync.Atomic.new<u64>(0), blocks, gone_blocks: std.sync.Atomic.new<u64>(0) }
 }
 
 /// A segment in memory.
@@ -93,6 +95,13 @@ pub fn Segment.gone_count(s: Segment) -> u64 { s.gone_count.load(.Relaxed) }
 @inline
 pub fn Segment.gone_at(s: Segment, row: u32) -> u64 { std.sync.Atomic.load<u64>(s.gone[row.to_u64()], .Acquire) }
 
+/// The bits of 64 rows: which of them are gone, whoever looks.
+@inline
+priv fn Segment.gone_word(s: Segment, i: u64) -> u64 { std.sync.Atomic.load<u64>(s.gone_bits[i], .Acquire) }
+
+@inline
+priv fn Segment.is_gone(s: Segment, row: u32) -> bool { s.gone_word(row.to_u64() / 64) >> (row.to_u64() % 64) & 1 == 1 }
+
 /// How many blocks the payload of a row takes.
 priv fn Segment.blocks_at(s: Segment, row: u32) -> u64 {
     let (ends, at) = (s.parts.at(s.places.ends), row.to_u64() * 8)
@@ -105,6 +114,7 @@ pub fn Segment.mark_gone(s: Segment, row: u32, op: u64) -> u64 {
     if s.gone_at(row) != 0 { return 0 }
     let blocks = s.blocks_at(row)
     std.sync.Atomic.store<u64>(s.gone[row.to_u64()], op, .Release)
+    let _ = std.sync.Atomic.fetch_or<u64>(s.gone_bits[row.to_u64() / 64], 1u64 << (row.to_u64() % 64), .Release)
     let _ = std.sync.Atomic.fetch_add<u64>(s.gone_count, 1, .Relaxed)
     let _ = std.sync.Atomic.fetch_add<u64>(s.gone_blocks, blocks, .Relaxed)
     blocks
@@ -162,18 +172,26 @@ pub fn Table.is_whole(t: Table) -> bool { t.is_whole }
 /// Whether the row still counts.
 @inline
 pub fn Table.is_visible(t: Table, row: u32) -> bool {
-    if t.is_whole { return true }
-    let gone = t.segment.gone_at(row)
-    gone == 0 || gone > t.op
+    t.is_whole || !t.segment.is_gone(row) || t.segment.gone_at(row) > t.op
+}
+
+/// The rows that can't be seen any more.
+pub fn Table.gone_rows(t: Table) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.is_whole { return out }
+    for w in 0..t.segment.gone_bits.len() {
+        let left = t.segment.gone_word(w)
+        while left != 0 {
+            let row = (w * 64 + left.trailing_zeros()).to_u32()
+            if t.segment.gone_at(row) <= t.op { out.push(row) }
+            left = left & (left - 1)
+        }
+    }
+    out
 }
 
 /// How many rows can be seen.
-pub fn Table.visible_count(t: Table) -> u64 {
-    if t.is_whole { return t.segment.count }
-    let n = 0u64
-    for row in 0..t.segment.count.to_u32() { if t.is_visible(row) { n = n + 1 } }
-    n
-}
+pub fn Table.visible_count(t: Table) -> u64 { t.segment.count - t.gone_rows().len() }
 
 @inline
 pub fn Table.id(t: Table, row: u32) -> blooddb.api.PointId {
@@ -279,6 +297,16 @@ pub fn Table.vectors(t: Table, spec: VectorSpec) -> Option<Vectors> {
         })
     }
     .None
+}
+
+/// Whether a row has the vector with this number.
+pub fn Table.has_vector(t: Table, number: u32, row: u32) -> bool {
+    for i in 0..t.segment.vectors.len() {
+        if t.segment.vectors[i].number != number { continue }
+        let slots = t.segment.parts.at(t.segment.vectors[i].slots)
+        return slots.len() == 0 || std.bytes.load_u32_le(slots, row.to_u64() * 4) != NOWHERE
+    }
+    false
 }
 
 /// How many points have such a vector.

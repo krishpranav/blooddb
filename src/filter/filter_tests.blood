@@ -14,7 +14,7 @@ priv fn point_passes(id: str, payload: str, fields: [(str, str)], filter: str) -
     let segment = blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new([point], 1), schema.vectors)?
     let table = segment.table(1)
     let rule = Rule.of(blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str(filter))?, schema)
-    Matcher.new(rule, table, schema).has(0)
+    Matcher.new(rule, table, schema, []).has(0)
 }
 
 priv fn passes(payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {

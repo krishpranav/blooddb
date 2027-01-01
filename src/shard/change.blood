@@ -127,7 +127,7 @@ priv fn Gate.of(only: Option<blooddb.api.Filter>, o: Opened) -> Gate {
 }
 
 priv fn Gate.lets(g: Gate, o: Opened, spot: Spot) -> bool {
-    g.rule.is_all() || blooddb.filter.Matcher.new(g.rule, o.parts[spot.part.to_u64()].table, o.schema).has(spot.row)
+    g.rule.is_all() || blooddb.filter.Matcher.new(g.rule, o.parts[spot.part.to_u64()].table, o.schema, []).has(spot.row)
 }
 
 priv fn put(o: Opened, move points: Vec<blooddb.segment.NewPoint>, only: Option<blooddb.api.Filter>, mode: Mode) -> Effect {

@@ -19,6 +19,15 @@ pub fn Best.new(limit: u64) -> Best requires limit > 0 {
     Best { items: [], limit, floor: 0, room }
 }
 
+/// The best few of those that have at least the score `least`.
+pub fn Best.above(limit: u64, least: f32) -> Best requires limit > 0 {
+    Best { floor: if least == std.f32.NEG_INFINITY { 0 } else { blooddb.math.pack(u32.MAX, least) - 1 }, ..Best.new(limit) }
+}
+
+/// A candidate with a lower score can't be one of the best any more.
+@inline
+pub fn Best.least(b: Best) -> f32 { if b.floor == 0 { std.f32.NEG_INFINITY } else { blooddb.math.packed_score(b.floor) } }
+
 @inline
 pub fn Best.see(mut b: Best, item: u64) {
     if item <= b.floor { return }
@@ -37,6 +46,17 @@ pub fn Best.list(move b: Best) -> Vec<u64> {
     b.sort_out()
     let Best { items, .. } = move b
     items
+}
+
+test "nothing below the least score is kept, and the least score rises" {
+    let b = Best.above(2, 1.5)
+    for id in 0u32..100 { b.see(blooddb.math.pack(id, id.to_f32() / 10.0)) }
+    assert b.least() >= 1.5 && b.least() < 9.9
+    assert [blooddb.math.packed_id(x) for x in b.list()] == [99u32, 98].to_vec()
+    let few = Best.above(5, 1.5)
+    for (id, score) in [(0u32, 1.5f32), (u32.MAX, 1.5), (7, 1.4999), (8, -2.0)] { few.see(blooddb.math.pack(id, score)) }
+    assert [blooddb.math.packed_id(x) for x in few.list()] == [0u32, u32.MAX].to_vec()
+    assert Best.new(3).least() == std.f32.NEG_INFINITY
 }
 
 test "the best candidates are kept in order" (seed: u64) {

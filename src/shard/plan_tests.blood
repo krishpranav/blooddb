@@ -22,6 +22,12 @@ test "a single piece is linked once there's nothing else to do, if it's large en
     assert places([], rules(), calm()) == []
 }
 
+test "a missing index comes first, for one piece at a time" {
+    let all = [linked(800), Facts { is_off: true, ..linked(200) }, Facts { is_off: true, ..bare(20) }]
+    assert choose(all, rules(), busy()) == .Some(Choice { places: [1], why: .Fields, is_linked: true })
+    assert places([Facts { is_off: true, ..bare(1) }], rules(), busy()) == [0]
+}
+
 test "in calm times the smaller pieces go into a larger one once they are a fair share of it" {
     assert places([linked(800), bare(1)], rules(), calm()) == []
     assert places([bare(5), linked(800), bare(3), bare(1)], rules(), calm()) == [0u64, 2, 3].to_vec()

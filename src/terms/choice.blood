@@ -1,0 +1,159 @@
+/// Some of the terms of an index: those that a condition lets through.
+namespace blooddb.terms
+
+priv enum Picked {
+    /// All from `from` up to but without `to`.
+    All,
+    /// A few of them, sorted.
+    Few(Vec<u32>),
+    /// All in some ranges that are in order and don't touch.
+    Ranges(Vec<(u32, u32)>),
+    /// The bit of each one that is picked is set, and `from` has the first bit.
+    Many(Bits),
+}
+
+pub struct Choice {
+    priv from: u32,
+    priv to: u32,
+    priv picked: Picked,
+    /// All other terms instead.
+    priv is_not: bool,
+}
+
+/// So many terms are looked for one after another. With more, a bit for each term is quicker.
+priv const FEW: u64 = 8
+
+pub fn Choice.between(from: u32, to: u32) -> Choice { Choice { from, to: std.num.max<u32>(from, to), picked: .All, is_not: false } }
+
+/// The terms in `list`, which is sorted and has none of them twice, or all others.
+pub fn Choice.of(list: [u32], is_not: bool) -> Choice {
+    if list.len() == 0 { return Choice { is_not, ..Choice.between(0, 0) } }
+    let (from, to) = (list[0], list[list.len() - 1] + 1)
+    if (to - from).to_u64() == list.len() { return Choice { is_not, ..Choice.between(from, to) } }
+    if list.len() <= FEW { return Choice { from, to, picked: .Few(list.to_vec()), is_not } }
+    let bits = Bits.new((to - from).to_u64())
+    for t in list { bits.set((t - from).to_u64()) }
+    Choice { from, to, picked: .Many(bits), is_not }
+}
+
+/// The terms in some ranges that are in order and don't touch.
+pub fn Choice.in_ranges(ranges: [(u32, u32)]) -> Choice {
+    if ranges.len() == 0 { return Choice.between(0, 0) }
+    let (from, to) = (ranges[0].0, ranges[ranges.len() - 1].1)
+    if ranges.len() == 1 { return Choice.between(from, to) }
+    Choice { from, to, picked: .Ranges(ranges.to_vec()), is_not: false }
+}
+
+@inline
+pub fn Choice.has(c: Choice, term: u32) -> bool {
+    if term < c.from || term >= c.to { return c.is_not }
+    match c.picked {
+        .All => !c.is_not,
+        .Few(list) => { for t in list { if t == term { return !c.is_not } }; c.is_not }
+        .Ranges(all) => {
+            let i = all.view_of().partition_point(|r: (u32, u32)| -> bool { r.1 <= term })
+            (all[i].0 <= term) != c.is_not
+        }
+        .Many(bits) => bits.has((term - c.from).to_u64()) != c.is_not,
+    }
+}
+
+/// Whether an entry has any of the terms.
+@inline
+pub fn FieldIndex.has_any(x: FieldIndex, entry: u32, c: Choice) -> bool {
+    let (terms, at) = (x.terms_of(entry), 0u64)
+    while at < terms.len() {
+        if c.has(std.bytes.load_u32_le(terms, at)) { return true }
+        at = at + 4
+    }
+    false
+}
+
+/// Leaves those of the entries that have any of the terms, or those that have none if `is_wanted` is false.
+pub fn FieldIndex.keep_any(x: FieldIndex, mut entries: Vec<u32>, c: Choice, is_wanted: bool) {
+    let n = 0u64
+    if !(x.is_single() && c.picked is .All) {
+        for i in 0..entries.len() { let e = entries[i]; if x.has_any(e, c) == is_wanted { entries[n] = e; n = n + 1 } }
+        entries.truncate(n)
+        return
+    }
+    // Nearly all entries have one value, and nearly all choices are one range.
+    let (terms, count) = (x.parts.at(x.places.terms), c.to - c.from)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let term = std.bytes.load_u32_le(terms, e.to_u64() * 4)
+        let is_in = term >= c.from && term - c.from < count
+        entries[n] = e
+        if (is_in != c.is_not && term != NOTHING) == is_wanted { n = n + 1 }
+    }
+    entries.truncate(n)
+}
+
+/// Whether an entry has all of the terms.
+pub fn FieldIndex.has_all(x: FieldIndex, entry: u32, terms: [u32]) -> bool {
+    let own = x.terms_of(entry)
+    for t in terms {
+        let (low, high) = (0u64, own.len() / 4)
+        while low < high { let middle = (low + high) / 2; if std.bytes.load_u32_le(own, middle * 4) < t { low = middle + 1 } else { high = middle } }
+        if low * 4 == own.len() || std.bytes.load_u32_le(own, low * 4) != t { return false }
+    }
+    true
+}
+
+/// Calls `f` with the ranges of terms that are picked, whether they or all others are wanted.
+priv fn Choice.each_picked(c: Choice, f: |u32, u32| -> ()) {
+    match c.picked {
+        .All => if c.from < c.to { f(c.from, c.to) },
+        .Few(list) => for t in list { f(t, t + 1) },
+        .Ranges(all) => for r in all { f(r.0, r.1) },
+        .Many(bits) => bits.each(|i: u64| -> () { f(c.from + i.to_u32(), c.from + i.to_u32() + 1) }),
+    }
+}
+
+/// Calls `f` with ranges that have all terms of the choice. `terms`: how many the index has.
+fn Choice.each_range(c: Choice, terms: u32, f: |u32, u32| -> ()) {
+    if !c.is_not { c.each_picked(f); return }
+    let at = 0u32
+    c.each_picked(|from: u32, to: u32| -> () { if at < from { f(at, from) }; at = to })
+    if at < terms { f(at, terms) }
+}
+
+/// How many terms there are in the choice, if the index has `terms`.
+pub fn Choice.len(c: Choice, terms: u64) -> u64 {
+    let n = 0u64
+    c.each_range(terms.to_u32(), |from: u32, to: u32| -> () { n = n + (to - from).to_u64() })
+    n
+}
+
+/// How many holders the terms have together. Entries with several of them count several times.
+pub fn FieldIndex.holders_in(x: FieldIndex, c: Choice) -> u64 {
+    let sum = 0u64
+    c.each_range(x.terms.to_u32(), |from: u32, to: u32| -> () { let (a, b) = x.holder_span(from, to); sum = sum + b - a })
+    sum
+}
+
+/// With at least one of so many entries, a bit for each entry is quicker than sorting.
+priv const SPARSE: u64 = 512
+
+/// The entries that have any of the terms, in order.
+pub fn FieldIndex.entries_in(x: FieldIndex, c: Choice) -> Vec<u32> {
+    let (out, terms): (Vec<u32>, u64) = (Vec.with_capacity<u32>(x.holders_in(c)), 0)
+    let holders = x.parts.at(x.places.holders)
+    c.each_range(x.terms.to_u32(), |from: u32, to: u32| -> () {
+        let (a, b) = x.holder_span(from, to)
+        for i in a..b { out.push(std.bytes.load_u32_le(holders, i * 4)) }
+        terms = terms + (to - from).to_u64()
+    })
+    // The entries of a single term are in order already.
+    if terms <= 1 { out } else { each_once(move out, x.entries) }
+}
+
+/// Puts some of `all` entries in order, each of them once.
+pub fn each_once(move list: Vec<u32>, all: u64) -> Vec<u32> {
+    if list.len() < all / SPARSE { list.sort(); list.dedup(); return list }
+    let bits = Bits.new(all)
+    for e in list { bits.set(e.to_u64()) }
+    list.clear()
+    bits.each(|i: u64| -> () { list.push(i.to_u32()) })
+    list
+}
