@@ -8,9 +8,51 @@ pub struct Segment {
     priv numbers: u64,
     /// The version of all rows. 0 if every row has its own.
     priv version: u64,
+    priv places: Places,
+    priv vectors: Vec<VectorPlaces>,
     /// For every row the number of the change that replaced or deleted it, 0 if none did.
     priv gone: Vec<std.sync.Atomic<u64>>,
     priv gone_count: std.sync.Atomic<u64>,
+}
+
+/// Where the parts are that every reader needs.
+@derive(Copy)
+priv struct Places { numbers: blooddb.disk.Place, uuids: blooddb.disk.Place, versions: blooddb.disk.Place, ends: blooddb.disk.Place, payloads: blooddb.disk.Place }
+
+/// Where the vectors with one number are.
+@derive(Copy)
+priv struct VectorPlaces {
+    number: u32,
+    values: blooddb.disk.Place,
+    owners: blooddb.disk.Place,
+    slots: blooddb.disk.Place,
+    ends: blooddb.disk.Place,
+    dims: blooddb.disk.Place,
+}
+
+priv fn places_of(parts: blooddb.disk.Parts) -> Places {
+    Places {
+        numbers: parts.place(blooddb.disk.Key { kind: NUMBERS }),
+        uuids: parts.place(blooddb.disk.Key { kind: UUIDS }),
+        versions: parts.place(blooddb.disk.Key { kind: VERSIONS }),
+        ends: parts.place(blooddb.disk.Key { kind: PAYLOAD_ENDS }),
+        payloads: parts.place(blooddb.disk.Key { kind: PAYLOADS }),
+    }
+}
+
+priv fn vector_places(parts: blooddb.disk.Parts) -> Vec<VectorPlaces> {
+    let out: Vec<VectorPlaces> = []
+    for index in parts.indexes(VALUES) {
+        out.push(VectorPlaces {
+            number: index,
+            values: parts.place(blooddb.disk.Key { kind: VALUES, index }),
+            owners: parts.place(blooddb.disk.Key { kind: ROW_OF_SLOT, index }),
+            slots: parts.place(blooddb.disk.Key { kind: SLOT_OF_ROW, index }),
+            ends: parts.place(blooddb.disk.Key { kind: ENDS, index }),
+            dims: parts.place(blooddb.disk.Key { kind: DIMS, index }),
+        })
+    }
+    out
 }
 
 pub fn Segment.new(move parts: blooddb.disk.Parts) -> Segment fails { blooddb.disk.Damaged } {
@@ -22,7 +64,8 @@ pub fn Segment.new(move parts: blooddb.disk.Parts) -> Segment fails { blooddb.di
         || parts.get(blooddb.disk.Key { kind: PAYLOAD_ENDS }).len() != count * 8 {
         fail blooddb.disk.Damaged { why: "the segment's parts don't fit together" }
     }
-    Segment { parts, count, numbers, version, gone: Vec.zeroed_atomic_u64(count), gone_count: std.sync.Atomic.new<u64>(0) }
+    let (places, vectors) = (places_of(parts), vector_places(parts))
+    Segment { parts, count, numbers, version, places, vectors, gone: Vec.zeroed_atomic_u64(count), gone_count: std.sync.Atomic.new<u64>(0) }
 }
 
 /// A segment in memory.
@@ -33,6 +76,10 @@ pub fn Segment.in_memory<O: Origin>(o: O, specs: [VectorSpec]) -> Segment needs 
         .Err(e) => { w.abandon(); fail e }
     }
 }
+
+/// The same rows, which all became what they are with the change `version`. For a segment that was
+/// made before the change had its number.
+pub fn Segment.with_version(move s: Segment, version: u64) -> Segment { s.version = version; s }
 
 pub fn Segment.parts(s: Segment) -> view blooddb.disk.Parts from { s } { s.parts }
 
@@ -67,11 +114,11 @@ pub fn Segment.table(s: Segment, op: u64) -> Table {
     Table {
         segment: s,
         op,
-        numbers: s.parts.get(blooddb.disk.Key { kind: NUMBERS }),
-        uuids: s.parts.get(blooddb.disk.Key { kind: UUIDS }),
-        versions: s.parts.get(blooddb.disk.Key { kind: VERSIONS }),
-        ends: s.parts.get(blooddb.disk.Key { kind: PAYLOAD_ENDS }),
-        payloads: s.parts.get(blooddb.disk.Key { kind: PAYLOADS }),
+        numbers: s.parts.at(s.places.numbers),
+        uuids: s.parts.at(s.places.uuids),
+        versions: s.parts.at(s.places.versions),
+        ends: s.parts.at(s.places.ends),
+        payloads: s.parts.at(s.places.payloads),
         is_whole: s.gone_count() == 0,
     }
 }
@@ -178,23 +225,26 @@ pub struct Vectors {
 
 /// The vectors that `spec` tells of, if any row has one.
 pub fn Table.vectors(t: Table, spec: VectorSpec) -> Option<Vectors> {
-    let index = spec.number
-    if !t.segment.parts.has(blooddb.disk.Key { kind: VALUES, index }) { return .None }
-    let (dim, metric, number, is_multi, is_sparse) = match spec.form {
-        .Dense { dim, metric, number, is_multi } => (dim, metric, number, is_multi, false),
-        .Sparse { number } => (1u64, blooddb.math.Metric.Dot, number, false, true),
+    for i in 0..t.segment.vectors.len() {
+        if t.segment.vectors[i].number != spec.number { continue }
+        let there = t.segment.vectors[i]
+        let (dim, metric, number, is_multi, is_sparse) = match spec.form {
+            .Dense { dim, metric, number, is_multi } => (dim, metric, number, is_multi, false),
+            .Sparse { number } => (1u64, blooddb.math.Metric.Dot, number, false, true),
+        }
+        return .Some(Vectors {
+            number: spec.number,
+            rows: blooddb.math.Rows { bytes: t.segment.parts.at(there.values), dim, number, is_scaled: metric == .Cosine && number != .U8 },
+            owners: t.segment.parts.at(there.owners),
+            slots: t.segment.parts.at(there.slots),
+            ends: t.segment.parts.at(there.ends),
+            dims: t.segment.parts.at(there.dims),
+            metric,
+            is_multi,
+            is_sparse,
+        })
     }
-    .Some(Vectors {
-        number: index,
-        rows: blooddb.math.Rows { bytes: t.segment.parts.get(blooddb.disk.Key { kind: VALUES, index }), dim, number, is_scaled: metric == .Cosine && number != .U8 },
-        owners: t.segment.parts.get(blooddb.disk.Key { kind: ROW_OF_SLOT, index }),
-        slots: t.segment.parts.get(blooddb.disk.Key { kind: SLOT_OF_ROW, index }),
-        ends: t.segment.parts.get(blooddb.disk.Key { kind: ENDS, index }),
-        dims: t.segment.parts.get(blooddb.disk.Key { kind: DIMS, index }),
-        metric,
-        is_multi,
-        is_sparse,
-    })
+    .None
 }
 
 /// How many points have such a vector.
@@ -222,8 +272,9 @@ pub fn Vectors.values(v: Vectors, slot: u32) -> [u8] {
     v.rows.bytes[from * v.rows.stride()..to * v.rows.stride()]
 }
 
-/// The dimensions of a sparse vector.
+/// The dimensions of a sparse vector, nothing for others.
 pub fn Vectors.dims_of(v: Vectors, slot: u32) -> [u8] {
+    if !v.is_sparse { return v.dims[0..0] }
     let (from, to) = v.span(slot)
     v.dims[from * 4..to * 4]
 }
@@ -232,7 +283,7 @@ pub fn Vectors.dims_of(v: Vectors, slot: u32) -> [u8] {
 pub fn Vectors.of(v: Vectors, row: u32) -> Option<NewVector> {
     let slot = v.slot(row)
     if slot == NOWHERE { return .None }
-    .Some(NewVector { number: v.number, values: v.values(slot).to_vec(), dims: if v.is_sparse { v.dims_of(slot).to_vec() } else { [] } })
+    .Some(NewVector { number: v.number, values: v.values(slot).to_vec(), dims: v.dims_of(slot).to_vec() })
 }
 
 /// A row as a new point, to be changed and written again.

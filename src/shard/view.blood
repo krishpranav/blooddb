@@ -1,0 +1,94 @@
+/// What readers see: a list of segments that doesn't change any more.
+///
+/// A change makes a new list and puts it in the place of the old one. Whoever still reads the old
+/// list keeps everything in it alive. So readers never wait, and see all of a change or nothing.
+namespace blooddb.shard
+
+/// A segment and what was built for it.
+pub struct Piece {
+    /// The same for as long as the rows are the same.
+    pub number: u64,
+    pub segment: std.sync.Shared<blooddb.segment.Segment>,
+}
+
+pub struct View {
+    /// The last change that can be seen.
+    pub op: u64,
+    pub schema: std.sync.Shared<blooddb.segment.Schema>,
+    pub pieces: Vec<std.sync.Shared<Piece>>,
+}
+
+pub fn drop_piece(move p: Piece) { let Piece { segment, .. } = move p; segment.release() }
+
+pub fn drop_view(move v: View) {
+    let View { schema, pieces, .. } = move v
+    schema.release()
+    std.Vec.drain_with(move pieces) { move p => p.release_with({ move x => drop_piece(move x) }) }
+}
+
+/// Lets go of a view after reading it.
+pub fn let_go(move v: std.sync.Shared<View>) { v.release_with({ move x => drop_view(move x) }) }
+
+/// A segment while it's being read.
+pub struct Part {
+    pub piece: view Piece,
+    pub table: blooddb.segment.Table,
+}
+
+/// Everything there is to read in a view.
+pub struct Opened { pub op: u64, pub schema: view blooddb.segment.Schema, pub parts: Vec<Part> }
+
+/// Calls `f` with the open segments of a view.
+pub fn open(v: std.sync.Shared<View>, f: |Opened| -> ()) {
+    std.sync.Shared.with<View, ()>(v, |x: View| -> () { x.open(f) })
+}
+
+pub fn View.open(v: View, f: |Opened| -> ()) {
+    let pieces: Vec<Closed<Piece>> = []
+    for i in 0..v.pieces.len() { pieces.push(Closed<Piece> { it: v.pieces[i] }) }
+    std.sync.Shared.with<blooddb.segment.Schema, ()>(v.schema, |schema: blooddb.segment.Schema| -> () {
+        with_all<Piece>(pieces, |seen: [Seen<Piece>]| -> () {
+            let segments: Vec<Closed<blooddb.segment.Segment>> = []
+            for p in seen { segments.push(Closed<blooddb.segment.Segment> { it: p.it.segment }) }
+            with_all<blooddb.segment.Segment>(segments, |open: [Seen<blooddb.segment.Segment>]| -> () {
+                let parts: Vec<Part> = []
+                for i in 0..open.len() { parts.push(Part { piece: seen[i].it, table: open[i].it.table(v.op) }) }
+                f(Opened { op: v.op, schema, parts })
+            })
+        })
+    })
+}
+
+/// Where a point is: the place of its part, and its row there.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub part: u32, pub row: u32 }
+
+/// Finds a point. Newer parts come last, and are more likely to have what is asked for.
+pub fn Opened.find(o: Opened, id: blooddb.api.PointId) -> Option<Spot> {
+    let i = o.parts.len()
+    while i > 0 {
+        i = i - 1
+        if o.parts[i].table.find(id) is .Some(row) { if o.parts[i].table.is_visible(row) { return .Some(Spot { part: i.to_u32(), row }) } }
+    }
+    .None
+}
+
+/// All points that a filter lets through, part by part and sorted by id within each.
+pub fn Opened.matching(o: Opened, filter: blooddb.api.Filter) -> Vec<Spot> {
+    let rule = blooddb.filter.Rule.of(filter, o.schema)
+    let out: Vec<Spot> = []
+    for i in 0..o.parts.len() {
+        let matcher = blooddb.filter.Matcher.new(rule, o.parts[i].table, o.schema)
+        for row in 0..o.parts[i].table.count().to_u32() {
+            if o.parts[i].table.is_visible(row) && matcher.has(row) { out.push(Spot { part: i.to_u32(), row }) }
+        }
+    }
+    out
+}
+
+/// How many points there are.
+pub fn Opened.count(o: Opened) -> u64 {
+    let n = 0u64
+    for p in o.parts { n = n + p.table.visible_count() }
+    n
+}

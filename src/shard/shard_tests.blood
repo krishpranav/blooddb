@@ -1,0 +1,149 @@
+namespace blooddb.shard
+
+priv fn bytes_of(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    blooddb.math.encode(v, .F32, mut out)
+    out
+}
+
+priv fn test_schema() -> blooddb.segment.Schema {
+    blooddb.segment.Schema {
+        vectors: [
+            blooddb.segment.VectorSpec { name: "", number: 0, form: .Dense { dim: 2, metric: .Dot, number: .F32, is_multi: false } },
+            blooddb.segment.VectorSpec { name: "s", number: 4, form: .Sparse { number: .F32 } },
+        ],
+        fields: [],
+    }
+}
+
+priv fn some_id(mut random: std.rand.Rng) -> blooddb.api.PointId {
+    let n = random.below(30)
+    if n < 20 { blooddb.api.PointId.number(n) } else { blooddb.api.PointId { is_uuid: true, high: n % 3, low: n } }
+}
+
+priv fn some_point(mut random: std.rand.Rng) -> blooddb.segment.NewPoint {
+    let vectors: Vec<blooddb.segment.NewVector> = []
+    if random.below(4) > 0 { vectors.push(blooddb.segment.NewVector { number: 0, values: bytes_of([random.below(9).to_f64().to_f32(), 1.0f32]), dims: [] }) }
+    if random.below(3) == 0 { vectors.push(blooddb.segment.NewVector { number: 4, values: bytes_of([random.below(9).to_f64().to_f32()]), dims: [random.below(200).to_u8(), 0u8, 0u8, 0u8] }) }
+    let payload = if random.below(4) == 0 { "" } else { "{\"a\":${random.below(3)}}" }
+    blooddb.segment.NewPoint { id: some_id(mut random), payload: std.bytes.of_str(payload), vectors }
+}
+
+/// What a shard should have: every point with the number of its last change.
+priv struct Model { points: Vec<(blooddb.segment.NewPoint, u64)> }
+
+priv fn Model.find(m: Model, id: blooddb.api.PointId) -> Option<u64> {
+    for i in 0..m.points.len() { if m.points[i].0.id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Model.a_is(m: Model, i: u64, a: u64) -> bool { m.points[i].0.payload == std.bytes.of_str("{\"a\":$a}") || std.text.contains(std.text.from_utf8_lossy(m.points[i].0.payload), "\"a\":$a,") }
+
+/// The places of the points that a change is about. Nothing after a group with a missing one.
+priv fn Model.which(m: Model, ids: Option<Vec<blooddb.api.PointId>>, a: u64) -> (Vec<u64>, Option<blooddb.api.PointId>) {
+    let out: Vec<u64> = []
+    let missing: Option<blooddb.api.PointId> = .None
+    match ids {
+        .None => for i in 0..m.points.len() { if m.a_is(i, a) { out.push(i) } },
+        .Some(list) => for id in list { match m.find(id) { .Some(i) => out.push(i), .None => if missing is .None { missing = .Some(id) } } },
+    }
+    (out, missing)
+}
+
+priv fn put_into(mut p: blooddb.segment.NewPoint, v: blooddb.segment.NewVector) {
+    let others: Vec<blooddb.segment.NewVector> = [x.clone() for x in p.vectors if x.number != v.number]
+    others.push(v.clone())
+    others.sort_by(|x: blooddb.segment.NewVector, y: blooddb.segment.NewVector| -> std.Ordering { x.number.cmp(y.number) })
+    p.vectors = others
+}
+
+priv fn read_all(s: Shard) -> Vec<(blooddb.segment.NewPoint, u64)> {
+    let out: Vec<(blooddb.segment.NewPoint, u64)> = []
+    s.read(|o: Opened| -> () {
+        let tables: Vec<Seen<blooddb.segment.Table>> = []
+        for i in 0..o.parts.len() { tables.push(Seen<blooddb.segment.Table> { it: o.parts[i].table }) }
+        let m = Merged.of(tables, o.schema.vectors)
+        for row in 0..m.count() {
+            let spot = m.order[row]
+            let t = o.parts[spot.part.to_u64()].table.copy_row(spot.row, o.schema.vectors)
+            assert o.find(t.id) is .Some(found) && found == spot
+            out.push((t, m.version(row)))
+        }
+        assert out.len() == o.count()
+    })
+    out
+}
+
+priv fn filter_of(a: u64) -> blooddb.api.Filter {
+    blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str("{\"must\":[{\"key\":\"a\",\"match\":{\"value\":$a}}]}")) ?? blooddb.api.Filter { should: .None, min_should: .None, must: .None, must_not: .None }
+}
+
+test "a shard has what a simple model says after any changes" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Shard.new(test_schema())
+        let m = Model { points: [] }
+        for op in 1u64..120 {
+            let a = random.below(3)
+            let ids: Option<Vec<blooddb.api.PointId>> = if random.below(2) == 0 { .None } else { .Some([some_id(mut random) for _ in 0..1 + random.below(3)]) }
+            let of: Which = match ids { .Some(list) => .Ids(list.clone()), .None => .Matching(filter_of(a)) }
+            let (hit, missing) = m.which(ids, a)
+            let kind = random.below(12)
+            let change: Change = .Delete(.Ids([]))
+            let expected: Option<blooddb.api.PointId> = missing
+            if kind < 5 {
+                let points: Vec<blooddb.segment.NewPoint> = [some_point(mut random) for _ in 0..1 + random.below(4)]
+                let mode: Mode = match random.below(4) { 0 => .OnlyNew, 1 => .OnlyOld, _ => .All }
+                let only: Option<blooddb.api.Filter> = if random.below(3) == 0 { .Some(filter_of(a)) } else { .None }
+                let before = Model { points: m.points.clone() }
+                for p in points {
+                    match before.find(p.id) {
+                        .None => if mode == .OnlyOld { continue },
+                        .Some(i) => if mode == .OnlyNew || (only is .Some(_) && !before.a_is(i, a)) { continue },
+                    }
+                    match m.find(p.id) { .Some(i) => m.points[i] = (p.clone(), op), .None => m.points.push((p.clone(), op)) }
+                }
+                change = .Put { points, only, mode }
+                expected = .None
+            } else if kind == 5 {
+                m.points = [m.points[i].clone() for i in 0..m.points.len() if !hit.contains(i)]
+                change = .Delete(of)
+                expected = .None
+            } else if kind == 6 {
+                let points: Vec<blooddb.segment.NewPoint> = [some_point(mut random) for _ in 0..1 + random.below(4)]
+                let lost: Option<blooddb.api.PointId> = .None
+                for p in points {
+                    match m.find(p.id) {
+                        .None => if lost is .None { lost = .Some(p.id) },
+                        .Some(i) => { for v in p.vectors { put_into(mut m.points[i].0, v) }; m.points[i].1 = op }
+                    }
+                }
+                change = .PutVectors { points, only: .None }
+                expected = lost
+            } else if kind == 7 {
+                for i in hit { m.points[i] = (blooddb.segment.NewPoint { id: m.points[i].0.id, payload: m.points[i].0.payload.clone(), vectors: [v.clone() for v in m.points[i].0.vectors if v.number != 4] }, op) }
+                change = .DropVectors { of, numbers: [4] }
+            } else if kind == 8 {
+                for i in hit { m.points[i].0.payload = blooddb.payload.set(m.points[i].0.payload, .None, std.bytes.of_str(r#"{"b":7,"c":[1]}"#)); m.points[i].1 = op }
+                change = .SetPayload { of, with: std.bytes.of_str(r#"{"b":7,"c":[1]}"#), at: .None }
+            } else if kind == 9 {
+                for i in hit { m.points[i].0.payload = std.bytes.of_str("{\"a\":1}"); m.points[i].1 = op }
+                change = .ReplacePayload { of, with: std.bytes.of_str("{\"a\":1}") }
+            } else if kind == 10 {
+                for i in hit { m.points[i].0.payload = blooddb.payload.remove(m.points[i].0.payload, blooddb.payload.Route { stops: [blooddb.payload.key_stop("b")] }); m.points[i].1 = op }
+                change = .DropKeys { of, keys: [blooddb.api.Path { first: "b", rest: [] }] }
+            } else {
+                for i in hit { m.points[i].0.payload = []; m.points[i].1 = op }
+                change = .ClearPayload(of)
+            }
+            let done = s.apply(move change) ?? Done { op: 0, missing: .None }
+            assert done.op == op && done.missing == expected
+            m.points.sort_by(|x: (blooddb.segment.NewPoint, u64), y: (blooddb.segment.NewPoint, u64)| -> std.Ordering { x.0.id.cmp(y.0.id) })
+            assert read_all(s) == m.points
+        }
+        let pieces = 0u64
+        s.read(|o: Opened| -> () { pieces = o.parts.len() })
+        assert pieces <= 2 * GROUP_OF_PIECES
+        s.close()
+    }
+}

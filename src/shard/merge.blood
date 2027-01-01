@@ -1,0 +1,76 @@
+/// Making one segment out of several.
+namespace blooddb.shard
+
+/// The visible rows of several tables as one, sorted by id.
+pub struct Merged {
+    priv tables: [Seen<blooddb.segment.Table>],
+    priv specs: [blooddb.segment.VectorSpec],
+    priv order: Vec<Spot>,
+    /// The vectors of each table, for each of the specs.
+    priv vectors: Vec<Option<blooddb.segment.Vectors>>,
+}
+
+pub fn Merged.of(tables: [Seen<blooddb.segment.Table>], specs: [blooddb.segment.VectorSpec]) -> Merged {
+    let vectors: Vec<Option<blooddb.segment.Vectors>> = []
+    for i in 0..tables.len() { for j in 0..specs.len() { vectors.push(tables[i].it.vectors(specs[j])) } }
+    Merged { tables, specs, order: sorted_rows(tables), vectors }
+}
+
+/// Goes through all tables at once and always takes the smallest id.
+priv fn sorted_rows(tables: [Seen<blooddb.segment.Table>]) -> Vec<Spot> {
+    let total = 0u64
+    let next: Vec<u32> = []
+    let ids: Vec<Option<blooddb.api.PointId>> = []
+    for t in tables {
+        total = total + t.it.count()
+        next.push(0)
+        ids.push(.None)
+    }
+    for i in 0..tables.len() { ids[i] = next_visible(tables[i].it, mut next[i]) }
+    let out: Vec<Spot> = Vec.with_capacity<Spot>(total)
+    loop {
+        let best: Option<(u64, blooddb.api.PointId)> = .None
+        for i in 0..ids.len() {
+            if ids[i] is .Some(id) { if best is .Some(b) { if id < b.1 { best = .Some((i, id)) } } else { best = .Some((i, id)) } }
+        }
+        let (i, _) = best ?? { return out }
+        out.push(Spot { part: i.to_u32(), row: next[i] })
+        next[i] = next[i] + 1
+        ids[i] = next_visible(tables[i].it, mut next[i])
+    }
+}
+
+/// Moves `row` on to a visible one and returns its id.
+priv fn next_visible(t: blooddb.segment.Table, mut row: u32) -> Option<blooddb.api.PointId> {
+    while row.to_u64() < t.count() {
+        if t.is_visible(row) { return .Some(t.id(row)) }
+        row = row + 1
+    }
+    .None
+}
+
+/// Where the vectors of a row are in `m.vectors`.
+priv fn Merged.place(m: Merged, number: u32, row: u64) -> u64 {
+    let first = m.order[row].part.to_u64() * m.specs.len()
+    for i in 0..m.specs.len() { if m.specs[i].number == number { return first + i } }
+    m.vectors.len()
+}
+
+impl blooddb.segment.Origin for Merged {
+    fn count(o: Merged) -> u64 { o.order.len() }
+    fn id(o: Merged, row: u64) -> blooddb.api.PointId { let s = o.order[row]; o.tables[s.part.to_u64()].it.id(s.row) }
+    fn version(o: Merged, row: u64) -> u64 { let s = o.order[row]; o.tables[s.part.to_u64()].it.version(s.row) }
+    fn payload(o: Merged, row: u64) -> [u8] { let s = o.order[row]; o.tables[s.part.to_u64()].it.payload(s.row) }
+    fn has(o: Merged, vector: u32, row: u64) -> bool {
+        let i = o.place(vector, row)
+        i < o.vectors.len() && (match o.vectors[i] { .Some(v) => v.slot(o.order[row].row) != blooddb.segment.NOWHERE, .None => false })
+    }
+    fn values(o: Merged, vector: u32, row: u64) -> [u8] {
+        if o.vectors[o.place(vector, row)] is .Some(v) { return v.values(v.slot(o.order[row].row)) }
+        o.tables[0].it.payload(0)[0..0]
+    }
+    fn dims(o: Merged, vector: u32, row: u64) -> [u8] {
+        if o.vectors[o.place(vector, row)] is .Some(v) { return v.dims_of(v.slot(o.order[row].row)) }
+        o.tables[0].it.payload(0)[0..0]
+    }
+}
