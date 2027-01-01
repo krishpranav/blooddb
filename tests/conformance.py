@@ -30,10 +30,11 @@ HTTP_PORT, GRPC_PORT = 6533, 6534
 START_SECONDS = 30
 
 
-def start(server, folder):
-    """Start the server with an empty storage folder and wait until it answers."""
-    shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(parents=True)
+def start(server, folder, keep=False):
+    """Start the server and wait until it answers. Its storage folder is empty then, unless `keep`."""
+    if not keep:
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
     env = {
         **os.environ,
         "QDRANT__STORAGE__STORAGE_PATH": str(folder / "storage"),

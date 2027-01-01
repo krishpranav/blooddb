@@ -47,7 +47,7 @@ pub fn Shard.unsaved(s: Shard) -> u64 {
 /// Saves the shard. `meanwhile` is called whenever other threads can change it, so that tests can do
 /// that too.
 fn Shard.save_while(s: Shard, h: Home, mut m: Manifest, meanwhile: () -> ()) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let found = std.sync.Mutex.with<Writer, Result<Option<Cut>, Trouble>>(s.writer, |mut w: Writer| -> Result<Option<Cut>, Trouble> { try s.cut(h, mut w, m) })
+    let found = std.sync.Mutex.with<Writer, Result<Option<Cut>, Trouble>>(s.writer, |mut w: Writer| -> Result<Option<Cut>, Trouble> { try s.cut(h, mut w) })
     match move found {
         .Err(e) => fail e,
         .Ok(.None) => (),
@@ -70,9 +70,9 @@ fn Shard.save_while(s: Shard, h: Home, mut m: Manifest, meanwhile: () -> ()) nee
     }
 }
 
-/// Takes the shard as it is, and starts a new log. None if the disk has everything already.
-priv fn Shard.cut(s: Shard, h: Home, mut w: Writer, m: Manifest) -> Option<Cut> needs { std.sys.Fs } fails { Trouble } {
-    if w.logged <= m.op && !w.is_changed { return .None }
+/// Takes the shard as it is, and starts a new log. None if the files have everything already.
+priv fn Shard.cut(s: Shard, h: Home, mut w: Writer) -> Option<Cut> needs { std.sys.Fs } fails { Trouble } {
+    if !w.is_changed { return .None }
     let log = w.next
     s.start_log(h, mut w)?
     let view = s.view_now()

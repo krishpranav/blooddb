@@ -5,7 +5,7 @@ namespace blooddb.shard
 struct Writer {
     /// The number of the last change.
     op: u64,
-    /// The number of the last change that did something, and so is in the log.
+    /// The number of the last change that is in the log.
     logged: u64,
     /// The number of the next piece or file.
     next: u64,
@@ -15,7 +15,7 @@ struct Writer {
     log: Option<blooddb.disk.LogFile>,
     /// Pieces with files that were replaced since the last save.
     dropped: Vec<u64>,
-    /// Whether there has to be a new manifest, even if no points changed.
+    /// Whether there is something that the files of the pieces don't have.
     is_changed: bool,
 }
 
@@ -145,7 +145,8 @@ priv fn Shard.apply_locked(s: Shard, mut w: Writer, mut held: Option<Change>) ->
     Done { op: w.op, missing }
 }
 
-/// Writes a change into the log and then shows it to the readers.
+/// Writes a change into the log and then shows it to the readers. One that changes nothing is
+/// written too, so that its number is never given to another one.
 priv fn Shard.carry_out(s: Shard, mut w: Writer, view: std.sync.Shared<View>, gone: [Spot], move points: Vec<blooddb.segment.NewPoint>, specs: [blooddb.segment.VectorSpec], schema: Option<blooddb.segment.Schema>) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     if points.len() > 0 {
         // The rows that are gone needn't be told of: there are new ones with the same ids.
@@ -157,6 +158,8 @@ priv fn Shard.carry_out(s: Shard, mut w: Writer, view: std.sync.Shared<View>, go
         open(view, |o: Opened| -> () { ids = [o.parts[x.part.to_u64()].table.id(x.row) for x in gone] })
         s.write_entry(mut w, head_of(ids, schema), [])?
         s.show(mut w, view, gone, .None, schema)
+    } else {
+        s.write_entry(mut w, head_of([], .None), [])?
     }
 }
 
@@ -171,7 +174,6 @@ priv fn Shard.write_entry(s: Shard, mut w: Writer, head: [u8], body: [u8]) needs
         if done is .Err(e) { fail no_disk(e) }
     }
     w.logged = w.op
-    s.sync.note(w.op)
 }
 
 /// Starts another log, where changes go from now on.
@@ -194,6 +196,8 @@ fn Shard.show(s: Shard, mut w: Writer, view: std.sync.Shared<View>, gone: [Spot]
     if move segment is .Some(x) { added.push_linear(std.sync.Shared.new<Piece>(Piece { number: w.new_number(), segment: move x, is_saved: false })) }
     let _ = std.sync.Atomic.fetch_add<u64>(s.replaced, mark(view, gone, w.op), .Relaxed)
     s.publish(next_view(view, w.op, move added, [], schema))
+    w.is_changed = true
+    s.sync.note(w.op)
 }
 
 /// Marks rows of a view as gone. Returns how many blocks their payloads take.

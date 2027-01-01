@@ -15,16 +15,17 @@ pub fn Shard.open(folder: str) -> Shard needs { std.sys.Fs, blooddb.disk.Files }
     let next = if files.len() > 0 { files[files.len() - 1].number + 1 } else { 1u64 }
     let logs: Vec<u64> = [f.number for f in files if f.kind == "log" && f.number >= m.log]
     let s = Shard.with(h.open_pieces(m)?, m.schema.schema(), m.clone(), .Some(h.clone()), next)
-    match try s.restore(h, logs) { .Ok(_) => s, .Err(e) => { s.close(); fail e } }
+    match try s.restore(h, m, logs) { .Ok(_) => s, .Err(e) => { s.close(); fail e } }
 }
 
 /// Repeats the changes that are only in logs, and saves the result. So damaged logs are of no
 /// interest any more when the next change comes.
-priv fn Shard.restore(s: Shard, h: Home, logs: [u64]) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+priv fn Shard.restore(s: Shard, h: Home, m: Manifest, logs: [u64]) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let trail = std.sync.Mutex.with<Writer, blooddb.disk.Trail>(s.writer, |mut w: Writer| -> blooddb.disk.Trail { blooddb.disk.Trail.after(w.op) })
     for n in logs { s.redo_all(h, n, mut trail)? }
     std.sync.Mutex.with<Writer, Result<(), Trouble>>(s.writer, |mut w: Writer| -> Result<(), Trouble> {
-        if !trail.is_whole { w.is_changed = true }
+        // The numbers of changes that did nothing are only in the log, which goes now.
+        if w.op > m.op || !trail.is_whole { w.is_changed = true }
         try s.start_log(h, mut w)
     })?
     s.save()?
@@ -56,6 +57,7 @@ priv fn Shard.repeat(s: Shard, op: u64, gone: [blooddb.api.PointId], move added:
     std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
         w.op = op
         w.logged = op
+        if gone.len() == 0 && held is .None && schema is .None { return }
         let view = s.view_now()
         let spots: Vec<Spot> = []
         open(view, |o: Opened| -> () { for id in gone { if o.find(id) is .Some(spot) { spots.push(spot) } } })
@@ -63,7 +65,6 @@ priv fn Shard.repeat(s: Shard, op: u64, gone: [blooddb.api.PointId], move added:
         let_go(move view)
         s.tidy(mut w)
     })
-    s.sync.note(op)
 }
 
 priv fn read_body(body: [u8]) -> blooddb.segment.Segment fails { Trouble } {

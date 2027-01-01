@@ -1,0 +1,195 @@
+/// Servers that are stopped, or lose their power, and are started again in the same folder.
+namespace blooddb.rest
+
+/// A request that changes something.
+struct Order { method: http.Method, address: str, body: str }
+
+/// Two of the names differ only in their case, which some file systems don't see.
+priv fn some_name(mut random: std.rand.Rng) -> str { ["a", "a", "a", "A", "..b"][random.below(5)].clone() }
+
+priv fn new_collection(mut random: std.rand.Rng) -> str {
+    let id = random.below(1000) + 1000
+    let hash = if random.below(2) == 0 { "" } else { ", \"sharding_method\": \"auto\"" }
+    """
+    {"vectors": {"v": {"size": 2, "distance": "Dot"}}, "shard_number": ${1 + random.below(2)}$hash,
+     "uuid": "00000000-0000-4000-8000-00000000$id", "created_at": "2027-01-01T00:00:0${random.below(10)}Z", "metadata": {"n": $id}}
+    """
+}
+
+priv fn some_points(mut random: std.rand.Rng) -> str {
+    let all: Vec<str> = [r#"{"id": ${random.below(25)}, "vector": {"v": [${random.below(9)}, 1]}, "payload": {"n": ${random.below(4)}, "t": "${random.below(100)}"}}"# for _ in 0..1 + random.below(6)]
+    "{\"points\": [${std.text.join(all, ", ")}]}"
+}
+
+priv fn some_alias_change(mut random: std.rand.Rng, name: str) -> str {
+    let alias = ["x", "y/z"][random.below(2)]
+    let one = match random.below(4) {
+        0 => r#"{"delete_alias": {"alias_name": "$alias"}}"#,
+        1 => r#"{"rename_alias": {"old_alias_name": "x", "new_alias_name": "y/z"}}"#,
+        _ => r#"{"create_alias": {"collection_name": "$name", "alias_name": "$alias"}}"#,
+    }
+    "{\"actions\": [$one]}"
+}
+
+/// A random request. Many of them make no sense, as there's no such collection or index.
+priv fn some_order(mut random: std.rand.Rng) -> Order {
+    let name = some_name(mut random)
+    let at = "/collections/$name"
+    match random.below(20) {
+        0 | 1 | 2 => Order { method: .Put, address: at, body: new_collection(mut random) },
+        3 => Order { method: .Delete, address: at, body: "" },
+        4 => Order { method: .Post, address: "/collections/aliases", body: some_alias_change(mut random, name) },
+        5 => Order { method: .Patch, address: at, body: r#"{"optimizers_config": {"indexing_threshold": ${random.below(100) * 1000}}}"# },
+        6 => Order { method: .Put, address: "$at/index?wait=true", body: r#"{"field_name": "n", "field_schema": "${["integer", "keyword"][random.below(2)]}"}"# },
+        7 => Order { method: .Delete, address: "$at/index/n?wait=true", body: "" },
+        8 => Order { method: .Put, address: "$at/vectors/w?wait=true", body: r#"{"dense": {"size": 1, "distance": "Cosine"}}"# },
+        9 => Order { method: .Delete, address: "$at/vectors/${["v", "w"][random.below(2)]}?wait=true", body: "" },
+        10 => Order { method: .Post, address: "$at/points/delete?wait=true", body: r#"{"filter": {"must": [{"key": "n", "match": {"value": ${random.below(4)}}}]}}"# },
+        11 => Order { method: .Post, address: "$at/points/payload?wait=true", body: r#"{"payload": {"n": ${random.below(4)}}, "points": [1, 2, 3, 4, 5, 6, 7]}"# },
+        12 => Order { method: .Put, address: "$at/points/vectors?wait=true", body: r#"{"points": [{"id": ${random.below(25)}, "vector": {"w": [1]}}]}"# },
+        13 => Order { method: .Put, address: "/quotas", body: r#"{"config": {"enabled": false, "max_disk_usage_percent": ${random.below(90) + 5}}}"# },
+        _ => Order { method: .Put, address: "$at/points?wait=true", body: some_points(mut random) },
+    }
+}
+
+/// Everything that a server has, as text.
+priv fn everything(s: Server) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let parts: Vec<str> = [ask(s, .Get, "/collections", ""), ask(s, .Get, "/aliases", ""), blooddb.json.to_text(s.quotas.status().config)]
+    for name in s.store.names() {
+        parts.push(ask(s, .Get, "/collections/$name", ""))
+        parts.push(post(s, "/collections/$name/points/scroll", r#"{"limit": 1000, "with_vector": true}"#))
+    }
+    std.text.join(parts, "\n")
+}
+
+/// The answer to a request.
+priv fn Server.carry_out(s: Server, o: Order) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } { ask(s, o.method, o.address, o.body) }
+
+priv fn setup_in(folder: str) -> Setup { Setup { storage: blooddb.store.Storage { storage_path: folder.clone() }, processors: 2 } }
+
+test "a server on the disk answers like one in memory, also after a new start" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let twin = Server.new(Setup { processors: 2 })
+        defer twin.close()
+        let s = Server.open(setup_in(place.path()))?
+        for _ in 0u64..80 {
+            let order = some_order(mut random)
+            let (mine, other) = (s.carry_out(order), twin.carry_out(order))
+            assert mine == other
+            match random.below(12) {
+                0 => s.store.save_all(),
+                1 => s.tend(random.below(10)),
+                2 | 3 => {
+                    if random.below(2) == 0 { s.store.save_all() }
+                    s.close()
+                    s = Server.open(setup_in(place.path()))?
+                }
+                _ => (),
+            }
+            let (now, wanted) = (everything(s), everything(twin))
+            assert now == wanted
+        }
+        s.close()
+    }
+}
+
+test "a folder belongs to one server at a time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        let other = try Server.open(setup_in(place.path()))
+        s.close()
+        match move other {
+            .Ok(x) => { x.close(); assert false }
+            .Err(e) => { assert e.kind == .Locked }
+        }
+        Server.open(setup_in(place.path()))?.close()
+    }
+}
+
+/// So many requests a test makes, and so many of them before the power can fail.
+priv const ORDERS: u64 = 20
+priv const EARLY: u64 = 4
+
+/// The same requests every time. The first ones have to do with each other, or nothing would happen.
+priv fn orders_of(seed: u64) -> Vec<Order> {
+    let random = std.rand.seeded(seed)
+    let out: Vec<Order> = [Order { method: .Put, address: "/collections/a", body: new_collection(mut random) }, Order { method: .Put, address: "/collections/a/points?wait=true", body: some_points(mut random) }]
+    while out.len() < ORDERS { out.push(some_order(mut random)) }
+    out
+}
+
+/// What a server has before the first request, and after each of them.
+priv fn states_of(orders: [Order]) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let s = Server.new(Setup { processors: 2 })
+    let out: Vec<str> = [everything(s)]
+    for o in orders { let _ = s.carry_out(o); out.push(everything(s)) }
+    s.close()
+    out
+}
+
+/// What a test knows about how far it got.
+priv struct Way { tried: std.sync.Atomic<u64>, safe: std.sync.Atomic<u64> }
+
+/// Starts a server, and makes some of the requests. All that are answered are safe.
+priv fn live(orders: [Order], from: u64, to: u64, way: Way) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } fails { std.sys.IoError } {
+    let s = opened("/server")?
+    let trouble: Option<str> = .None
+    for i in from..to {
+        std.sync.Atomic.store<u64>(way.tried, i + 1, .Relaxed)
+        let answer = s.carry_out(orders[i])
+        if std.text.starts_with(answer, "500 ") { trouble = .Some(answer); break }
+        std.sync.Atomic.store<u64>(way.safe, i + 1, .Relaxed)
+        if i % 3 == 2 { s.store.save_all() }
+    }
+    s.close()
+    if trouble is .Some(why) { fail std.sys.IoError { kind: .Other { code: 1 }, path: why.clone() } }
+}
+
+priv fn opened(folder: str) -> Server needs { std.sys.Fs, blooddb.disk.Files, std.sys.Random } fails { std.sys.IoError } {
+    try { Server.open(setup_in(folder))? } catch { e => fail std.sys.IoError { kind: .Other { code: 1 }, path: e.text() } }
+}
+
+/// Whether the server starts again with one of these states, and still takes new orders.
+priv fn is_alive(states: [str]) -> bool needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } fails { std.sys.IoError } {
+    let s = opened("/server")?
+    let now = everything(s)
+    let made = ask(s, .Put, "/collections/new", MADE)
+    s.close()
+    let again = opened("/server")?
+    let answer = ask(again, .Get, "/collections/new/exists", "")
+    let _ = ask(again, .Delete, "/collections/new", "")
+    let after = everything(again)
+    again.close()
+    let is_known = false
+    for one in states { if one == now { is_known = true } }
+    is_known && made == "true" && answer == "{\"exists\":true}" && after == now
+}
+
+/// A server whose power is cut at any moment.
+priv layer Lives(seed: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let orders: Vec<Order> = orders_of(seed)
+    let states: Vec<str> = states_of(orders)
+    let way: Way = Way { tried: std.sync.Atomic.new<u64>(0), safe: std.sync.Atomic.new<u64>(0) }
+    fn setup() fails { std.sys.IoError } { live(orders, 0, EARLY, way)? }
+    fn run() fails { std.sys.IoError } { live(orders, EARLY, ORDERS, way)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        is_alive(states[std.sync.Atomic.load<u64>(way.safe, .Relaxed)..std.sync.Atomic.load<u64>(way.tried, .Relaxed) + 1])?
+    }
+}
+
+@timeout(ms: 240000)
+test "no loss of power makes a server forget what it has answered" {
+    for seed in 0u64..4 {
+        provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.sys.Clock.Live, std.sys.Random.Live, blooddb.machine.Computer, Lives(seed) } {
+            let swept = std.sim.sim_fs_cut_sweep()?
+            assert swept.edges() > 20 && swept.baseline()
+            assert swept.first_bad() == (0u64, false)
+            assert swept.passed()
+        }
+    }
+}

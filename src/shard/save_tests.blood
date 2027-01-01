@@ -35,6 +35,7 @@ test "a shard that's closed and opened again has the same points" (seed: u64) {
             if kind == 1 || kind == 2 {
                 s.close()
                 s = Shard.open(folder)?
+                assert s.last_op() == op
             }
             assert read_all(s) == m.points
         }
