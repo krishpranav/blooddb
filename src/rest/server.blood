@@ -33,8 +33,15 @@ pub fn Server.new(setup: Setup) -> Server needs { std.sys.Random } {
     }
 }
 
-/// Does what has to be done every now and then.
-pub fn Server.tend(s: Server) { s.quotas.look() }
+/// After so many rounds of [[Server.tend]], payloads that are gone don't count any more for how much
+/// space a collection takes.
+priv const SETTLING: u64 = 5
+
+/// Does what has to be done every now and then. `round`: how often that was before.
+pub fn Server.tend(s: Server, round: u64) {
+    s.quotas.look()
+    if round % SETTLING == 0 { s.store.settle() }
+}
 
 pub fn Server.close(move s: Server) {
     let Server { store, logger, quotas, .. } = move s

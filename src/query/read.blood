@@ -5,11 +5,12 @@ namespace blooddb.query
 priv const USUAL_PAGE: u64 = 10
 
 /// Writes the points with some ids, each once, in the order that they were asked for.
-pub fn write_points(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.PointRequest, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+pub fn write_points(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.PointRequest, mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let shown = Shown.of(r.with_payload, false, r.with_vector, s.schema)
     let seen: std.Set<blooddb.api.PointId> = std.Set.new<blooddb.api.PointId>()
     if r.ids.len() == 0 { out.push_str("[]"); return }
     let (places, found) = (s.reached(shard, r.shard_key)?, 0u64)
+    s.spend_reads(places, || -> u64 { r.ids.len() })?
     out.push_byte('[')
     s.read(places, |o: blooddb.shard.Opened| -> () {
         let site = site_of(o, s, places)
@@ -26,9 +27,10 @@ pub fn write_points(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.P
 }
 
 /// Writes one point with all that it has. Returns whether it exists.
-pub fn write_point(s: blooddb.store.State, id: blooddb.api.PointId, mut out: std.bytes.Bytes) -> bool {
+pub fn write_point(s: blooddb.store.State, id: blooddb.api.PointId, mut out: std.bytes.Bytes) -> bool needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let shown = everything()
     let places: Vec<u64> = [i for i in 0..s.slots.len()]
+    s.spend_reads(places, || -> u64 { 1 })?
     let found = false
     s.read(places, |o: blooddb.shard.Opened| -> () {
         if o.find(id) is .Some(spot) {
@@ -41,7 +43,7 @@ pub fn write_point(s: blooddb.store.State, id: blooddb.api.PointId, mut out: std
 
 /// Writes one page of points in the order of their ids, and where the next one starts. Or in the
 /// order of a field, which has no next page.
-pub fn write_scroll(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.ScrollRequest, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+pub fn write_scroll(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.ScrollRequest, mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let limit = r.limit ?? USUAL_PAGE
     if limit == 0 { fail blooddb.store.bad_request("Limit cannot be 0") }
     if r.order_by is .Some(_) && r.offset is .Some(_) {
@@ -49,11 +51,12 @@ pub fn write_scroll(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.S
     }
     let shown = Shown.of(r.with_payload, true, r.with_vector, s.schema)
     let places = s.reached(shard, r.shard_key)?
+    s.spend_reads(places, || -> u64 { look_cost(r.filter) })?
     let wrong: Option<blooddb.store.Failure> = .None
     s.read(places, |o: blooddb.shard.Opened| -> () {
         let site = site_of(o, s, places)
         let done: Result<(), blooddb.store.Failure> = if r.order_by is .Some(by) {
-            try write_ordered(site, Ground { o, config: s.config, count: places.len() }, order_of(by), r.filter, limit, shown, mut out)
+            try write_ordered(site, Ground { o, s, places }, order_of(by), r.filter, limit, shown, mut out)
         } else { try write_page(site, r, limit, shown, mut out) }
         if done is .Err(f) { wrong = .Some(f.clone()) }
     })
@@ -83,7 +86,7 @@ pub fn order_of(by: blooddb.api.OrderByInterface) -> blooddb.api.OrderBy {
 /// Writes the first points of all shards in the order of a field.
 priv fn write_ordered(w: Site, g: Ground, by: blooddb.api.OrderBy, filter: Option<blooddb.api.Filter>, limit: u64, shown: Shown, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
     let lists: Vec<Vec<Hit>> = []
-    for i in 0..g.count { lists.push(one_shard(g.o, g.config, i).in_order(by, passing(filter, g.o.schema), limit)?) }
+    for i in 0..g.places.len() { lists.push(one_shard(g.o, g.s.config, i).in_order(by, passing(filter, g.o.schema), limit)?) }
     let hits = merge(move lists, order_rank(by), limit)
     shown.check(hits.len())?
     out.push_str("{\"points\":[")
@@ -94,8 +97,9 @@ priv fn write_ordered(w: Site, g: Ground, by: blooddb.api.OrderBy, filter: Optio
     out.push_str("],\"next_page_offset\":null}")
 }
 
-pub fn count_points(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.CountRequest) -> u64 fails { blooddb.store.Failure } {
-    let n = 0u64
-    s.read(s.reached(shard, r.shard_key)?, |o: blooddb.shard.Opened| -> () { n = count(o, r.filter) })
+pub fn count_points(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.CountRequest) -> u64 needs { std.sys.Clock } fails { blooddb.store.Failure } {
+    let (places, n) = (s.reached(shard, r.shard_key)?, 0u64)
+    s.spend_reads(places, || -> u64 { look_cost(r.filter) })?
+    s.read(places, |o: blooddb.shard.Opened| -> () { n = count(o, r.filter) })
     n
 }

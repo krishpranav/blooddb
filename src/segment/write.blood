@@ -6,7 +6,8 @@ priv const UUIDS: u32 = 2
 priv const VERSIONS: u32 = 3
 priv const PAYLOAD_ENDS: u32 = 4
 priv const PAYLOADS: u32 = 5
-/// The counts of rows and of ids that are numbers, and the version of all rows if they share one.
+/// The counts of rows and of ids that are numbers, the version of all rows if they share one, and
+/// how many blocks the payloads take.
 priv const HEAD: u32 = 6
 /// Parts of the vectors with the number that is the part's index.
 priv const VALUES: u32 = 10
@@ -22,6 +23,11 @@ priv const DIMS: u32 = 14
 /// Stands for "no slot".
 pub const NOWHERE: u32 = 0xFFFF_FFFF
 
+/// The space that payloads take is counted in blocks of so many bytes, as Qdrant stores them.
+pub const PAYLOAD_BLOCK: u64 = 128
+
+pub fn blocks_of(bytes: u64) -> u64 { blooddb.math.steps(bytes, PAYLOAD_BLOCK) }
+
 /// Numbers that are collected and then written as one part.
 priv struct Column { bytes: Vec<u8> }
 priv fn column(rows: u64, size: u64) -> Column { Column { bytes: Vec.with_capacity_u8(rows * size) } }
@@ -34,7 +40,9 @@ pub fn write<O: Origin>(o: O, specs: [VectorSpec], mut w: blooddb.disk.PartsWrit
     let has_one_version = true
     for row in 0..count { if o.version(row) != first { has_one_version = false; break } }
     w.begin(blooddb.disk.Key { kind: HEAD })
-    w.add_u64s([count, numbers, if has_one_version { first } else { 0u64 }])?
+    let blocks = 0u64
+    for row in 0..count { blocks = blocks + blocks_of(o.payload(row).len()) }
+    w.add_u64s([count, numbers, if has_one_version { first } else { 0u64 }, blocks])?
     if !has_one_version {
         w.begin(blooddb.disk.Key { kind: VERSIONS })
         let c = column(count, 8)

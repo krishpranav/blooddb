@@ -63,20 +63,26 @@ priv fn State.with_vector(s: State, name: str, c: blooddb.api.VectorNameConfig) 
 }
 
 /// Adds a name for vectors. One that's there already in the same form stays as it is.
-pub fn Collection.create_vector(c: Collection, name: str, config: blooddb.api.VectorNameConfig, storage: Storage) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+pub fn Collection.create_vector(c: Collection, name: str, config: blooddb.api.VectorNameConfig, storage: Storage) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
     if vector_name_trouble(name) is .Some(why) { fail bad_input("Invalid vector name `$name`: $why") }
     c.replace(|s: State| -> Result<Next, Failure> {
         if s.schema.vector(name) is .None {
             let checked = try check_vector_count(s.schema.vectors.len() + 1, storage)
             if checked is .Err(e) { return .Err(e) }
         }
+        let spent = try s.spend_everywhere(CREATE_COST)
+        if spent is .Err(e) { return .Err(e) }
         try s.with_vector(name, config)
     })?
 }
 
 /// Takes away a name and all vectors that have it.
-pub fn Collection.delete_vector(c: Collection, name: str) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
-    c.replace(|s: State| -> Result<Next, Failure> { try s.without_vector(name) })?
+pub fn Collection.delete_vector(c: Collection, name: str) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    c.replace(|s: State| -> Result<Next, Failure> {
+        let spent = try s.spend_everywhere(DELETE_COST)
+        if spent is .Err(e) { return .Err(e) }
+        try s.without_vector(name)
+    })?
 }
 
 priv fn State.without_vector(s: State, name: str) -> Next needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {

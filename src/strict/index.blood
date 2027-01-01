@@ -1,0 +1,195 @@
+/// Which payload indexes conditions need, and which ones of them a collection lacks.
+namespace blooddb.strict
+
+/// What indexes are good for, as bits. In the order of the names that Qdrant shows.
+priv const BOOLS: u32 = 1
+priv const DATES: u32 = 2
+priv const FLOATS: u32 = 4
+priv const PLACES: u32 = 8
+priv const WHOLE_NUMBERS: u32 = 16
+priv const WHOLE_RANGES: u32 = 32
+priv const WORDS: u32 = 64
+priv const WORD_STARTS: u32 = 128
+priv const TEXTS: u32 = 256
+priv const PHRASES: u32 = 512
+priv const UUIDS: u32 = 1024
+priv const EVERYTHING: u32 = 2047
+
+/// The kinds of indexes that are good for at least one of some things.
+priv fn names_of(skills: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let names = ["bool", "datetime", "float", "geo", "integer", "integer", "keyword", "keyword (with prefix: true)", "text", "text (with phrase_matching: true)", "uuid"]
+    for i in 0..names.len() { if skills >> i.to_u32() & 1 == 1 && !out.contains(names[i]) { out.push(names[i].clone()) } }
+    out
+}
+
+priv fn finds_prefixes(s: blooddb.api.PayloadFieldSchema) -> bool {
+    match s { .FieldParams(.Keyword(x)) => x.prefix ?? false, _ => false }
+}
+
+/// What an index is good for.
+pub fn skills_of(f: blooddb.field.FieldSpec) -> u32 {
+    match f.kind {
+        .Word => if finds_prefixes(f.schema) { WORDS | WORD_STARTS } else { WORDS },
+        .Whole { finds, ranges } => (if finds { WHOLE_NUMBERS } else { 0 }) | (if ranges { WHOLE_RANGES } else { 0 }),
+        .Float => FLOATS,
+        .Date => DATES,
+        .Uuid => UUIDS,
+        .Bool => BOOLS,
+        .Place => PLACES,
+        .Text { has_phrases, .. } => if has_phrases { TEXTS | PHRASES } else { TEXTS },
+    }
+}
+
+priv fn is_uuid(text: str) -> bool { blooddb.api.parse_uuid(text) is .Some(_) }
+
+/// What an index has to be good for to find any of some values. No index is needed for none at all.
+priv fn needs_of_any(x: blooddb.api.AnyVariants) -> u32 {
+    match x {
+        .Strings(all) => if all.len() == 0 { 0 } else if all.all(is_uuid) { UUIDS | WORDS } else { WORDS },
+        .Integers(all) => if all.len() == 0 { 0 } else { WHOLE_NUMBERS },
+    }
+}
+
+priv fn needs_of_match(m: blooddb.api.Match) -> u32 {
+    match m {
+        .Value(x) => match x.value {
+            .String(text) => if is_uuid(text) { UUIDS | WORDS } else { WORDS },
+            .Integer(_) => WHOLE_NUMBERS,
+            .Bool(_) => BOOLS,
+        },
+        .Text(_) | .TextAny(_) => TEXTS,
+        .Phrase(_) => PHRASES,
+        .Prefix(_) | .Substring(_) => WORD_STARTS,
+        .Any(x) => needs_of_any(x.any),
+        .Except(x) => needs_of_any(x.except),
+    }
+}
+
+/// An index that is good for one of these things is enough, whatever else the condition asks for.
+priv fn needs_of_field(c: blooddb.api.FieldCondition) -> u32 {
+    let needs = if c.r#match is .Some(m) { needs_of_match(m) } else { 0u32 }
+    if c.range is .Some(r) { needs = needs | (match r { .Float(_) => FLOATS | WHOLE_RANGES, .DateTime(_) => DATES }) }
+    if c.geo_bounding_box is .Some(_) || c.geo_radius is .Some(_) || c.geo_polygon is .Some(_) { needs = needs | PLACES }
+    if c.values_count is .Some(_) || c.is_empty is .Some(_) || c.is_null is .Some(_) { needs = EVERYTHING }
+    needs
+}
+
+/// A field without an index that is good for a request, and what one would have to be good for.
+pub struct Gap { pub path: blooddb.api.Path, pub needs: u32 }
+
+/// The names of the indexes that would fill the gap.
+pub fn Gap.names(g: Gap) -> str { std.text.join(names_of(g.needs), ", ") }
+
+/// Collects gaps.
+priv struct Search { fields: [blooddb.field.FieldSpec], gaps: Vec<Gap> }
+
+priv fn Search.need(mut s: Search, path: blooddb.api.Path, needs: u32) {
+    if needs == 0 { return }
+    for f in s.fields { if f.path == path && skills_of(f) & needs != 0 { return } }
+    if s.gaps.find_index(|g: Gap| -> bool { g.path == path }) is .Some(i) { s.gaps[i].needs = s.gaps[i].needs | needs; return }
+    s.gaps.push(Gap { path: path.clone(), needs })
+}
+
+/// `outer`: the list whose objects a condition is about.
+priv fn Search.condition(mut s: Search, outer: Option<blooddb.api.Path>, c: blooddb.api.Condition) {
+    match c {
+        .Field(x) => s.need(blooddb.api.Path.inside(outer, x.key), needs_of_field(x)),
+        .IsEmpty(x) => s.need(blooddb.api.Path.inside(outer, x.is_empty.key), EVERYTHING),
+        .IsNull(x) => s.need(blooddb.api.Path.inside(outer, x.is_null.key), EVERYTHING),
+        .Nested(x) => s.filter(.Some(blooddb.api.Path.inside(outer, x.nested.key.array_key())), x.nested.filter),
+        .Filter(f) => s.filter(outer, f),
+        .HasId(_) | .HasVector(_) | .Slice(_) => (),
+    }
+}
+
+priv fn Search.filter(mut s: Search, outer: Option<blooddb.api.Path>, f: blooddb.api.Filter) {
+    f.each(|c: blooddb.api.Condition| -> () { s.condition(outer, c) })
+}
+
+/// The first field of a filter that lacks an index.
+pub fn gap_of_filter(fields: [blooddb.field.FieldSpec], f: blooddb.api.Filter) -> Option<Gap> {
+    let s = Search { fields, gaps: [] }
+    f.each(|c: blooddb.api.Condition| -> () { if s.gaps.len() == 0 { s.condition(.None, c) } })
+    if s.gaps.len() > 0 { .Some(s.gaps[0].clone()) } else { .None }
+}
+
+priv fn Search.expressions(mut s: Search, all: [blooddb.api.Expression]) { for x in all { s.expression(x) } }
+
+priv fn Search.expression(mut s: Search, x: blooddb.api.Expression) {
+    match x {
+        .Constant(_) | .Datetime(_) => (),
+        .Variable(name) => if blooddb.api.Variable.parse(name) is .Ok(.Payload(path)) { s.need(path, WHOLE_NUMBERS | WHOLE_RANGES | FLOATS) },
+        .Condition(c) => s.condition(.None, c),
+        .GeoDistance(d) => s.need(d.geo_distance.to, PLACES),
+        .DatetimeKey(k) => s.need(k.datetime_key, DATES),
+        .Mult(a) => s.expressions(a.mult),
+        .Sum(a) => s.expressions(a.sum),
+        .Max(a) => s.expressions(a.max),
+        .Min(a) => s.expressions(a.min),
+        .Neg(a) => s.expression(a.neg),
+        .Abs(a) => s.expression(a.abs),
+        .Div(d) => { s.expression(d.div.left); s.expression(d.div.right) }
+        .Sqrt(a) => s.expression(a.sqrt),
+        .Pow(p) => { s.expression(p.pow.base); s.expression(p.pow.exponent) }
+        .Exp(a) => s.expression(a.exp),
+        .Log10(a) => s.expression(a.log10),
+        .Ln(a) => s.expression(a.ln),
+        .Acosh(a) => s.expression(a.acosh),
+        .LinDecay(d) => s.decay(d.lin_decay),
+        .ExpDecay(d) => s.decay(d.exp_decay),
+        .GaussDecay(d) => s.decay(d.gauss_decay),
+    }
+}
+
+priv fn Search.decay(mut s: Search, d: blooddb.api.DecayParamsExpression) {
+    s.expression(d.x)
+    if d.target is .Some(t) { s.expression(t) }
+}
+
+/// The first field of a formula that lacks an index.
+pub fn gap_of_formula(fields: [blooddb.field.FieldSpec], x: blooddb.api.Expression) -> Option<Gap> {
+    let s = Search { fields, gaps: [] }
+    s.expression(x)
+    if s.gaps.len() > 0 { .Some(s.gaps[0].clone()) } else { .None }
+}
+
+/// The first field that is searched for a part of its values, as the condition has it.
+pub fn substring_field(f: blooddb.api.Filter) -> Option<blooddb.api.Path> {
+    let found: Option<blooddb.api.Path> = .None
+    f.each(|c: blooddb.api.Condition| -> () {
+        if found is .Some(_) { return }
+        found = match c {
+            .Field(x) => if x.r#match is .Some(.Substring(_)) { .Some(x.key.clone()) } else { .None },
+            .Nested(x) => substring_field(x.nested.filter),
+            .Filter(inner) => substring_field(inner),
+            _ => .None,
+        }
+    })
+    found
+}
+
+/// The field that a condition is about in the first place.
+priv fn targeted_field(c: blooddb.api.Condition) -> Option<blooddb.api.Path> {
+    match c {
+        .Field(x) => .Some(x.key.clone()),
+        .IsEmpty(x) => .Some(x.is_empty.key.clone()),
+        .IsNull(x) => .Some(x.is_null.key.clone()),
+        .Nested(x) => .Some(x.nested.key.array_key()),
+        .Filter(f) => {
+            let first: Option<blooddb.api.Path> = .None
+            f.each(|inner: blooddb.api.Condition| -> () { if first is .None { first = targeted_field(inner) } })
+            first
+        }
+        .HasId(_) | .HasVector(_) | .Slice(_) => .None,
+    }
+}
+
+/// Whether a filter is about a field that keeps the points of a tenant together.
+pub fn is_about_tenants(fields: [blooddb.field.FieldSpec], f: blooddb.api.Filter) -> bool {
+    let found = false
+    f.each(|c: blooddb.api.Condition| -> () {
+        if targeted_field(c) is .Some(path) { for x in fields { if x.path == path && x.schema.sorts_points() { found = true } } }
+    })
+    found
+}

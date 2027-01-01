@@ -1,0 +1,105 @@
+/// Strict mode piece by piece. Whole requests are compared with Qdrant in tests/twin/strict.py.
+namespace blooddb.strict
+
+priv fn read<T: blooddb.json.Read>(text: str) -> T fails { blooddb.json.Bad } { blooddb.json.parse<T>(text)? }
+
+priv fn indexed(name: str, schema: str) -> blooddb.field.FieldSpec fails { blooddb.json.Bad } {
+    blooddb.field.FieldSpec.new(read<blooddb.api.Path>("\"$name\"")?, 1, read<blooddb.api.PayloadFieldSchema>(schema)?)
+}
+
+priv fn some_indexes() -> Vec<blooddb.field.FieldSpec> fails { blooddb.json.Bad } {
+    [
+        indexed("city", "\"keyword\"")?,
+        indexed("url", r#"{"type": "keyword", "prefix": true}"#)?,
+        indexed("count", r#"{"type": "integer", "lookup": false, "range": true}"#)?,
+        indexed("tenant", r#"{"type": "keyword", "is_tenant": true}"#)?,
+        indexed("offers[].price", "\"float\"")?,
+    ]
+}
+
+/// What's missing for a filter, as `field: kinds of indexes`.
+priv fn missing(filter: str) -> str fails { blooddb.json.Bad } {
+    match gap_of_filter(some_indexes()?, read<blooddb.api.Filter>(filter)?) { .Some(g) => "${g.path.text()}: ${g.names()}", .None => "" }
+}
+
+test "a condition needs an index that is good for it" {
+    assert missing(r#"{"must": [{"key": "city", "match": {"value": "x"}}, {"key": "count", "range": {"gt": 1}}]}"#)? == ""
+    assert missing(r#"{"must": [{"key": "count", "match": {"value": 1}}]}"#)? == "count: integer"
+    assert missing(r#"{"must": [{"key": "city", "match": {"prefix": "x"}}]}"#)? == "city: keyword (with prefix: true)"
+    assert missing(r#"{"must": [{"key": "url", "match": {"prefix": "x"}}, {"is_null": {"key": "url"}}]}"#)? == ""
+    assert missing(r#"{"must": [{"key": "raw", "match": {"any": []}}, {"has_id": [1]}]}"#)? == ""
+    assert missing(r#"{"must": [{"is_empty": {"key": "raw"}}]}"#)? == "raw: bool, datetime, float, geo, integer, keyword, keyword (with prefix: true), text, text (with phrase_matching: true), uuid"
+    assert missing(r#"{"must": [{"key": "raw", "match": {"any": ["6f9619ff-8b86-d011-b42d-00c04fc964ff"]}}]}"#)? == "raw: keyword, uuid"
+}
+
+test "only the first condition that lacks an index is told, with all that is inside of it" {
+    assert missing(r#"{"should": [{"key": "b", "match": {"value": 1}}], "must_not": [{"key": "a", "match": {"value": true}}]}"#)? == "a: bool"
+    assert missing(r#"{"must": [{"should": [{"key": "a", "match": {"value": 1}}, {"key": "a", "match": {"value": "x"}}]}]}"#)? == "a: integer, keyword"
+}
+
+test "fields of objects in a list need an index on their whole path" {
+    assert missing(r#"{"must": [{"nested": {"key": "offers", "filter": {"must": [{"key": "price", "range": {"lt": 5}}]}}}]}"#)? == ""
+    assert missing(r#"{"must": [{"nested": {"key": "offers", "filter": {"must": [{"key": "shop", "match": {"value": "s"}}]}}}]}"#)? == "offers[].shop: keyword"
+}
+
+test "a formula needs indexes for its numbers, places and dates" {
+    let fields = some_indexes()?
+    let all: blooddb.api.Expression = read<blooddb.api.Expression>(r#"{"sum": ["$score", 1, "count", {"mult": ["offers[].price", {"abs": "raw"}]}]}"#)?
+    assert gap_of_formula(fields, all) is .Some(g) && g.path.text() == "raw" && g.names() == "float, integer"
+    assert gap_of_formula(fields, read<blooddb.api.Expression>(r#"{"sum": ["$score", "count"]}"#)?) is .None
+    assert gap_of_formula(fields, read<blooddb.api.Expression>(r#"{"geo_distance": {"origin": {"lon": 1, "lat": 2}, "to": "city"}}"#)?) is .Some(g) && g.names() == "geo"
+}
+
+test "a substring is found wherever it is" {
+    assert substring_field(read<blooddb.api.Filter>(r#"{"must": [{"key": "a", "match": {"value": 1}}, {"nested": {"key": "b", "filter": {"should": [{"key": "c", "match": {"substring": "x"}}]}}}]}"#)?) is .Some(path) && path.text() == "c"
+    assert substring_field(read<blooddb.api.Filter>(r#"{"must": [{"key": "a", "match": {"prefix": "x"}}]}"#)?) is .None
+}
+
+test "a filter is about tenants if one of its conditions names their field" {
+    let fields = some_indexes()?
+    assert is_about_tenants(fields, read<blooddb.api.Filter>(r#"{"should": [{"must": [{"key": "tenant", "match": {"value": "t"}}]}]}"#)?)
+    assert is_about_tenants(fields, read<blooddb.api.Filter>(r#"{"must_not": [{"is_empty": {"key": "tenant"}}]}"#)?)
+    assert !is_about_tenants(fields, read<blooddb.api.Filter>(r#"{"must": [{"key": "city", "match": {"value": "t"}}]}"#)?)
+}
+
+/// What a collection with a limit says to one more point, after `changes`.
+priv fn grown(limit: str, changes: str, settles: bool) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { blooddb.store.Failure, blooddb.json.Bad } {
+    let s = blooddb.store.Store.new(blooddb.store.Storage { })
+    defer s.close()
+    let uuid = blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail blooddb.store.bad_input("uuid") }
+    s.create("c", read<blooddb.api.CreateCollection>("{\"vectors\": {\"size\": 4, \"distance\": \"Dot\"}, \"strict_mode_config\": {\"enabled\": true, $limit}}")?, uuid, blooddb.api.Moment { micros: 0 })?
+    let all = read<blooddb.api.UpdateOperations>("{\"operations\": $changes}")?
+    let more = read<blooddb.api.UpdateOperation>(r#"{"upsert": {"points": [{"id": 9, "vector": [1, 2, 3, 4]}]}}"#)?
+    let answer = s.with<Result<(), blooddb.store.Failure>>("c", |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> {
+        c.with<Result<(), blooddb.store.Failure>>(|now: blooddb.store.State| -> Result<(), blooddb.store.Failure> {
+            try {
+                for x in all.operations { let _ = now.update(x, .None)? }
+                if settles { s.settle() }
+                check<blooddb.api.UpdateOperation>(now, more, .None, .None)?
+            }
+        })
+    })?
+    match answer { .Ok(_) => "", .Err(f) => f.why.clone() }
+}
+
+test "a collection only grows up to its limits" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
+        let two = r#"[{"upsert": {"points": [{"id": 1, "vector": [1, 2, 3, 4], "payload": {"a": 1}}, {"id": 2, "vector": [1, 2, 3, 4], "payload": {"a": 1}}]}}]"#
+        assert grown("\"max_points_count\": 3", two, false)? == ""
+        assert grown("\"max_points_count\": 2", two, false)? == "Max points count limit of 2 reached!"
+        assert grown("\"max_collection_vector_size_bytes\": 33", two, false)? == ""
+        assert grown("\"max_collection_vector_size_bytes\": 32", two, false)? == "Max vector storage size limit of 0.000030517578MB reached!"
+        assert grown("\"max_collection_payload_size_bytes\": 257", two, false)? == ""
+        assert grown("\"max_collection_payload_size_bytes\": 256", two, false)? == "Max payload storage size limit of 0.00024414063MB reached!"
+    }
+}
+
+test "payloads that were replaced count until their space is free" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
+        let again = r#"[{"upsert": {"points": [{"id": 1, "vector": [1, 2, 3, 4], "payload": {"a": 1}}]}}, {"set_payload": {"payload": {"b": 1}, "points": [1]}}, {"set_payload": {"payload": {"b": 2}, "points": [1]}}]"#
+        assert grown("\"max_collection_payload_size_bytes\": 385", again, false)? == ""
+        assert grown("\"max_collection_payload_size_bytes\": 384", again, false)? == "Max payload storage size limit of 0.00036621094MB reached!"
+        assert grown("\"max_collection_payload_size_bytes\": 384", again, true)? == ""
+        assert grown("\"max_points_count\": 2", again, true)? == ""
+    }
+}

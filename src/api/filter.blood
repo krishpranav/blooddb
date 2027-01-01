@@ -219,6 +219,11 @@ pub struct FieldCondition {
     pub is_null: Option<bool>,
 }
 
+/// A condition on a field that doesn't ask anything of it yet.
+pub fn FieldCondition.about(key: Path) -> FieldCondition {
+    FieldCondition { key: key.clone(), r#match: .None, range: .None, geo_bounding_box: .None, geo_radius: .None, geo_polygon: .None, values_count: .None, is_empty: .None, is_null: .None }
+}
+
 /// Payload field
 @derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
 pub struct PayloadField {
@@ -334,4 +339,8 @@ pub struct Filter {
     /// All conditions must NOT match
     @blooddb.json.Read(omit: true, one_or_many: true)
     pub must_not: Option<Vec<Condition>>,
+}
+
+pub fn Filter.all_of(conditions: Vec<Condition>) -> Filter {
+    Filter { should: .None, min_should: .None, must: .Some(conditions.clone()), must_not: .None }
 }

@@ -29,7 +29,7 @@ pub enum Change {
 }
 
 /// Points are changed in groups of this many. Whether one is missing shows after each group.
-priv const GROUP: u64 = 32
+pub const GROUP: u64 = 32
 
 /// What a change comes to: rows that are gone, and points that are new.
 pub struct Effect { pub gone: Vec<Spot>, pub points: Vec<blooddb.segment.NewPoint>, pub missing: Option<blooddb.api.PointId> }
@@ -60,6 +60,23 @@ priv fn rewrite(o: Opened, which: Which, f: |mut blooddb.segment.NewPoint| -> ()
         points.push(p)
     }
     Effect { gone, points, missing }
+}
+
+priv fn Which.price(w: Which, o: Opened) -> u64 { match w { .Ids(ids) => ids.len(), .Matching(filter) => o.guess(filter) } }
+
+/// What a change costs: one for each point that it names, or that its filter probably lets through.
+pub fn Change.price(c: Change, o: Opened) -> u64 {
+    match c {
+        .Put { points, .. } => points.len(),
+        .PutVectors { points, .. } => points.len(),
+        .Delete(which) => which.price(o),
+        .DropVectors { of, .. } => of.price(o),
+        .SetPayload { of, .. } => of.price(o),
+        .ReplacePayload { of, .. } => of.price(o),
+        .DropKeys { of, .. } => of.price(o),
+        .ClearPayload(of) => of.price(o),
+        .SetSchema(_) | .Nothing => 0,
+    }
 }
 
 /// What `c` does to the points in `o`. Changes nothing itself.

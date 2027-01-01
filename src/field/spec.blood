@@ -27,7 +27,7 @@ pub struct FieldSpec {
 }
 
 pub fn FieldSpec.new(path: blooddb.api.Path, number: u32, schema: blooddb.api.PayloadFieldSchema) -> FieldSpec {
-    FieldSpec { path: path.clone(), number, schema: schema.clone(), kind: kind_of(schema), list: nested_of(schema) }
+    FieldSpec { path: path.clone(), number, schema: schema.clone(), kind: kind_of(schema), list: if schema.nested() is .Some(list) { .Some(list.array_key()) } else { .None } }
 }
 
 priv fn kind_of(schema: blooddb.api.PayloadFieldSchema) -> Kind {
@@ -57,24 +57,6 @@ priv fn kind_of(schema: blooddb.api.PayloadFieldSchema) -> Kind {
             .Uuid(_) => .Uuid,
         },
     }
-}
-
-/// The list whose objects have an entry each, with `[]` at its end.
-priv fn nested_of(schema: blooddb.api.PayloadFieldSchema) -> Option<blooddb.api.Path> {
-    let wanted: Option<blooddb.api.Path> = match schema {
-        .FieldType(_) => .None,
-        .FieldParams(p) => match p {
-            .Keyword(x) => x.nested.clone(),
-            .Integer(x) => x.nested.clone(),
-            .Float(x) => x.nested.clone(),
-            .Geo(x) => x.nested.clone(),
-            .Text(x) => x.nested.clone(),
-            .Bool(x) => x.nested.clone(),
-            .Datetime(x) => x.nested.clone(),
-            .Uuid(x) => x.nested.clone(),
-        },
-    }
-    match wanted { .Some(path) => .Some(path.array_key()), .None => .None }
 }
 
 /// The path from what counts as one entry, the whole payload or an object of a list, to the field.

@@ -16,8 +16,11 @@ pub fn Outcome.result(o: Outcome, is_waiting: bool) -> blooddb.api.UpdateResult 
     blooddb.api.UpdateResult { operation_id: o.op, status: .Completed }
 }
 
-/// What one shard has to do.
-priv struct Part { shard: u32, change: blooddb.shard.Change, refused: Option<Failure> }
+/// Why a shard can't do its part, and the group of points that showed it.
+priv struct Refused { failure: Failure, is_missing: bool, group: u64 }
+
+/// What one shard has to do. `wrong`: how many points it would have got that can't be stored.
+pub struct Part { pub shard: u32, pub change: blooddb.shard.Change, priv refused: Option<Refused> = .None, pub wrong: u64 = 0 }
 
 priv fn trouble(t: blooddb.shard.Trouble) -> Failure { service_error(t.why) }
 
@@ -30,7 +33,7 @@ priv fn Slot.apply(s: Slot, move c: blooddb.shard.Change) -> blooddb.shard.Done 
 }
 
 /// One failure for a change that some of `total` shards couldn't carry out.
-priv fn all_in_one(failures: Vec<Failure>, total: u64) -> Option<Failure> {
+pub fn all_in_one(failures: Vec<Failure>, total: u64) -> Option<Failure> {
     if failures.len() == 0 { return .None }
     let first = failures[0]
     if failures.len() == total { return .Some(first.clone()) }
@@ -42,7 +45,7 @@ priv fn all_in_one(failures: Vec<Failure>, total: u64) -> Option<Failure> {
 priv fn State.carry_out(s: State, move parts: Vec<Part>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } {
     let total = parts.len()
     let failures: Vec<Failure> = []
-    for p in parts { if p.refused is .Some(f) { failures.push(f.clone()) } }
+    for p in parts { if p.refused is .Some(r) { failures.push(r.failure.clone()) } }
     let is_refused = failures.len() > 0
     let op: Option<u64> = .None
     for p in move parts {
@@ -85,7 +88,7 @@ priv fn State.writable(s: State, key: blooddb.api.ShardKey) -> u64 fails { Failu
 }
 
 /// Carries out a change. `wrong`: points that can't be stored.
-pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.api.ShardKeySelector>, wrong: [Wrong]) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.api.ShardKeySelector>, wrong: [Wrong]) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
     let targets = s.targets(key)?
     if targets.len() == 1 { return s.apply_to(s.families[targets[0]], move c, wrong)? }
     let first: Option<Outcome> = .None
@@ -96,28 +99,29 @@ pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.a
     first ?? Outcome { op: .None, failure: .None }
 }
 
-priv fn State.apply_to(s: State, f: Family, move c: blooddb.shard.Change, wrong: [Wrong]) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.apply_to(s: State, f: Family, move c: blooddb.shard.Change, wrong: [Wrong]) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
     let parts: Vec<Part> = []
-    for (shard, change) in move split(move c, f.ring, f.shards) { parts.push(Part { shard, change, refused: .None }) }
-    for w in wrong { refuse(mut parts, f.ring.shard(w.id), w.failure) }
+    for (shard, change) in move split(move c, f.ring, f.shards) { parts.push(Part { shard, change }) }
+    for w in wrong { refuse(mut parts, f.ring.shard(w.id), w) }
     if parts.len() == 0 { fail bad_request("Empty update request") }
+    s.spend_writes(parts)?
     s.carry_out(move parts)
 }
 
-/// Notes that a shard can't do its part. The first reason counts.
-priv fn refuse(mut parts: Vec<Part>, shard: u32, why: Failure) {
-    for i in 0..parts.len() {
-        if parts[i].shard != shard { continue }
-        if parts[i].refused is .None { parts[i].refused = .Some(why.clone()) }
-        return
-    }
-    parts.push(Part { shard, change: .Nothing, refused: .Some(why.clone()) })
+/// Notes that a shard can't do its part. The first reason counts, but whether a point is missing
+/// only shows after all others of its group.
+priv fn refuse(mut parts: Vec<Part>, shard: u32, w: Wrong) {
+    let at = parts.find_index(|p: Part| -> bool { p.shard == shard }) ?? { parts.push(Part { shard, change: .Nothing }); parts.len() - 1 }
+    let group = parts[at].wrong / blooddb.shard.GROUP
+    let counts = match parts[at].refused { .None => true, .Some(r) => r.is_missing && !w.is_missing && r.group == group }
+    if counts { parts[at].refused = .Some(Refused { failure: w.failure.clone(), is_missing: w.is_missing, group }) }
+    parts[at].wrong = parts[at].wrong + 1
 }
 
 /// Carries out a change that concerns all shards, whatever keys they belong to.
 pub fn State.apply_to_all(s: State, c: blooddb.shard.Change) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
     let parts: Vec<Part> = []
-    for i in 0..s.slots.len() { parts.push(Part { shard: s.slots[i].number, change: c.clone(), refused: .None }) }
+    for i in 0..s.slots.len() { parts.push(Part { shard: s.slots[i].number, change: c.clone() }) }
     let outcome = s.carry_out(move parts)
     if outcome.failure is .Some(f) { fail f.clone() }
     outcome

@@ -1,0 +1,171 @@
+/// What the rules of a collection say about requests to read.
+namespace blooddb.strict
+
+/// How many points a request without a limit gets.
+priv const USUAL_LIMIT: u64 = 10
+
+/// What all searches have to keep to.
+priv fn Rules.search(r: Rules, limit: u64, filter: Option<blooddb.api.Filter>, params: Option<blooddb.api.SearchParams>) fails { blooddb.store.Failure } {
+    r.limit(limit)?
+    r.read_filter(filter)?
+    r.tenants(filter)?
+    r.params(params)?
+}
+
+impl Limited for blooddb.api.ScrollRequest {
+    fn keep_to(x: blooddb.api.ScrollRequest, rules: Rules) fails { blooddb.store.Failure } { rules.search(x.limit ?? USUAL_LIMIT, x.filter, .None)? }
+    fn needs_memory(_x: blooddb.api.ScrollRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.CountRequest {
+    fn keep_to(x: blooddb.api.CountRequest, rules: Rules) fails { blooddb.store.Failure } {
+        rules.search(0, x.filter, .None)?
+        rules.exact(x.exact)?
+    }
+    fn needs_memory(_x: blooddb.api.CountRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.FacetRequest {
+    fn keep_to(x: blooddb.api.FacetRequest, rules: Rules) fails { blooddb.store.Failure } {
+        rules.search(x.limit ?? 0, x.filter, .None)?
+        rules.exact(x.exact ?? false)?
+    }
+    fn needs_memory(_x: blooddb.api.FacetRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.SearchMatrixRequest {
+    fn keep_to(x: blooddb.api.SearchMatrixRequest, rules: Rules) fails { blooddb.store.Failure } {
+        // If only one of the numbers is given, it counts alone.
+        let pairs = if x.limit is .None && x.sample is .None { 0u64 } else { (x.limit ?? 1).saturating_mul(x.sample ?? 1) }
+        rules.search(pairs, x.filter, .None)?
+    }
+    fn needs_memory(_x: blooddb.api.SearchMatrixRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.SearchRequest {
+    fn keep_to(x: blooddb.api.SearchRequest, rules: Rules) fails { blooddb.store.Failure } { rules.search(x.limit, x.filter, x.params)? }
+    fn needs_memory(_x: blooddb.api.SearchRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.RecommendRequest {
+    fn keep_to(x: blooddb.api.RecommendRequest, rules: Rules) fails { blooddb.store.Failure } { rules.search(x.limit, x.filter, x.params)? }
+    fn needs_memory(_x: blooddb.api.RecommendRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.DiscoverRequest {
+    fn keep_to(x: blooddb.api.DiscoverRequest, rules: Rules) fails { blooddb.store.Failure } { rules.search(x.limit, x.filter, x.params)? }
+    fn needs_memory(_x: blooddb.api.DiscoverRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.SearchGroupsRequest {
+    fn keep_to(x: blooddb.api.SearchGroupsRequest, rules: Rules) fails { blooddb.store.Failure } {
+        rules.group_field(x.group_by)?
+        rules.search(x.limit.to_u64() * x.group_size.to_u64(), x.filter, x.params)?
+    }
+    fn needs_memory(_x: blooddb.api.SearchGroupsRequest) -> bool { false }
+}
+
+impl Limited for blooddb.api.RecommendGroupsRequest {
+    fn keep_to(x: blooddb.api.RecommendGroupsRequest, rules: Rules) fails { blooddb.store.Failure } {
+        rules.search(x.limit.to_u64() * x.group_size.to_u64(), x.filter, x.params)?
+    }
+    fn needs_memory(_x: blooddb.api.RecommendGroupsRequest) -> bool { false }
+}
+
+impl Limited for blooddb.query.Question {
+    fn keep_to(x: blooddb.query.Question, rules: Rules) fails { blooddb.store.Failure } {
+        let p = x.top
+        if p.prefetch is .Some(all) { for inner in all { rules.prefetch(inner)? } }
+        rules.query(p)?
+        rules.search(p.limit ?? USUAL_LIMIT, p.filter, p.params)?
+    }
+    fn needs_memory(_x: blooddb.query.Question) -> bool { false }
+}
+
+impl Limited for blooddb.query.GroupQuestion {
+    fn keep_to(x: blooddb.query.GroupQuestion, rules: Rules) fails { blooddb.store.Failure } {
+        // Nobody looks at what comes before the groups are made.
+        rules.query(x.search.top)?
+        rules.group_field(x.wanted.field)?
+        rules.search(x.wanted.limit.saturating_mul(x.wanted.size), x.search.top.filter, x.search.top.params)?
+    }
+    fn needs_memory(_x: blooddb.query.GroupQuestion) -> bool { false }
+}
+
+/// Checks a search whose results another one ranks again. Its filter needn't be about tenants, as
+/// the one of the whole request counts for it too.
+priv fn Rules.prefetch(r: Rules, p: blooddb.api.Prefetch) fails { blooddb.store.Failure } {
+    if p.prefetch is .Some(all) { for inner in all { r.prefetch(inner)? } }
+    if p.query is .Some(q) && is_about_vectors(q) { r.full_scan(p.using ?? "", p.filter)? }
+    r.formula(p.query)?
+    r.limit(p.limit ?? USUAL_LIMIT)?
+    r.read_filter(p.filter)?
+    r.params(p.params)?
+}
+
+/// Checks what the whole request ranks points by.
+priv fn Rules.query(r: Rules, p: blooddb.api.Prefetch) fails { blooddb.store.Failure } {
+    let has_sources = if p.prefetch is .Some(all) { all.len() > 0 } else { false }
+    if !has_sources && p.query is .Some(q) && is_about_vectors(q) { r.full_scan(p.using ?? "", p.filter)? }
+    r.formula(p.query)?
+}
+
+priv fn is_about_vectors(q: blooddb.api.QueryInterface) -> bool {
+    match q {
+        .Nearest(_) => true,
+        .Query(x) => match x {
+            .Nearest(_) | .Recommend(_) | .Discover(_) | .Context(_) | .RelevanceFeedback(_) => true,
+            .OrderBy(_) | .Fusion(_) | .Rrf(_) | .Dbsf(_) | .Formula(_) | .Sample(_) | .Text(_) => false,
+        },
+    }
+}
+
+priv fn Rules.formula(r: Rules, q: Option<blooddb.api.QueryInterface>) fails { blooddb.store.Failure } {
+    if !(r.config.unindexed_filtering_retrieve is .Some(false)) { return }
+    if q is .Some(.Query(.Formula(x))) && gap_of_formula(r.s.schema.fields, x.formula) is .Some(gap) { fail gap.failure("formula expression") }
+}
+
+/// How many neighbours a point has in the graph for a vector: in the one for all points, and in
+/// those for the points of a tenant.
+priv fn Rules.neighbours(r: Rules, using: str) -> (u64, u64) {
+    let usual = r.s.config.hnsw_config
+    for (name, v) in blooddb.store.dense_of(r.s.config.params.vectors) {
+        if name != using { continue }
+        if v.hnsw_config is .Some(own) {
+            let all = own.m ?? usual.m
+            return (all, own.payload_m ?? usual.payload_m ?? all)
+        }
+    }
+    (usual.m, usual.payload_m ?? usual.m)
+}
+
+/// Checks that a search needn't look at all points.
+priv fn Rules.full_scan(r: Rules, using: str, filter: Option<blooddb.api.Filter>) fails { blooddb.store.Failure } {
+    if !(r.config.search_allow_exact is .Some(false)) { return }
+    if r.s.schema.vector(using) is .Some(at) && r.s.schema.vectors[at].form is .Sparse { .. } { return }
+    let (all, parts) = r.neighbours(using)
+    if all > 0 { return }
+    let label = if using == "" { "" } else { " on '$using'" }
+    if !(filter is .Some(f) && is_about_tenants(r.s.schema.fields, f)) {
+        fail refused("Request is forbidden$label because global vector indexing is disabled (hnsw_config.m = 0)", "Use tenant-specific filter, enable global vector indexing or enable strict mode `search_allow_exact` option")
+    }
+    if parts == 0 {
+        fail refused("Request is forbidden$label because vector indexing is disabled (hnsw_config.m = 0 and hnsw_config.payload_m = 0)", "Enable vector indexing, use a prefetch query with indexed vectors or enable strict mode `search_allow_exact` option")
+    }
+}
+
+/// Checks that the field that makes groups has an index that knows its values one by one.
+priv fn Rules.group_field(r: Rules, field: blooddb.api.Path) fails { blooddb.store.Failure } {
+    if !(r.config.unindexed_filtering_retrieve is .Some(false)) { return }
+    let help = "Create an index supporting `match` for this key."
+    let at = r.s.schema.field(field) ?? { fail refused("Index required but not found for \"${field.text()}\"", help) }
+    let other = match r.s.schema.fields[at].kind {
+        .Word | .Uuid | .Bool | .Whole { finds: true, .. } => return,
+        .Whole { .. } => "Integer",
+        .Float => "Float",
+        .Date => "Datetime",
+        .Place => "Geo",
+        .Text { .. } => "Text",
+    }
+    fail refused("Index of type \"$other\" found for \"${field.text()}\"", help)
+}

@@ -120,8 +120,11 @@ pub fn Server.fullness(s: Server) -> Option<blooddb.store.Failure> needs { std.s
     s.quotas.trouble().map({ move why => blooddb.store.Failure { kind: .NoSpace, why } })
 }
 
-priv fn Server.check_room(s: Server) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { Refusal } {
-    if s.fullness() is .Some(f) { fail failed(f.clone()) }
+/// Checks that what points can have may become more.
+priv fn Server.check_growth<T: blooddb.strict.Limited>(s: Server, c: blooddb.store.Collection, wanted: T, timeout: Option<u64>) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { blooddb.store.Failure } {
+    let memory = s.quotas.memory_percent()
+    c.with<Result<(), blooddb.store.Failure>>(|now: blooddb.store.State| -> Result<(), blooddb.store.Failure> { try blooddb.strict.check<T>(now, wanted, timeout, memory) })?
+    if s.fullness() is .Some(f) { fail f.clone() }
 }
 
 /// Writes what came of a change.
@@ -133,8 +136,14 @@ priv fn Server.create_index(s: Server, r: Request, mut reply: Reply) needs { std
     let name = r.collection_name()?
     let options = Options.of(r.query).of_change()?
     let wanted = r.read<blooddb.api.CreateFieldIndex>()?
-    s.check_room()?
-    let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.create_index(wanted.field_name, wanted.field_schema) })?
+    let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+        try {
+            // Programs ask for their indexes again and again, to be sure that they're there. That
+            // must go well always.
+            if !c.has_index(wanted.field_name, wanted.field_schema) { s.check_growth<blooddb.api.CreateFieldIndex>(c, wanted, options.timeout)? }
+            c.create_index(wanted.field_name, wanted.field_schema)?
+        }
+    })?
     reply.outcome(outcome, options.is_waiting)?
 }
 
@@ -157,12 +166,16 @@ priv fn Server.create_vector(s: Server, r: Request, mut reply: Reply) needs { st
     let (name, vector) = (r.collection_name()?, r.vector_name()?)
     let options = Options.of(r.query).of_change()?
     let wanted = r.read<blooddb.api.VectorNameConfig>()?
-    s.check_room()?
-    let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.create_vector(vector, wanted, s.store.storage) })?
+    let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+        try {
+            s.check_growth<blooddb.api.VectorNameConfig>(c, wanted, options.timeout)?
+            c.create_vector(vector, wanted, s.store.storage)?
+        }
+    })?
     reply.outcome(outcome, options.is_waiting)?
 }
 
-priv fn Server.drop_vector(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
+priv fn Server.drop_vector(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
     let (name, vector) = (r.collection_name()?, r.vector_name()?)
     let options = Options.of(r.query).of_change()?
     let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.delete_vector(vector) })?

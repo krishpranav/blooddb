@@ -8,14 +8,14 @@ priv fn create(s: Store, name: str, settings: str) fails { Failure, blooddb.json
 }
 
 /// Carries out changes and shows what came of each: its number, or what was wrong.
-priv fn carried_out(s: Store, name: str, changes: str) -> Vec<str> needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure, blooddb.json.Bad } {
+priv fn carried_out(s: Store, name: str, changes: str) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure, blooddb.json.Bad } {
     let all = body<blooddb.api.UpdateOperations>("{\"operations\": $changes}")?
     s.with<Vec<str>>(name, |c: Collection| -> Vec<str> { [shown(c, one) for one in all.operations] })?
 }
 
-priv fn shown(c: Collection, r: blooddb.api.UpdateOperation) -> str needs { std.sys.Fs, blooddb.disk.Pages } {
+priv fn shown(c: Collection, r: blooddb.api.UpdateOperation) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } {
     c.with<str>(|state: State| -> str {
-        let outcome = match try state.update_one(r) { .Ok(o) => o, .Err(e) => return "refused: ${e.text()}" }
+        let outcome = match try state.update(r, .None) { .Ok(o) => o, .Err(e) => return "refused: ${e.text()}" }
         let number = if outcome.op is .Some(n) { "$n" } else { "-" }
         if outcome.failure is .Some(f) { "$number: ${f.text()}" } else { number }
     })
@@ -40,7 +40,7 @@ priv fn State.dump(s: State) -> Vec<str> {
 }
 
 test "changes are numbered like in Qdrant, and wrong ones change nothing" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
         let s = Store.new(Storage { })
         defer s.close()
         create(s, "p", r#"{"vectors": {"size": 2, "distance": "Dot"}}"#)?
@@ -55,7 +55,10 @@ test "changes are numbered like in Qdrant, and wrong ones change nothing" {
             {"delete_vectors": {"filter": {"must": [{"has_id": [777]}]}, "vector": ["x"]}},
             {"update_vectors": {"points": [{"id": 1, "vector": [1, 2, 3]}]}},
             {"update_vectors": {"points": [{"id": 777, "vector": [1, 2, 3]}]}},
-            {"delete": {"points": [1, 99]}}
+            {"delete": {"points": [1, 99]}},
+            {"delete_vectors": {"points": [777, 2], "vector": ["x"]}},
+            {"update_vectors": {"points": [{"id": 777, "vector": [1, 2, 3]}, {"id": 2, "vector": [1, 2, 3]}]}},
+            {"delete_vectors": {"points": [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,2], "vector": ["x"]}}
         ]"#)?
         assert shown == [
             "1",
@@ -69,13 +72,16 @@ test "changes are numbered like in Qdrant, and wrong ones change nothing" {
             "7: Wrong input: Vector dimension error: expected dim: 2, got 3",
             "8: Not found: No point with id 777 found",
             "9",
+            "10: Wrong input: Not existing vector name error: x",
+            "11: Wrong input: Vector dimension error: expected dim: 2, got 3",
+            "12: Not found: No point with id 1 found",
         ].to_vec()
         assert everything(s, "p")? == ["2@3 {\"b\":2}"].to_vec()
     }
 }
 
 test "changes go to the shards that have the points" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
         let s = Store.new(Storage { })
         defer s.close()
         create(s, "three", r#"{"vectors": {"size": 1, "distance": "Dot"}, "shard_number": 3}"#)?
@@ -93,7 +99,7 @@ test "changes go to the shards that have the points" {
 }
 
 test "names for vectors and indexes come and go with two numbers each" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
         let s = Store.new(Storage { })
         defer s.close()
         create(s, "v", r#"{"vectors": {}}"#)?
@@ -130,7 +136,7 @@ priv fn numbered(r: Result<Outcome, Failure>) -> str {
 }
 
 test "aliases move, and a wrong action undoes all" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
         let s = Store.new(Storage { })
         defer s.close()
         create(s, "b", "{}")?

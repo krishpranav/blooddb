@@ -62,8 +62,9 @@ priv fn FacetValue.write(v: FacetValue, mut out: std.bytes.Bytes) {
 }
 
 /// Writes the most frequent values of a field.
-pub fn write_facet(s: blooddb.store.State, r: blooddb.api.FacetRequest, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+pub fn write_facet(s: blooddb.store.State, r: blooddb.api.FacetRequest, mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let places = s.places(r.shard_key)?
+    s.spend_reads(places, || -> u64 { look_cost(r.filter) })?
     let at = counting_field(s.schema, r.key)
     let (all, has_points): (Vec<Counted>, bool) = ([], false)
     s.read(places, |o: blooddb.shard.Opened| -> () {

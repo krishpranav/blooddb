@@ -1,0 +1,152 @@
+/// How many points a filter probably lets through, without looking at them.
+namespace blooddb.filter
+
+/// What is known about points before looking at them one by one.
+priv struct Crowd { schema: view blooddb.segment.Schema, total: u64 }
+
+/// How many points a filter probably lets through, if its conditions have nothing to do with each
+/// other. `count` tells how many pass a condition by itself. It's only asked if an index knows that:
+/// without one, every second point might pass.
+pub fn guess(f: blooddb.api.Filter, schema: blooddb.segment.Schema, total: u64, count: |blooddb.api.Condition| -> u64) -> u64 {
+    if total == 0 { return 0 }
+    Crowd { schema, total }.filter(f, .None, count)
+}
+
+/// `outer`: the list whose objects the conditions are about.
+priv fn Crowd.filter(c: Crowd, f: blooddb.api.Filter, outer: Option<blooddb.api.Path>, count: |blooddb.api.Condition| -> u64) -> u64 {
+    let groups: Vec<u64> = []
+    if f.must is .Some(list) { if list.len() > 0 { groups.push(c.all_of(c.each(list, outer, count))) } }
+    if f.should is .Some(list) { if list.len() > 0 { groups.push(c.any_of(c.each(list, outer, count))) } }
+    if f.min_should is .Some(m) { groups.push(c.some_of(c.each(m.conditions, outer, count), m.min_count)) }
+    if f.must_not is .Some(list) { if list.len() > 0 { groups.push(c.all_of([c.total - n for n in c.each(list, outer, count)])) } }
+    c.all_of(groups)
+}
+
+priv fn Crowd.each(c: Crowd, conditions: [blooddb.api.Condition], outer: Option<blooddb.api.Path>, count: |blooddb.api.Condition| -> u64) -> Vec<u64> {
+    [std.num.min<u64>(c.condition(x, outer, count), c.total) for x in conditions]
+}
+
+priv fn Crowd.condition(c: Crowd, x: blooddb.api.Condition, outer: Option<blooddb.api.Path>, count: |blooddb.api.Condition| -> u64) -> u64 {
+    match x {
+        .Filter(f) => c.filter(f, outer, count),
+        .Nested(n) => c.filter(n.nested.filter, .Some(blooddb.api.Path.inside(outer, n.nested.key.array_key())), count),
+        .Field(f) => c.field(blooddb.api.FieldCondition { key: blooddb.api.Path.inside(outer, f.key), ..f.clone() }, count),
+        .IsEmpty(e) => c.field(blooddb.api.FieldCondition { is_empty: .Some(true), ..blooddb.api.FieldCondition.about(blooddb.api.Path.inside(outer, e.is_empty.key)) }, count),
+        .IsNull(n) => c.field(blooddb.api.FieldCondition { is_null: .Some(true), ..blooddb.api.FieldCondition.about(blooddb.api.Path.inside(outer, n.is_null.key)) }, count),
+        .Slice(s) => c.total / s.slice.total.to_u64(),
+        .HasId(_) | .HasVector(_) => count(x),
+    }
+}
+
+priv fn Crowd.field(c: Crowd, f: blooddb.api.FieldCondition, count: |blooddb.api.Condition| -> u64) -> u64 {
+    let at = c.schema.field(f.key) ?? { return c.total / 2 }
+    if index_way(f, c.schema.fields[at]) is .None { return c.total / 2 }
+    count(.Field(f.clone()))
+}
+
+priv fn Crowd.share(c: Crowd, n: u64) -> f64 { n.to_f64() / c.total.to_f64() }
+priv fn Crowd.number(c: Crowd, share: f64) -> u64 { std.f64.round(share * c.total.to_f64()).to_u64() }
+
+priv fn Crowd.all_of(c: Crowd, numbers: [u64]) -> u64 {
+    let share = 1.0
+    for n in numbers { share = share * c.share(n) }
+    c.number(share)
+}
+
+priv fn Crowd.any_of(c: Crowd, numbers: [u64]) -> u64 {
+    let missed = 1.0
+    for n in numbers { missed = missed * (1.0 - c.share(n)) }
+    c.number(1.0 - missed)
+}
+
+/// With more combinations than this, they aren't looked at one by one.
+priv const MOST_COMBINATIONS: u64 = 100_000
+
+/// At least `few` of the conditions: any combination of that many.
+priv fn Crowd.some_of(c: Crowd, numbers: [u64], few: u64) -> u64 {
+    if few > numbers.len() { return 0 }
+    if combinations(numbers.len(), few) > MOST_COMBINATIONS { return c.any_of(numbers) }
+    let picked = [i for i in 0..few]
+    let missed = 1.0
+    loop {
+        missed = missed * (1.0 - c.share(c.all_of([numbers[i] for i in picked])))
+        if !next_combination(mut picked, numbers.len()) { break }
+    }
+    c.number(1.0 - missed)
+}
+
+/// How many ways there are to pick `few` of `all`, or some number above [[MOST_COMBINATIONS]].
+priv fn combinations(all: u64, few: u64) -> u64 {
+    let out = 1u64
+    for i in 0..std.num.min<u64>(few, all - few) {
+        out = out.saturating_mul(all - i) / (i + 1)
+        if out > MOST_COMBINATIONS { break }
+    }
+    out
+}
+
+/// Goes on to the next way of picking some of `all` places. False after the last one.
+priv fn next_combination(mut picked: Vec<u64>, all: u64) -> bool {
+    let i = picked.len()
+    while i > 0 {
+        i = i - 1
+        if picked[i] == all - picked.len() + i { continue }
+        picked[i] = picked[i] + 1
+        for k in i + 1..picked.len() { picked[k] = picked[k - 1] + 1 }
+        return true
+    }
+    false
+}
+
+/// What is guessed for 100 points, of which 10 pass any condition that an index knows about.
+priv fn guessed(filter: str) -> u64 fails { blooddb.json.Bad } {
+    let keyword = blooddb.json.parse<blooddb.api.PayloadFieldSchema>("\"keyword\"")?
+    let schema = blooddb.segment.Schema { vectors: [], fields: [blooddb.field.FieldSpec.new(blooddb.api.Path.key("known"), 1, keyword), blooddb.field.FieldSpec.new(blooddb.api.Path.key("list").array_key().extend(blooddb.api.Path.key("known")), 2, keyword)] }
+    guess(blooddb.json.parse<blooddb.api.Filter>(filter)?, schema, 100, |_c: blooddb.api.Condition| -> u64 { 10 })
+}
+
+priv const KNOWN: str = r#"{"key": "known", "match": {"value": "x"}}"#
+priv const UNKNOWN: str = r#"{"key": "unknown", "match": {"value": "x"}}"#
+
+test "without an index, every second point might pass" {
+    assert guessed("{}")? == 100
+    assert guessed("{\"must\": [$KNOWN]}")? == 10
+    assert guessed("{\"must\": [$UNKNOWN]}")? == 50
+    assert guessed(r#"{"must": [{"key": "known", "range": {"gt": 1}}]}"#)? == 50
+    assert guessed(r#"{"must": [{"is_empty": {"key": "known"}}]}"#)? == 10
+    assert guessed(r#"{"must": [{"is_null": {"key": "unknown"}}]}"#)? == 50
+    assert guessed(r#"{"must": [{"has_id": [1, 2]}]}"#)? == 10
+    assert guessed(r#"{"must": [{"slice": {"total": 3, "index": 0}}]}"#)? == 33
+}
+
+test "conditions are taken to have nothing to do with each other" {
+    assert guessed("{\"must\": [$KNOWN, $UNKNOWN]}")? == 5
+    assert guessed("{\"must_not\": [$KNOWN, $UNKNOWN]}")? == 45
+    assert guessed("{\"should\": [$KNOWN, $UNKNOWN]}")? == 55
+    assert guessed("{\"should\": [], \"must\": [], \"must_not\": []}")? == 100
+    assert guessed("{\"must\": [$KNOWN], \"should\": [$KNOWN, $UNKNOWN]}")? == 6
+    assert guessed("{\"must\": [{\"must_not\": [$KNOWN]}, $UNKNOWN]}")? == 45
+}
+
+test "a number of conditions out of several is any combination of so many" {
+    assert guessed("{\"min_should\": {\"conditions\": [$KNOWN, $UNKNOWN, $UNKNOWN], \"min_count\": 2}}")? == 32
+    assert guessed("{\"min_should\": {\"conditions\": [$KNOWN, $UNKNOWN], \"min_count\": 2}}")? == 5
+    assert guessed("{\"min_should\": {\"conditions\": [$KNOWN], \"min_count\": 2}}")? == 0
+    assert guessed("{\"min_should\": {\"conditions\": [$KNOWN], \"min_count\": 0}}")? == 100
+}
+
+test "fields of objects in a list are known by their whole path" {
+    assert guessed("{\"must\": [{\"nested\": {\"key\": \"list\", \"filter\": {\"must\": [$KNOWN]}}}]}")? == 10
+    assert guessed("{\"must\": [{\"nested\": {\"key\": \"list\", \"filter\": {\"must\": [$KNOWN, $UNKNOWN]}}}]}")? == 5
+    assert guessed("{\"must\": [{\"nested\": {\"key\": \"other\", \"filter\": {\"must\": [$KNOWN]}}}]}")? == 50
+}
+
+test "all combinations are found, and too many aren't counted to the end" {
+    let picked = [0u64, 1].to_vec()
+    let seen = ["${picked[0]}${picked[1]}"].to_vec()
+    while next_combination(mut picked, 4) { seen.push("${picked[0]}${picked[1]}") }
+    assert seen == ["01", "02", "03", "12", "13", "23"].to_vec()
+    assert combinations(4, 2) == 6
+    assert combinations(4, 0) == 1
+    assert combinations(64, 32) > MOST_COMBINATIONS
+}

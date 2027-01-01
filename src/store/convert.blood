@@ -193,8 +193,8 @@ priv fn batch_vectors(v: blooddb.api.BatchVectorStruct, i: u64, schema: blooddb.
     }
 }
 
-/// A point of a request that can't be stored.
-pub struct Wrong { pub id: blooddb.api.PointId, pub failure: Failure }
+/// A point of a request that can't be stored, as something is wrong with it or as it doesn't exist.
+pub struct Wrong { pub id: blooddb.api.PointId, pub failure: Failure, pub is_missing: bool = false }
 
 /// Points on their way to the shards, and those that something is wrong with.
 pub struct Converted { pub points: Vec<blooddb.segment.NewPoint>, pub wrong: Vec<Wrong> }

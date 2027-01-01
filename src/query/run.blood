@@ -1,8 +1,11 @@
 /// Carrying out searches: level by level in each shard, then all shards together.
 namespace blooddb.query
 
-/// The shards that are searched: the first `count` of those that are open.
-pub struct Ground { pub o: view blooddb.shard.Opened, pub config: view blooddb.store.Config, pub count: u64 }
+/// The shards of a collection that are searched. `o`: what they have, opened in the order of `places`.
+pub struct Ground { pub o: view blooddb.shard.Opened, pub s: view blooddb.store.State, pub places: [u64] }
+
+/// Takes what a search costs out of the budgets of the shards, or fails if that's too much.
+pub fn Ground.spend(g: Ground, price: || -> u64) needs { std.sys.Clock } fails { blooddb.store.Failure } { g.s.spend_reads(g.places, price)? }
 
 /// What a search thinks of its points, by their ids.
 priv struct Opinions { by_id: std.Map<blooddb.api.PointId, Opinion> }
@@ -124,7 +127,7 @@ priv fn Ground.gather(g: Ground, move lists: Vec<Vec<Hit>>, w: What, limit: u64,
 /// The points that a search finds in any shard, sorted.
 priv fn Ground.everywhere(g: Ground, a: Ask, limit: u64, has_opinions: bool, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
     let lists: Vec<Vec<Hit>> = []
-    for i in 0..g.count { lists.push(one_shard(g.o, g.config, i).find(a, has_opinions, mut random)?) }
+    for i in 0..g.places.len() { lists.push(one_shard(g.o, g.s.config, i).find(a, has_opinions, mut random)?) }
     g.gather(move lists, a.what, limit, mut random)
 }
 
@@ -146,7 +149,7 @@ pub fn Ground.run(g: Ground, a: Ask, wants_opinions: bool, mut random: std.rand.
         .Diverse { like, lambda, candidates } => {
             let nearest = Ask { what: .Like(like.clone()), sources: a.sources.clone(), filter: a.filter.clone(), threshold: a.threshold, limit: candidates, params: a.params.clone() }
             let hits = g.everywhere(nearest, candidates, has_opinions, mut random)?
-            if g.count == 0 { return hits }
+            if g.places.len() == 0 { return hits }
             choose(g.o, hits, like, lambda, a.limit)?
         }
         _ => g.everywhere(a, a.limit, has_opinions, mut random)?,

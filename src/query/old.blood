@@ -73,10 +73,9 @@ priv fn Examples.inputs(x: Examples, r: Refs, all: [blooddb.api.RecommendExample
     out
 }
 
-/// The filter of a request, and without the examples if they are of the same collection.
-priv fn Examples.filter(x: Examples, name: str, own: Option<blooddb.api.Filter>, ids: [blooddb.api.PointId]) -> Option<blooddb.api.Filter> {
-    if x.from is .Some(f) && f.collection != name { return own.clone() }
-    joined(all_but(ids), own)
+/// The examples that mustn't be found: those of the same collection.
+priv fn Examples.excluded(x: Examples, name: str, move ids: Vec<blooddb.api.PointId>) -> Vec<blooddb.api.PointId> {
+    if x.from is .Some(f) && f.collection != name { [] } else { ids }
 }
 
 /// Fails if one of the examples doesn't exist.
@@ -114,11 +113,14 @@ priv fn Recommend.question(q: Recommend, name: str, r: Refs) -> Question fails {
     q.examples.check(r, ids)?
     let (wanted, unwanted) = (q.examples.inputs(r, q.wanted), q.examples.inputs(r, q.unwanted))
     let query = blooddb.api.RecommendQuery { recommend: blooddb.api.RecommendInput { positive: .Some(wanted), negative: .Some(unwanted), strategy: .Some(q.strategy.clone()) } }
-    single(.Query(.Recommend(query)), q.examples.name(), q.examples.filter(name, q.filter, ids), q.limit, q.shape)
+    // Qdrant has this condition also if no point has to be left out, and it counts for the price.
+    let filter = joined(.Some(none_of(q.examples.excluded(name, move ids))), q.filter)
+    single(.Query(.Recommend(query)), q.examples.name(), filter, q.limit, q.shape)
 }
 
 /// The same requests as questions.
-pub fn recommend_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Recommend], is_for_groups: bool) -> Vec<Question> fails { blooddb.store.Failure } {
+pub fn recommend_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Recommend], is_for_groups: bool) -> Vec<Question> needs { std.sys.Clock } fails { blooddb.store.Failure } {
+    for q in all { check_origin(store, q.examples.from)? }
     if !is_for_groups { for q in all { q.check()? } }
     let refs = Refs.none()
     for q in all { refs.add(q.examples.from, q.examples.lookup_name(), q.ids()) }
@@ -160,11 +162,11 @@ priv fn Discover.question(q: Discover, name: str, r: Refs) -> Question fails { b
         .Some(v) => .Discover(blooddb.api.DiscoverQuery { discover: blooddb.api.DiscoverInput { target: v, context: .Some(pairs) } }),
         .None => .Context(blooddb.api.ContextQuery { context: blooddb.api.ContextInput { pairs: .Some(pairs) } }),
     }
-    single(.Query(query), q.examples.name(), q.examples.filter(name, q.filter, ids), q.limit, q.shape)
+    single(.Query(query), q.examples.name(), joined(all_but(q.examples.excluded(name, move ids)), q.filter), q.limit, q.shape)
 }
 
 /// The same requests as questions.
-pub fn discover_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Discover]) -> Vec<Question> fails { blooddb.store.Failure } {
+pub fn discover_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Discover]) -> Vec<Question> needs { std.sys.Clock } fails { blooddb.store.Failure } {
     for q in all { if q.target is .None && q.pairs.len() == 0 { fail blooddb.store.bad_request("target and/or context_pairs must be specified") } }
     let refs = Refs.none()
     for q in all { refs.add(q.examples.from, q.examples.lookup_name(), q.ids()) }

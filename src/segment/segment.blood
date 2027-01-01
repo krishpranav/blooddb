@@ -13,6 +13,9 @@ pub struct Segment {
     /// For every row the number of the change that replaced or deleted it, 0 if none did.
     priv gone: Vec<std.sync.Atomic<u64>>,
     priv gone_count: std.sync.Atomic<u64>,
+    /// How many blocks the payloads take, and those of the rows that are gone.
+    priv blocks: u64,
+    priv gone_blocks: std.sync.Atomic<u64>,
 }
 
 /// Where the parts are that every reader needs.
@@ -57,15 +60,15 @@ priv fn vector_places(parts: blooddb.disk.Parts) -> Vec<VectorPlaces> {
 
 pub fn Segment.new(move parts: blooddb.disk.Parts) -> Segment fails { blooddb.disk.Damaged } {
     let head = parts.get(blooddb.disk.Key { kind: HEAD })
-    if head.len() != 24 { fail blooddb.disk.Damaged { why: "the segment has no head" } }
-    let (count, numbers, version) = (std.bytes.load_u64_le(head, 0), std.bytes.load_u64_le(head, 8), std.bytes.load_u64_le(head, 16))
+    if head.len() != 32 { fail blooddb.disk.Damaged { why: "the segment has no head" } }
+    let (count, numbers, version, blocks) = (std.bytes.load_u64_le(head, 0), std.bytes.load_u64_le(head, 8), std.bytes.load_u64_le(head, 16), std.bytes.load_u64_le(head, 24))
     if numbers > count || parts.get(blooddb.disk.Key { kind: NUMBERS }).len() != numbers * 8
         || parts.get(blooddb.disk.Key { kind: UUIDS }).len() != (count - numbers) * 16
         || parts.get(blooddb.disk.Key { kind: PAYLOAD_ENDS }).len() != count * 8 {
         fail blooddb.disk.Damaged { why: "the segment's parts don't fit together" }
     }
     let (places, vectors) = (places_of(parts), vector_places(parts))
-    Segment { parts, count, numbers, version, places, vectors, gone: Vec.zeroed_atomic_u64(count), gone_count: std.sync.Atomic.new<u64>(0) }
+    Segment { parts, count, numbers, version, places, vectors, gone: Vec.zeroed_atomic_u64(count), gone_count: std.sync.Atomic.new<u64>(0), blocks, gone_blocks: std.sync.Atomic.new<u64>(0) }
 }
 
 /// A segment in memory.
@@ -90,11 +93,39 @@ pub fn Segment.gone_count(s: Segment) -> u64 { s.gone_count.load(.Relaxed) }
 @inline
 pub fn Segment.gone_at(s: Segment, row: u32) -> u64 { std.sync.Atomic.load<u64>(s.gone[row.to_u64()], .Acquire) }
 
-/// Marks a row as gone since the change `op`. Only the one writer of a collection may do so.
-pub fn Segment.mark_gone(s: Segment, row: u32, op: u64) {
-    if s.gone_at(row) != 0 { return }
+/// How many blocks the payload of a row takes.
+priv fn Segment.blocks_at(s: Segment, row: u32) -> u64 {
+    let (ends, at) = (s.parts.at(s.places.ends), row.to_u64() * 8)
+    blocks_of(std.bytes.load_u64_le(ends, at) - (if at > 0 { std.bytes.load_u64_le(ends, at - 8) } else { 0u64 }))
+}
+
+/// Marks a row as gone since the change `op`. Only the one writer of a collection may do so. Returns
+/// how many blocks its payload takes, nothing if it was gone before.
+pub fn Segment.mark_gone(s: Segment, row: u32, op: u64) -> u64 {
+    if s.gone_at(row) != 0 { return 0 }
+    let blocks = s.blocks_at(row)
     std.sync.Atomic.store<u64>(s.gone[row.to_u64()], op, .Release)
     let _ = std.sync.Atomic.fetch_add<u64>(s.gone_count, 1, .Relaxed)
+    let _ = std.sync.Atomic.fetch_add<u64>(s.gone_blocks, blocks, .Relaxed)
+    blocks
+}
+
+/// How much points take.
+@derive(Copy, Eq, Show)
+pub struct Sizes {
+    pub points: u64,
+    /// The bytes of all vectors.
+    pub vectors: u64,
+    pub payload_blocks: u64,
+}
+
+/// What the rows of a segment take that aren't gone. Of the vectors, each row has an equal share.
+pub fn Segment.sizes(s: Segment) -> Sizes {
+    if s.count == 0 { return Sizes { points: 0, vectors: 0, payload_blocks: 0 } }
+    let points = s.count - std.num.min<u64>(s.gone_count(), s.count)
+    let bytes = 0u64
+    for v in s.vectors { bytes = bytes + s.parts.at(v.values).len() + s.parts.at(v.dims).len() }
+    Sizes { points, vectors: bytes / s.count * points + bytes % s.count * points / s.count, payload_blocks: s.blocks.saturating_sub(s.gone_blocks.load(.Relaxed)) }
 }
 
 /// A segment as it is after one change and before the next one.

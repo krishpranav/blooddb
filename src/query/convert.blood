@@ -162,10 +162,15 @@ priv fn Refs.ask(r: Refs, p: blooddb.api.Prefetch, outer: Option<blooddb.api.Fil
     Ask { what, sources, filter, threshold: p.score_threshold, limit: p.limit ?? USUAL_LIMIT, params: p.params.clone() }
 }
 
+/// A filter that lets through all points except some.
+pub fn none_of(ids: [blooddb.api.PointId]) -> blooddb.api.Filter {
+    blooddb.api.Filter { should: .None, min_should: .None, must: .None, must_not: .Some([.HasId(blooddb.api.HasIdCondition { has_id: ids.to_vec() })]) }
+}
+
 /// A filter that leaves some points out.
 pub fn all_but(ids: [blooddb.api.PointId]) -> Option<blooddb.api.Filter> {
     if ids.len() == 0 { return .None }
-    .Some(blooddb.api.Filter { should: .None, min_should: .None, must: .None, must_not: .Some([.HasId(blooddb.api.HasIdCondition { has_id: ids.to_vec() })]) })
+    .Some(none_of(ids))
 }
 
 /// What a question asks of the shards of the collection `name`. Points of the collection that it

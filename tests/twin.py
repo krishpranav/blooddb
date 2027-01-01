@@ -98,7 +98,10 @@ def ask(connection, method, path, body):
         content = without_noise(json.loads(text))
     except ValueError:
         content = text
-    return {"status": answer.status, "type": answer.getheader("content-type"), "body": content}
+    said = {"status": answer.status, "type": answer.getheader("content-type"), "body": content}
+    if (wait := answer.getheader("retry-after")) is not None:
+        said["retry_after"] = wait
+    return said
 
 
 def ask_all(server, name):

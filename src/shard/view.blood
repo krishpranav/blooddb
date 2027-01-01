@@ -105,6 +105,11 @@ pub fn Opened.matching(o: Opened, filter: blooddb.api.Filter) -> Vec<Spot> {
     out
 }
 
+/// How many points a filter probably lets through, as Qdrant would tell.
+pub fn Opened.guess(o: Opened, filter: blooddb.api.Filter) -> u64 {
+    blooddb.filter.guess(filter, o.schema, o.count(), |c: blooddb.api.Condition| -> u64 { o.matching(blooddb.api.Filter.all_of([c.clone()])).len() })
+}
+
 /// How many points there are.
 pub fn Opened.count(o: Opened) -> u64 {
     let n = 0u64

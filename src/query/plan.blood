@@ -100,7 +100,8 @@ pub fn joined(a: Option<blooddb.api.Filter>, b: Option<blooddb.api.Filter>) -> O
     .Some(blooddb.api.Filter { should: both(x.should, y.should), min_should: few, must: both(x.must, y.must), must_not: both(x.must_not, y.must_not) })
 }
 
-priv fn ask_for(what: What, sources: Vec<Ask>) -> Ask { Ask { what: what.clone(), sources: sources.clone(), filter: .None, threshold: .None, limit: 10, params: .None } }
+/// For tests.
+pub fn ask_for(what: What, sources: Vec<Ask>) -> Ask { Ask { what: what.clone(), sources: sources.clone(), filter: .None, threshold: .None, limit: 10, params: .None } }
 
 priv fn why_refused(a: Ask) -> str { match try a.check() { .Ok(_) => "", .Err(f) => f.why } }
 
