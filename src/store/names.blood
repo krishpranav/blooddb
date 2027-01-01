@@ -1,0 +1,207 @@
+/// All collections of a server, and the other names that some of them have.
+namespace blooddb.store
+
+/// A collection with its name.
+pub struct Entry { pub name: str, pub collection: std.sync.Shared<Collection> }
+
+priv fn drop_entry(move e: Entry) { let Entry { collection, .. } = move e; drop_collection(move collection) }
+
+priv fn drop_collection(move c: std.sync.Shared<Collection>) { c.release_with({ move x => x.close() }) }
+
+/// Who is there at one moment. It never changes, there's a new one after every change.
+priv struct Names {
+    /// Sorted by name.
+    entries: Vec<Entry>,
+    /// Sorted. The alias comes first, then the name of its collection.
+    aliases: Vec<(str, str)>,
+}
+
+priv fn drop_names(move n: std.sync.Shared<Names>) {
+    n.release_with({ move x =>
+        let Names { entries, .. } = move x
+        std.Vec.drain_with(move entries) { move e => drop_entry(move e) }
+    })
+}
+
+priv fn Names.place(n: Names, name: str) -> Option<u64> {
+    for i in 0..n.entries.len() { if n.entries[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The collection that an alias stands for.
+priv fn target(aliases: [(str, str)], alias: str) -> Option<str> {
+    for (a, name) in aliases { if a == alias { return .Some(name.clone()) } }
+    .None
+}
+
+/// The same collections with other aliases, without one of them, or with one more.
+priv fn Names.with(n: Names, aliases: Vec<(str, str)>, without: Option<str>) -> Names {
+    let entries: Vec<Entry> = Vec.new_linear<Entry>()
+    for i in 0..n.entries.len() {
+        if without is .Some(name) && n.entries[i].name == name { continue }
+        entries.push_linear(Entry { name: n.entries[i].name.clone(), collection: n.entries[i].collection.share() })
+    }
+    Names { entries, aliases: aliases.clone() }
+}
+
+pub struct Store {
+    pub storage: Storage,
+    priv names: std.sync.Mutex<std.sync.Shared<Names>>,
+    /// Held by whoever adds or removes a name.
+    priv changing: std.sync.Mutex<()>,
+}
+
+pub fn Store.new(storage: Storage) -> Store {
+    let names = Names { entries: Vec.new_linear<Entry>(), aliases: [] }
+    Store { storage: storage.clone(), names: std.sync.Mutex.new<std.sync.Shared<Names>>(std.sync.Shared.new<Names>(move names)), changing: std.sync.Mutex.new<()>(()) }
+}
+
+pub fn Store.close(move s: Store) {
+    let Store { names, changing, .. } = move s
+    std.sync.Mutex.into_inner<()>(move changing)
+    drop_names(std.sync.Mutex.into_inner<std.sync.Shared<Names>>(move names))
+}
+
+priv fn Store.names_now(s: Store) -> std.sync.Shared<Names> {
+    std.sync.Mutex.with<std.sync.Shared<Names>, std.sync.Shared<Names>>(s.names, |mut n: std.sync.Shared<Names>| -> std.sync.Shared<Names> { n.share() })
+}
+
+priv fn Store.look<R>(s: Store, f: |Names| -> R) -> R {
+    let names = s.names_now()
+    let result = std.sync.Shared.with<Names, R>(names, f)
+    drop_names(move names)
+    result
+}
+
+/// The names of all collections.
+pub fn Store.names(s: Store) -> Vec<str> { s.look<Vec<str>>(|n: Names| -> Vec<str> { [n.entries[i].name.clone() for i in 0..n.entries.len()] }) }
+
+pub fn Store.has(s: Store, name: str) -> bool { s.look<bool>(|n: Names| -> bool { n.place(target(n.aliases, name) ?? name) is .Some(_) }) }
+
+/// Every alias with its collection.
+pub fn Store.aliases(s: Store) -> Vec<blooddb.api.AliasDescription> {
+    s.look<Vec<blooddb.api.AliasDescription>>(|n: Names| -> Vec<blooddb.api.AliasDescription> { [blooddb.api.AliasDescription { alias_name: a.clone(), collection_name: name.clone() } for (a, name) in n.aliases] })
+}
+
+/// Lets `f` use a collection. An alias does as well as its name.
+pub fn Store.with<R>(s: Store, name: str, f: |Collection| -> R) -> R fails { Failure } {
+    let names = s.names_now()
+    let found = std.sync.Shared.with<Names, Option<std.sync.Shared<Collection>>>(names, |n: Names| -> Option<std.sync.Shared<Collection>> {
+        match n.place(target(n.aliases, name) ?? name) { .Some(at) => .Some(n.entries[at].collection.share()), .None => .None }
+    })
+    drop_names(move names)
+    match move found {
+        .None => fail no_collection(name),
+        .Some(c) => {
+            let result = std.sync.Shared.with<Collection, R>(c, f)
+            drop_collection(move c)
+            result
+        }
+    }
+}
+
+/// Makes the next names from the present ones. Only one at a time.
+priv fn Store.replace(s: Store, f: |Names| -> Result<Names, Failure>) fails { Failure } {
+    std.sync.Mutex.with<(), Result<(), Failure>>(s.changing, |mut _: ()| -> Result<(), Failure> {
+        let names = s.names_now()
+        let made = std.sync.Shared.with<Names, Result<Names, Failure>>(names, f)
+        drop_names(move names)
+        match move made {
+            .Err(e) => .Err(e),
+            .Ok(next) => {
+                let fresh = std.sync.Shared.new<Names>(move next)
+                let old = std.sync.Mutex.with<std.sync.Shared<Names>, std.sync.Shared<Names>>(s.names, |mut n: std.sync.Shared<Names>| -> std.sync.Shared<Names> { std.mem.replace<std.sync.Shared<Names>>(mut n, fresh.share()) })
+                drop_names(move fresh)
+                drop_names(move old)
+                .Ok(())
+            }
+        }
+    })?
+}
+
+/// Makes a new collection. `uuid` and `now` are for requests that don't say anything else.
+pub fn Store.create(s: Store, name: str, r: blooddb.api.CreateCollection, uuid: std.Uuid, now: blooddb.api.Moment) fails { Failure } {
+    check_new(r, s.storage)?
+    s.replace(|n: Names| -> Result<Names, Failure> {
+        if n.place(name) is .Some(_) { return .Err(Failure { kind: .AlreadyExists, why: "Collection `$name` already exists!" }) }
+        if s.storage.max_collections is .Some(most) && n.entries.len() >= most {
+            return .Err(bad_request("Can't create collection with name $name. Max collections limit reached: $most"))
+        }
+        if target(n.aliases, name) is .Some(_) { return .Err(bad_input("Can't create collection with name $name. Alias with the same name already exists")) }
+        .Ok(n.with_new(name, Config.new(r, s.storage, uuid, now)))
+    })?
+}
+
+priv fn Names.with_new(n: Names, name: str, config: Config) -> Names {
+    let entries: Vec<Entry> = Vec.new_linear<Entry>()
+    let is_in = false
+    for i in 0..n.entries.len() {
+        if !is_in && n.entries[i].name > name { is_in = true; entries.push_linear(new_entry(name, config)) }
+        entries.push_linear(Entry { name: n.entries[i].name.clone(), collection: n.entries[i].collection.share() })
+    }
+    if !is_in { entries.push_linear(new_entry(name, config)) }
+    Names { entries, aliases: n.aliases.clone() }
+}
+
+priv fn new_entry(name: str, config: Config) -> Entry {
+    Entry { name: name.clone(), collection: std.sync.Shared.new<Collection>(Collection.new(name, config)) }
+}
+
+/// Deletes a collection and its aliases. Tells whether there was one.
+pub fn Store.delete(s: Store, name: str) -> bool fails { Failure } {
+    let is_there = false
+    s.replace(|n: Names| -> Result<Names, Failure> {
+        is_there = n.place(name) is .Some(_)
+        let aliases: Vec<(str, str)> = [(a.clone(), of.clone()) for (a, of) in n.aliases if of != name]
+        .Ok(n.with(aliases, .Some(name.clone())))
+    })?
+    is_there
+}
+
+/// Gives an alias to a collection, instead of the one that it stood for before.
+priv fn put_alias(mut aliases: Vec<(str, str)>, alias: str, name: str) {
+    drop_alias(mut aliases, alias)
+    aliases.push((alias.clone(), name.clone()))
+    aliases.sort()
+}
+
+priv fn drop_alias(mut aliases: Vec<(str, str)>, alias: str) { aliases = [(a.clone(), of.clone()) for (a, of) in aliases if a != alias] }
+
+/// Carries out all actions, or none of them if one is wrong.
+pub fn Store.change_aliases(s: Store, r: blooddb.api.ChangeAliasesOperation) fails { Failure } {
+    s.replace(|n: Names| -> Result<Names, Failure> {
+        match try n.changed_aliases(r) { .Ok(aliases) => .Ok(n.with(aliases, .None)), .Err(e) => .Err(e) }
+    })?
+}
+
+priv fn Names.changed_aliases(n: Names, r: blooddb.api.ChangeAliasesOperation) -> Vec<(str, str)> fails { Failure } {
+    let out = n.aliases.clone()
+    for one in r.actions {
+        match one {
+            .CreateAlias(x) => {
+                let a = x.create_alias
+                n.check_name(a.collection_name)?
+                n.check_alias(a.alias_name)?
+                put_alias(mut out, a.alias_name, a.collection_name)
+            }
+            .DeleteAlias(x) => drop_alias(mut out, x.delete_alias.alias_name),
+            .RenameAlias(x) => {
+                let a = x.rename_alias
+                n.check_alias(a.new_alias_name)?
+                let name = target(out, a.old_alias_name) ?? { fail not_found("Alias ${a.old_alias_name} does not exist") }
+                drop_alias(mut out, a.old_alias_name)
+                put_alias(mut out, a.new_alias_name, name)
+            }
+        }
+    }
+    out
+}
+
+priv fn Names.check_name(n: Names, name: str) fails { Failure } {
+    if n.place(name) is .None { fail not_found("Collection `$name` does not exist") }
+}
+
+/// An alias can't have the name of a collection.
+priv fn Names.check_alias(n: Names, alias: str) fails { Failure } {
+    if n.place(alias) is .Some(_) { fail Failure { kind: .AlreadyExists, why: "Collection `$alias` already exists" } }
+}

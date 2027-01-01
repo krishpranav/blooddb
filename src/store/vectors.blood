@@ -1,0 +1,96 @@
+/// Adding names for vectors to a collection, and taking them away.
+namespace blooddb.store
+
+priv fn is_same_dense(old: blooddb.api.VectorParams, c: blooddb.api.DenseVectorConfig) -> bool {
+    old.size == c.size && old.distance == c.distance && old.multivector_config == c.multivector_config && old.datatype == c.datatype
+}
+
+priv fn is_same_sparse(old: blooddb.api.SparseVectorParams, c: blooddb.api.SparseVectorConfig) -> bool {
+    let datatype: Option<blooddb.api.Datatype> = if old.index is .Some(i) { i.datatype } else { .None }
+    old.modifier == c.modifier && datatype == c.datatype
+}
+
+/// The named vectors of a collection. One without a name has an empty one from now on.
+priv fn as_named(vectors: blooddb.api.VectorsConfig) -> blooddb.json.Named<blooddb.api.VectorParams> {
+    match vectors {
+        .Multi(all) => all.clone(),
+        .Single(v) => {
+            let out: blooddb.json.Named<blooddb.api.VectorParams> = blooddb.json.Named.none()
+            out.set("", v.clone())
+            out
+        }
+    }
+}
+
+/// The settings with another name for dense vectors, or none if it's there already in this form.
+priv fn with_dense(p: blooddb.api.CollectionParams, name: str, c: blooddb.api.DenseVectorConfig) -> Option<blooddb.api.CollectionParams> fails { Failure } {
+    for (old, v) in dense_of(p.vectors) {
+        if old != name { continue }
+        if !is_same_dense(v, c) { fail bad_input("Vector `$name` already exists with a different configuration") }
+        return .None
+    }
+    if p.sparse_vectors is .Some(all) && all.has(name) { fail bad_input("Vector `$name` already exists as a sparse vector") }
+    let vectors = as_named(p.vectors)
+    vectors.set(name, plain_vector(c.size, c.distance, c.datatype, c.multivector_config))
+    .Some(blooddb.api.CollectionParams { vectors: .Multi(vectors), ..p.clone() })
+}
+
+priv fn with_sparse(p: blooddb.api.CollectionParams, name: str, c: blooddb.api.SparseVectorConfig) -> Option<blooddb.api.CollectionParams> fails { Failure } {
+    let sparse: blooddb.json.Named<blooddb.api.SparseVectorParams> = p.sparse_vectors.clone() ?? blooddb.json.Named.none()
+    if sparse.get(name) is .Some(old) {
+        if !is_same_sparse(old, c) { fail bad_input("Sparse vector `$name` already exists with a different configuration") }
+        return .None
+    }
+    for (old, _) in dense_of(p.vectors) { if old == name { fail bad_input("Vector `$name` already exists as a dense vector") } }
+    let index: Option<blooddb.api.SparseIndexParams> = if c.datatype is .Some(t) { .Some(blooddb.api.SparseIndexParams { full_scan_threshold: .None, on_disk: .None, memory: .None, datatype: .Some(t) }) } else { .None }
+    sparse.set(name, blooddb.api.SparseVectorParams { index, modifier: c.modifier.clone() })
+    .Some(blooddb.api.CollectionParams { sparse_vectors: .Some(sparse), ..p.clone() })
+}
+
+priv fn State.with_vector(s: State, name: str, c: blooddb.api.VectorNameConfig) -> Next needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    let made = match c {
+        .Dense(x) => with_dense(s.config.params, name, x.dense)?,
+        .Sparse(x) => with_sparse(s.config.params, name, x.sparse)?,
+    }
+    let params = made ?? { return s.with_schema(s.schema, s.config, s.next_number)? }
+    let vectors = s.schema.vectors.clone()
+    vectors.push(match c {
+        .Dense(x) => dense_spec(name, s.next_number, plain_vector(x.dense.size, x.dense.distance, x.dense.datatype, x.dense.multivector_config)),
+        .Sparse(_) => sparse_spec(name, s.next_number),
+    })
+    vectors.sort_by(|a: blooddb.segment.VectorSpec, b: blooddb.segment.VectorSpec| -> std.Ordering { a.name.cmp(b.name) })
+    s.with_schema(blooddb.segment.Schema { vectors, fields: s.schema.fields.clone() }, Config { params, ..s.config.clone() }, s.next_number + 1)?
+}
+
+/// Adds a name for vectors. One that's there already in the same form stays as it is.
+pub fn Collection.create_vector(c: Collection, name: str, config: blooddb.api.VectorNameConfig, storage: Storage) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    if vector_name_trouble(name) is .Some(why) { fail bad_input("Invalid vector name `$name`: $why") }
+    c.replace(|s: State| -> Result<Next, Failure> {
+        if s.schema.vector(name) is .None {
+            let checked = try check_vector_count(s.schema.vectors.len() + 1, storage)
+            if checked is .Err(e) { return .Err(e) }
+        }
+        try s.with_vector(name, config)
+    })?
+}
+
+/// Takes away a name and all vectors that have it.
+pub fn Collection.delete_vector(c: Collection, name: str) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    c.replace(|s: State| -> Result<Next, Failure> { try s.without_vector(name) })?
+}
+
+priv fn State.without_vector(s: State, name: str) -> Next needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+    if s.schema.vector(name) is .None { return s.with_schema(s.schema, s.config, s.next_number)? }
+    let vectors: Vec<blooddb.segment.VectorSpec> = []
+    for v in s.schema.vectors { if v.name != name { vectors.push(v.clone()) } }
+    let dense = as_named(s.config.params.vectors)
+    let _ = dense.take(name)
+    let sparse = s.config.params.sparse_vectors.clone()
+    if sparse is .Some(all) {
+        let left = all.clone()
+        let _ = left.take(name)
+        sparse = .Some(left)
+    }
+    let params = blooddb.api.CollectionParams { vectors: .Multi(dense), sparse_vectors: sparse, ..s.config.params.clone() }
+    s.with_schema(blooddb.segment.Schema { vectors, fields: s.schema.fields.clone() }, Config { params, ..s.config.clone() }, s.next_number)?
+}

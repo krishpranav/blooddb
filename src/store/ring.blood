@@ -1,0 +1,65 @@
+/// Decides which shard a point belongs to, exactly like Qdrant. So the shards of a snapshot that
+/// Qdrant made can be used as they are.
+namespace blooddb.store
+
+/// How many places on the ring a shard has. The more, the more evenly the points are spread.
+priv const PLACES: u32 = 100
+
+/// Hashes on a ring, each belonging to a shard. A point belongs to the next one after its own hash.
+pub struct Ring {
+    /// Sorted.
+    priv hashes: Vec<u64>,
+    /// The shard of each hash.
+    priv owners: Vec<u32>,
+}
+
+pub fn Ring.of(shards: [u32]) -> Ring {
+    let places: Vec<(u64, u32)> = []
+    for shard in shards {
+        for i in 0..PLACES {
+            let name = Vec.with_capacity_u8(8)
+            name.push_u32_le(shard)
+            name.push_u32_le(i)
+            places.push((std.crypto.siphash24(0, 0, name), shard))
+        }
+    }
+    places.sort()
+    Ring { hashes: [p.0 for p in places], owners: [p.1 for p in places] }
+}
+
+/// The place of a point's hash: numbers and UUIDs can't be mistaken for each other.
+priv fn hash_of(id: blooddb.api.PointId) -> u64 {
+    let name = Vec.with_capacity_u8(32)
+    if id.is_uuid {
+        name.push_u64_le(1)
+        name.push_u64_le(16)
+        name.push_u64_be(id.high)
+        name.push_u64_be(id.low)
+    } else {
+        name.push_u64_le(0)
+        name.push_u64_le(id.low)
+    }
+    std.crypto.siphash24(0, 0, name)
+}
+
+/// The shard of a point. There has to be one at least.
+pub fn Ring.shard(r: Ring, id: blooddb.api.PointId) -> u32 {
+    if r.owners.len() == PLACES.to_u64() { return r.owners[0] }
+    let hash = hash_of(id)
+    let at = r.hashes.view_of().partition_point(|h: u64| -> bool { h < hash })
+    r.owners[if at == r.hashes.len() { 0u64 } else { at }]
+}
+
+test "points are spread like Qdrant does it" {
+    // What the real server did with a collection of 3 shards.
+    let ring = Ring.of([0, 1, 2])
+    let first: Vec<u64> = []
+    for i in 0..60u64 { if ring.shard(blooddb.api.PointId.number(i)) == 0 { first.push(i) } }
+    assert first == [5u64, 8, 13, 16, 19, 29, 30, 35, 37, 38, 41, 45, 49, 51, 52, 54, 55, 56, 58, 59].to_vec()
+    let uuids = [("0c49e57f-9f0c-56d4-8fdb-7d3ae6246ec9", 0u32), ("035c4ea0-d73b-5bde-bd6f-c806b04f2ec3", 1), ("3a8b9d4c-b292-5153-b160-70f43a18999e", 1), ("12f18104-36a2-5810-a811-e616e5314449", 2), ("334b6b31-12a2-5bfc-bf4f-870c0954b343", 2)]
+    for u in uuids {
+        let id = blooddb.api.PointId.parse(u.0) ?? { assert false; return }
+        assert ring.shard(id) == u.1
+        assert Ring.of([7]).shard(id) == 7
+    }
+}

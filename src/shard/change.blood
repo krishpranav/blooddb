@@ -24,11 +24,9 @@ pub enum Change {
     ClearPayload(Which),
     /// New indexes or vectors, or fewer of them.
     SetSchema(blooddb.segment.Schema),
+    /// Something that turned out to be wrong, or that is done already. Qdrant numbers it all the same.
+    Nothing,
 }
-
-/// There is no point with this id. What the change did to other points stays.
-@derive(Eq, Show)
-pub struct Missing { pub id: blooddb.api.PointId }
 
 /// Points are changed in groups of this many. Whether one is missing shows after each group.
 priv const GROUP: u64 = 32
@@ -81,7 +79,7 @@ pub fn Change.effect(move c: Change, o: Opened) -> Effect {
             rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { for r in routes { p.payload = blooddb.payload.remove(p.payload, r) } })
         }
         .ClearPayload(of) => rewrite(o, of, |mut p: blooddb.segment.NewPoint| -> () { p.payload = [] }),
-        .SetSchema(_) => Effect { gone: [], points: [], missing: .None },
+        .SetSchema(_) | .Nothing => Effect { gone: [], points: [], missing: .None },
     }
 }
 

@@ -52,7 +52,7 @@ pub struct CollectionConfig {
     @blooddb.json.Read(unchecked: true)
     pub quantization_config: Option<QuantizationConfig>,
     @blooddb.json.Read(omit: true)
-    pub strict_mode_config: Option<StrictModeConfigOutput>,
+    pub strict_mode_config: Option<StrictModeConfig>,
     /// Arbitrary JSON metadata for the collection
     /// This can be used to store application-specific information
     /// such as creation time, migration data, inference model info, etc.

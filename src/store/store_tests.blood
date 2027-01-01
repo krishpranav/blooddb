@@ -1,0 +1,159 @@
+/// Collections as a whole, compared with what the real server did.
+namespace blooddb.store
+
+priv fn body<T: blooddb.json.Read>(text: str) -> T fails { blooddb.json.Bad } { blooddb.json.parse<T>(text)? }
+
+priv fn create(s: Store, name: str, settings: str) fails { Failure, blooddb.json.Bad } {
+    s.create(name, body<blooddb.api.CreateCollection>(settings)?, blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail bad_input("uuid") }, blooddb.api.Moment { micros: 0 })?
+}
+
+/// Carries out changes and shows what came of each: its number, or what was wrong.
+priv fn carried_out(s: Store, name: str, changes: str) -> Vec<str> needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure, blooddb.json.Bad } {
+    let all = body<blooddb.api.UpdateOperations>("{\"operations\": $changes}")?
+    s.with<Vec<str>>(name, |c: Collection| -> Vec<str> { [shown(c, one) for one in all.operations] })?
+}
+
+priv fn shown(c: Collection, r: blooddb.api.UpdateOperation) -> str needs { std.sys.Fs, blooddb.disk.Pages } {
+    c.with<str>(|state: State| -> str {
+        let outcome = match try state.update_one(r) { .Ok(o) => o, .Err(e) => return "refused: ${e.text()}" }
+        let number = if outcome.op is .Some(n) { "$n" } else { "-" }
+        if outcome.failure is .Some(f) { "$number: ${f.text()}" } else { number }
+    })
+}
+
+/// All points in the order of their ids, as `id@version payload`.
+priv fn everything(s: Store, name: str) -> Vec<str> fails { Failure } {
+    s.with<Vec<str>>(name, |c: Collection| -> Vec<str> { c.with<Vec<str>>(|state: State| -> Vec<str> { state.dump() }) })?
+}
+
+priv fn State.dump(s: State) -> Vec<str> {
+    let out: Vec<(blooddb.api.PointId, str)> = []
+    s.read([i for i in 0..s.slots.len()], |o: blooddb.shard.Opened| -> () {
+        for p in o.parts {
+            for row in 0..p.table.count().to_u32() {
+                if p.table.is_visible(row) { out.push((p.table.id(row), "${p.table.id(row).text()}@${p.table.version(row)} ${std.bytes.to_str(p.table.payload(row)) ?? "?"}")) }
+            }
+        }
+    })
+    out.sort_by(|a: (blooddb.api.PointId, str), b: (blooddb.api.PointId, str)| -> std.Ordering { a.0.cmp(b.0) })
+    [x.1.clone() for x in out]
+}
+
+test "changes are numbered like in Qdrant, and wrong ones change nothing" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Store.new(Storage { })
+        defer s.close()
+        create(s, "p", r#"{"vectors": {"size": 2, "distance": "Dot"}}"#)?
+        let shown = carried_out(s, "p", r#"[
+            {"upsert": {"points": [{"id": 1, "vector": [1, 2], "payload": {"a": 1}}, {"id": 2, "vector": [3, 4]}]}},
+            {"upsert": {"points": [{"id": 3, "vector": [1, 2, 3]}]}},
+            {"upsert": {"points": [{"id": 3, "vector": {"x": [1, 2]}}, {"id": 4, "vector": [1, 2]}]}},
+            {"upsert": {"points": []}},
+            {"set_payload": {"payload": {"b": 2}, "points": [2, 9]}},
+            {"delete_vectors": {"points": [1], "vector": ["x"]}},
+            {"delete_vectors": {"points": [777], "vector": ["x"]}},
+            {"delete_vectors": {"filter": {"must": [{"has_id": [777]}]}, "vector": ["x"]}},
+            {"update_vectors": {"points": [{"id": 1, "vector": [1, 2, 3]}]}},
+            {"update_vectors": {"points": [{"id": 777, "vector": [1, 2, 3]}]}},
+            {"delete": {"points": [1, 99]}}
+        ]"#)?
+        assert shown == [
+            "1",
+            "refused: Wrong input: Vector dimension error: expected dim: 2, got 3",
+            "2: Wrong input: Not existing vector name error: x",
+            "refused: Bad request: Empty update request",
+            "3: Not found: No point with id 9 found",
+            "4: Wrong input: Not existing vector name error: x",
+            "5: Not found: No point with id 777 found",
+            "6",
+            "7: Wrong input: Vector dimension error: expected dim: 2, got 3",
+            "8: Not found: No point with id 777 found",
+            "9",
+        ].to_vec()
+        assert everything(s, "p")? == ["2@3 {\"b\":2}"].to_vec()
+    }
+}
+
+test "changes go to the shards that have the points" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Store.new(Storage { })
+        defer s.close()
+        create(s, "three", r#"{"vectors": {"size": 1, "distance": "Dot"}, "shard_number": 3}"#)?
+        // By the real server: 5 and 8 are in the first shard, 1 and 2 in others.
+        let shown = carried_out(s, "three", r#"[
+            {"upsert": {"points": [{"id": 5, "vector": [1]}, {"id": 8, "vector": [1]}]}},
+            {"upsert": {"points": [{"id": 5, "vector": [2]}]}},
+            {"set_payload": {"payload": {"b": 2}, "points": [5, 1]}},
+            {"set_payload": {"payload": {"c": 3}, "filter": {}}},
+            {"clear_payload": {"points": [8]}}
+        ]"#)?
+        assert shown == ["1", "2", "3: Not found: 1 out of 2 shards failed to apply operation. First error captured: No point with id 1 found", "4", "5"].to_vec()
+        assert everything(s, "three")? == ["5@4 {\"b\":2,\"c\":3}", "8@5 "].to_vec()
+    }
+}
+
+test "names for vectors and indexes come and go with two numbers each" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Store.new(Storage { })
+        defer s.close()
+        create(s, "v", r#"{"vectors": {}}"#)?
+        let dense = body<blooddb.api.VectorNameConfig>(r#"{"dense": {"size": 2, "distance": "Dot"}}"#)?
+        let sparse = body<blooddb.api.VectorNameConfig>(r#"{"sparse": {}}"#)?
+        let shown = s.with<Vec<str>>("v", |c: Collection| -> Vec<str> {
+            [
+                numbered(try c.create_vector("a", dense, s.storage)),
+                numbered(try c.create_vector("a", dense, s.storage)),
+                numbered(try c.create_vector("a", sparse, s.storage)),
+                numbered(try c.create_vector("s", sparse, s.storage)),
+                numbered(try c.create_vector("a/b", sparse, s.storage)),
+                numbered(try c.delete_vector("a")),
+                numbered(try c.delete_vector("a")),
+                numbered(try c.create_index(blooddb.api.Path.key("x"), .Some(.FieldType(.Keyword)))),
+                numbered(try c.create_index(blooddb.api.Path.key("x"), .Some(.FieldType(.Keyword)))),
+                numbered(try c.create_index(blooddb.api.Path.key("x"), .Some(.FieldType(.Integer)))),
+                numbered(try c.create_index(blooddb.api.Path.key("x"), .None)),
+                numbered(try c.delete_index(blooddb.api.Path.key("y"))),
+            ]
+        })?
+        assert shown == [
+            "2", "4", "Wrong input: Vector `a` already exists as a dense vector", "6",
+            "Wrong input: Invalid vector name `a/b`: vector name cannot contain \"/\" char", "8", "10", "12", "13", "15",
+            "Bad request: Can't auto-detect field type, please specify `field_schema` in the request", "17",
+        ].to_vec()
+        let vectors = s.with<str>("v", |c: Collection| -> str { c.with<str>(|state: State| -> str { blooddb.json.to_text(state.info(1, 10).config.params.vectors) }) })?
+        assert vectors == "{}"
+    }
+}
+
+priv fn numbered(r: Result<Outcome, Failure>) -> str {
+    match r { .Ok(o) => if o.op is .Some(n) { "$n" } else { "-" }, .Err(e) => e.text() }
+}
+
+test "aliases move, and a wrong action undoes all" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let s = Store.new(Storage { })
+        defer s.close()
+        create(s, "b", "{}")?
+        create(s, "a", "{}")?
+        assert s.names() == ["a", "b"].to_vec()
+        let again: Option<()> = try create(s, "a", "{}")
+        assert again is .None
+        assert alias(s, r#"[{"create_alias": {"collection_name": "a", "alias_name": "x"}}]"#)? == ""
+        assert alias(s, r#"[{"create_alias": {"collection_name": "b", "alias_name": "x"}}, {"rename_alias": {"old_alias_name": "x", "new_alias_name": "y"}}]"#)? == ""
+        assert alias(s, r#"[{"delete_alias": {"alias_name": "y"}}, {"create_alias": {"collection_name": "nope", "alias_name": "x"}}]"#)? == "Not found: Collection `nope` does not exist"
+        assert alias(s, r#"[{"rename_alias": {"old_alias_name": "x", "new_alias_name": "z"}}]"#)? == "Not found: Alias x does not exist"
+        assert alias(s, r#"[{"create_alias": {"collection_name": "a", "alias_name": "b"}}]"#)? == "Wrong input: Collection `b` already exists"
+        assert blooddb.json.to_text(s.aliases()) == r#"[{"alias_name":"y","collection_name":"b"}]"#
+        assert s.has("y") && !s.has("x")
+        assert !s.delete("y")?
+        assert s.delete("b")? && !s.has("y")
+        assert s.aliases().len() == 0
+        assert (try s.with<u64>("b", |c: Collection| -> u64 { 0 })) == .Err(no_collection("b"))
+    }
+}
+
+/// What a list of alias actions fails with, or nothing.
+priv fn alias(s: Store, actions: str) -> str fails { blooddb.json.Bad } {
+    let r = body<blooddb.api.ChangeAliasesOperation>("{\"actions\": $actions}")?
+    match try s.change_aliases(r) { .Ok(_) => "", .Err(e) => e.text() }
+}

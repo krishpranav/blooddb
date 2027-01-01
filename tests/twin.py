@@ -9,6 +9,7 @@ body that is text is sent as it is, anything else as JSON. The answers of Qdrant
 tests/twin/answers. What can't be the same is left out: the time taken, and `usage`.
 """
 
+import datetime
 import http.client
 import importlib.util
 import json
@@ -39,11 +40,36 @@ def same_text(text):
     return f"{start}: [{'; '.join(sorted(problems))}]"
 
 
+def is_recent(text):
+    """Whether this is the time of a moment ago, written like Qdrant does it."""
+    try:
+        then = datetime.datetime.strptime(str(text), "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return False
+    return abs((datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()) < 3600
+
+
+def steady(info):
+    """What doesn't depend on the moment in a collection's info: not how far the optimizer is."""
+    kept = {key: value for key, value in info.items() if key not in ("segments_count", "indexed_vectors_count")}
+    if is_recent(info.get("created_at")):
+        kept["created_at"] = "now"
+    if info["status"] in ("green", "yellow", "grey"):
+        kept["status"] = "fine"
+    kept["update_queue"] = {**info.get("update_queue", {}), "length": 0}
+    return kept
+
+
 def without_noise(answer):
-    """What can be compared: all but the time taken and the usage."""
+    """What can be compared: all but the time taken, the usage, and when a collection was made."""
     if not isinstance(answer, dict):
         return answer
     kept = {key: value for key, value in answer.items() if key not in ("time", "usage")}
+    result = kept.get("result")
+    if isinstance(result, dict) and "optimizer_status" in result:
+        kept["result"] = steady(result)
+    if isinstance(result, dict) and "peer_id" in result:
+        kept["result"] = {**result, "peer_id": "some"}
     status = kept.get("status")
     if isinstance(status, dict) and isinstance(status.get("error"), str):
         kept["status"] = {**status, "error": same_text(status["error"])}
