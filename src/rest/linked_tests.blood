@@ -1,0 +1,113 @@
+/// Searches along links find what a look at all vectors finds.
+namespace blooddb.rest
+
+priv const DIM: u64 = 24
+priv const MANY: u64 = 3000
+priv const BLOCK: u64 = 500
+
+/// Vectors around a few centres, like those of texts on a few subjects.
+priv struct Cloud { centres: Vec<Vec<f32>> }
+
+priv fn Cloud.new(mut random: std.rand.Rng) -> Cloud { Cloud { centres: [[random.normal_f32() for _ in 0..DIM] for _ in 0..30] } }
+
+/// One of the vectors as JSON. Some are much longer than others.
+priv fn Cloud.pick(c: Cloud, mut random: std.rand.Rng) -> str {
+    let centre = c.centres[random.below(c.centres.len())].clone()
+    let length = random.range_f32(0.5, 2.0)
+    let parts: Vec<str> = [blooddb.json.to_text<f32>((x + random.normal_f32() * 0.6) * length) for x in centre]
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn Cloud.points(c: Cloud, mut random: std.rand.Rng, from: u64, to: u64) -> str {
+    let all: Vec<str> = [quoted("{'id':$id,'vector':${c.pick(mut random)},'payload':{'k':${random.below(20)}}}") for id in from..to]
+    "{\"points\":[${std.text.join(all, ",")}]}"
+}
+
+/// Works in the background until there's nothing left to do.
+priv fn Server.improve_all(s: Server) -> u64 needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    let (n, now) = (0u64, 1_000_000_000u64)
+    for _ in 0..4 {
+        while s.store.improve(now, u64.MAX) { n = n + 1 }
+        now = now + 10_000_000_000
+    }
+    n
+}
+
+/// The ids and scores that a search finds.
+priv struct Found { ids: Vec<str>, scores: Vec<str> }
+
+priv fn field(text: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let key = "\"$name\":"
+    let at = 0u64
+    loop {
+        let from = std.bytes.find(bytes, at, bytes.len(), key)
+        if from >= bytes.len() { return out }
+        let start = from + key.len()
+        let to = std.num.min<u64>(std.bytes.find_byte(bytes, start, bytes.len(), ','), std.bytes.find_byte(bytes, start, bytes.len(), '}'))
+        out.push(std.bytes.to_str(bytes[start..to]) ?? "?")
+        at = to
+    }
+}
+
+priv fn found(answer: str) -> Found { Found { ids: field(answer, "id"), scores: field(answer, "score") } }
+
+/// How many of 200 points that should be found are, or others that are just as near. All scores have
+/// to be right.
+priv fn Server.hits(s: Server, c: Cloud, mut random: std.rand.Rng, filter: str) -> u64 needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let n = 0u64
+    for _ in 0..20 {
+        let query = c.pick(mut random)
+        let quick = found(post(s, "/collections/c/points/query", quoted("{'query':$query,'limit':10$filter}")))
+        let sure = found(post(s, "/collections/c/points/query", quoted("{'query':$query,'limit':10,'params':{'exact':true}$filter}")))
+        assert quick.ids.len() == sure.ids.len()
+        let at = 0u64
+        for score in sure.scores { if at < quick.scores.len() && quick.scores[at] == score { at = at + 1 } }
+        n = n + at
+        for i in 0..quick.ids.len() {
+            let k = sure.ids.find_index(|id: str| -> bool { id == quick.ids[i] }) ?? { continue }
+            assert quick.scores[i] == sure.scores[k]
+        }
+    }
+    n
+}
+
+priv fn Server.linked(s: Server) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    field(ask(s, .Get, "/collections/c", ""), "indexed_vectors_count")[0].clone()
+}
+
+@timeout(ms: 120000)
+test "searches along links find what a look at all vectors finds" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let metric = ["Cosine", "Dot", "Euclid", "Manhattan"][seed % 4]
+    let kind = ["float32", "uint8", "float16"][seed % 3]
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let c = Cloud.new(mut random)
+        // Small whole numbers can only be positive.
+        if kind == "uint8" { c = Cloud { centres: [[x.abs() * 40.0 + 20.0 for x in centre] for centre in c.centres] } }
+        let made = ask(s, .Put, "/collections/c", quoted("{'vectors':{'size':${DIM},'distance':'$metric','datatype':'$kind'},'hnsw_config':{'full_scan_threshold':10},'optimizers_config':{'indexing_threshold':10}}"))
+        assert made == "true"
+        for i in 0..MANY / BLOCK { assert std.text.contains(post_points(s, c.points(mut random, i * BLOCK, (i + 1) * BLOCK)), "completed") }
+        assert s.linked() == "0"
+        assert s.improve_all() > 0
+        assert s.linked() == "$MANY"
+        let all = s.hits(c, mut random, "")
+        // A fifth of all points, and then one in twenty.
+        let some = s.hits(c, mut random, r#","filter":{"must":[{"key":"k","range":{"lt":4}}]}"#)
+        let few = s.hits(c, mut random, r#","filter":{"must":[{"key":"k","match":{"value":3}}]}"#)
+        // Deleted points aren't found, and new ones are, before anybody links them.
+        assert std.text.contains(post(s, "/collections/c/points/delete?wait=true", r#"{"filter":{"must":[{"key":"k","range":{"lt":6}}]}}"#), "completed")
+        assert std.text.contains(post_points(s, c.points(mut random, MANY, MANY + 300)), "completed")
+        let later = s.hits(c, mut random, "")
+        assert s.improve_all() > 0
+        let last = s.hits(c, mut random, "")
+        assert all >= 196 && some >= 196 && few >= 196 && later >= 196 && last >= 196
+    }
+}
+
+priv fn post_points(s: Server, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } { ask(s, .Put, "/collections/c/points?wait=true", body) }

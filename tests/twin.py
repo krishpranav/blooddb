@@ -72,6 +72,11 @@ def steady(info):
     return kept
 
 
+def some_percentage(value):
+    """How full the disk or the memory is depends on the day."""
+    return "some" if isinstance(value, int) and 0 <= value <= 100 else value
+
+
 def without_noise(answer):
     """What can be compared: all but the time taken, the usage, and when a collection was made."""
     if not isinstance(answer, dict):
@@ -82,6 +87,8 @@ def without_noise(answer):
         kept["result"] = steady(result)
     if isinstance(result, dict) and "peer_id" in result:
         kept["result"] = {**result, "peer_id": "some"}
+    if isinstance(result, dict) and isinstance(result.get("usage"), dict):
+        kept["result"] = {**result, "usage": {name: some_percentage(value) for name, value in result["usage"].items()}}
     status = kept.get("status")
     if isinstance(status, dict) and isinstance(status.get("error"), str):
         kept["status"] = {**status, "error": same_text(status["error"])}
@@ -123,7 +130,7 @@ def main():
         kept.write_text("[\n" + ",\n".join(json.dumps(a, ensure_ascii=False) for a in answers) + "\n]\n")
         print(f"{len(answers)} answers kept in {kept.relative_to(ROOT)}")
         return
-    wanted = json.loads(kept.read_text())
+    wanted = [{**answer, "body": without_noise(answer["body"])} for answer in json.loads(kept.read_text())]
     if command == "show":
         for (method, path, body), answer in zip(questions(name), wanted, strict=True):
             said = answer["body"]

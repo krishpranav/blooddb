@@ -17,16 +17,16 @@ priv fn new_collection(mut random: std.rand.Rng) -> str {
 }
 
 priv fn some_points(mut random: std.rand.Rng) -> str {
-    let all: Vec<str> = [r#"{"id": ${random.below(25)}, "vector": {"v": [${random.below(9)}, 1]}, "payload": {"n": ${random.below(4)}, "t": "${random.below(100)}"}}"# for _ in 0..1 + random.below(6)]
+    let all: Vec<str> = [quoted("{'id': ${random.below(25)}, 'vector': {'v': [${random.below(9)}, 1]}, 'payload': {'n': ${random.below(4)}, 't': '${random.below(100)}'}}") for _ in 0..1 + random.below(6)]
     "{\"points\": [${std.text.join(all, ", ")}]}"
 }
 
 priv fn some_alias_change(mut random: std.rand.Rng, name: str) -> str {
     let alias = ["x", "y/z"][random.below(2)]
     let one = match random.below(4) {
-        0 => r#"{"delete_alias": {"alias_name": "$alias"}}"#,
+        0 => quoted("{'delete_alias': {'alias_name': '$alias'}}"),
         1 => r#"{"rename_alias": {"old_alias_name": "x", "new_alias_name": "y/z"}}"#,
-        _ => r#"{"create_alias": {"collection_name": "$name", "alias_name": "$alias"}}"#,
+        _ => quoted("{'create_alias': {'collection_name': '$name', 'alias_name': '$alias'}}"),
     }
     "{\"actions\": [$one]}"
 }
@@ -39,27 +39,40 @@ priv fn some_order(mut random: std.rand.Rng) -> Order {
         0 | 1 | 2 => Order { method: .Put, address: at, body: new_collection(mut random) },
         3 => Order { method: .Delete, address: at, body: "" },
         4 => Order { method: .Post, address: "/collections/aliases", body: some_alias_change(mut random, name) },
-        5 => Order { method: .Patch, address: at, body: r#"{"optimizers_config": {"indexing_threshold": ${random.below(100) * 1000}}}"# },
-        6 => Order { method: .Put, address: "$at/index?wait=true", body: r#"{"field_name": "n", "field_schema": "${["integer", "keyword"][random.below(2)]}"}"# },
+        5 => Order { method: .Patch, address: at, body: quoted("{'optimizers_config': {'indexing_threshold': ${random.below(100) * 1000}}}") },
+        6 => Order { method: .Put, address: "$at/index?wait=true", body: quoted("{'field_name': 'n', 'field_schema': '${["integer", "keyword"][random.below(2)]}'}") },
         7 => Order { method: .Delete, address: "$at/index/n?wait=true", body: "" },
         8 => Order { method: .Put, address: "$at/vectors/w?wait=true", body: r#"{"dense": {"size": 1, "distance": "Cosine"}}"# },
         9 => Order { method: .Delete, address: "$at/vectors/${["v", "w"][random.below(2)]}?wait=true", body: "" },
-        10 => Order { method: .Post, address: "$at/points/delete?wait=true", body: r#"{"filter": {"must": [{"key": "n", "match": {"value": ${random.below(4)}}}]}}"# },
-        11 => Order { method: .Post, address: "$at/points/payload?wait=true", body: r#"{"payload": {"n": ${random.below(4)}}, "points": [1, 2, 3, 4, 5, 6, 7]}"# },
-        12 => Order { method: .Put, address: "$at/points/vectors?wait=true", body: r#"{"points": [{"id": ${random.below(25)}, "vector": {"w": [1]}}]}"# },
-        13 => Order { method: .Put, address: "/quotas", body: r#"{"config": {"enabled": false, "max_disk_usage_percent": ${random.below(90) + 5}}}"# },
+        10 => Order { method: .Post, address: "$at/points/delete?wait=true", body: quoted("{'filter': {'must': [{'key': 'n', 'match': {'value': ${random.below(4)}}}]}}") },
+        11 => Order { method: .Post, address: "$at/points/payload?wait=true", body: quoted("{'payload': {'n': ${random.below(4)}}, 'points': [1, 2, 3, 4, 5, 6, 7]}") },
+        12 => Order { method: .Put, address: "$at/points/vectors?wait=true", body: quoted("{'points': [{'id': ${random.below(25)}, 'vector': {'w': [1]}}]}") },
+        13 => Order { method: .Put, address: "/quotas", body: quoted("{'config': {'enabled': false, 'max_disk_usage_percent': ${random.below(90) + 5}}}") },
         _ => Order { method: .Put, address: "$at/points?wait=true", body: some_points(mut random) },
     }
 }
 
-/// Everything that a server has, as text.
-priv fn everything(s: Server) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+/// What a server tells about a collection, except for how many pieces there are: that depends on when
+/// somebody saved or merged some. The number of points is checked here, since it's only a sum.
+priv fn told_about(s: Server, name: str, points: u64) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let all = ask(s, .Get, "/collections/$name", "")
+    assert field(all, "points_count") == ["$points"].to_vec()
+    all.replace("\"segments_count\":${field(all, "segments_count")[0]}", "").replace("\"points_count\":$points", "")
+}
+
+/// Everything that a server has. The points of each shard are a part of their own.
+priv fn everything(s: Server) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let parts: Vec<str> = [ask(s, .Get, "/collections", ""), ask(s, .Get, "/aliases", ""), blooddb.json.to_text(s.quotas.status().config)]
     for name in s.store.names() {
-        parts.push(ask(s, .Get, "/collections/$name", ""))
-        parts.push(post(s, "/collections/$name/points/scroll", r#"{"limit": 1000, "with_vector": true}"#))
+        let (points, shards) = (0u64, field(ask(s, .Get, "/collections/$name/cluster", ""), "shard_id"))
+        for n in shards {
+            let found = post(s, "/collections/$name/shards/$n/points/scroll", r#"{"limit": 1000, "with_vector": true}"#)
+            points = points + field(found, "id").len()
+            parts.push(found)
+        }
+        parts.push(told_about(s, name, points))
     }
-    std.text.join(parts, "\n")
+    parts
 }
 
 /// The answer to a request.
@@ -69,19 +82,22 @@ priv fn setup_in(folder: str) -> Setup { Setup { storage: blooddb.store.Storage 
 
 test "a server on the disk answers like one in memory, also after a new start" (seed: u64) {
     let random = std.rand.seeded(seed)
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
         let place = std.test.TempDir.new()?
         defer place.close_quiet()
         let twin = Server.new(Setup { processors: 2 })
         defer twin.close()
         let s = Server.open(setup_in(place.path()))?
-        for _ in 0u64..80 {
+        let accepted = 0u64
+        for round in 0u64..80 {
             let order = some_order(mut random)
             let (mine, other) = (s.carry_out(order), twin.carry_out(order))
             assert mine == other
+            if !std.text.starts_with(mine, "4") { accepted = accepted + 1 }
             match random.below(12) {
                 0 => s.store.save_all(),
                 1 => s.tend(random.below(10)),
+                4 | 5 => { let _ = s.store.improve(1_000_000_000 * (round + 1), u64.MAX) }
                 2 | 3 => {
                     if random.below(2) == 0 { s.store.save_all() }
                     s.close()
@@ -93,6 +109,8 @@ test "a server on the disk answers like one in memory, also after a new start" (
             assert now == wanted
         }
         s.close()
+        // With requests that are all refused, this would prove nothing.
+        assert accepted >= 30
     }
 }
 
@@ -124,9 +142,9 @@ priv fn orders_of(seed: u64) -> Vec<Order> {
 }
 
 /// What a server has before the first request, and after each of them.
-priv fn states_of(orders: [Order]) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+priv fn states_of(orders: [Order]) -> Vec<Vec<str>> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let s = Server.new(Setup { processors: 2 })
-    let out: Vec<str> = [everything(s)]
+    let out: Vec<Vec<str>> = [everything(s)]
     for o in orders { let _ = s.carry_out(o); out.push(everything(s)) }
     s.close()
     out
@@ -154,8 +172,17 @@ priv fn opened(folder: str) -> Server needs { std.sys.Fs, blooddb.disk.Files, st
     try { Server.open(setup_in(folder))? } catch { e => fail std.sys.IoError { kind: .Other { code: 1 }, path: e.text() } }
 }
 
+/// Whether a server has one of these states. If there are two, somebody was just changing the first one
+/// into the second, and that happens in one shard after the other.
+priv fn is_one_of(now: [str], states: [Vec<str>]) -> bool {
+    for one in states { if one == now.to_vec() { return true } }
+    if states.len() != 2 || states[0].len() != now.len() || states[1].len() != now.len() { return false }
+    for i in 0..now.len() { if now[i] != states[0][i] && now[i] != states[1][i] { return false } }
+    true
+}
+
 /// Whether the server starts again with one of these states, and still takes new orders.
-priv fn is_alive(states: [str]) -> bool needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } fails { std.sys.IoError } {
+priv fn is_alive(states: [Vec<str>]) -> bool needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } fails { std.sys.IoError } {
     let s = opened("/server")?
     let now = everything(s)
     let made = ask(s, .Put, "/collections/new", MADE)
@@ -165,15 +192,13 @@ priv fn is_alive(states: [str]) -> bool needs { std.sys.Clock, std.sys.Fs, blood
     let _ = ask(again, .Delete, "/collections/new", "")
     let after = everything(again)
     again.close()
-    let is_known = false
-    for one in states { if one == now { is_known = true } }
-    is_known && made == "true" && answer == "{\"exists\":true}" && after == now
+    is_one_of(now, states) && made == "true" && answer == "{\"exists\":true}" && after == now
 }
 
 /// A server whose power is cut at any moment.
 priv layer Lives(seed: u64): std.sim.CutSweepTarget needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let orders: Vec<Order> = orders_of(seed)
-    let states: Vec<str> = states_of(orders)
+    let states: Vec<Vec<str>> = states_of(orders)
     let way: Way = Way { tried: std.sync.Atomic.new<u64>(0), safe: std.sync.Atomic.new<u64>(0) }
     fn setup() fails { std.sys.IoError } { live(orders, 0, EARLY, way)? }
     fn run() fails { std.sys.IoError } { live(orders, EARLY, ORDERS, way)? }

@@ -31,7 +31,7 @@ priv fn Ground.neighbours(g: Ground, l: Likeness, among: Scope, ids: [blooddb.ap
     let lists: Vec<Vec<Hit>> = []
     for i in 0..g.places.len() {
         let shard = one_shard(g.o, g.s.config, i)
-        lists.push(shard.search(shard.ready(l, .None)?, among, limit + 1, .None))
+        lists.push(shard.search(shard.ready(l, .None)?, among, limit + 1, .None, .None))
     }
     let out: Vec<Neighbour> = []
     for h in merge(move lists, rank_of(.Like(l.clone()), g.o.schema), limit + 1) {

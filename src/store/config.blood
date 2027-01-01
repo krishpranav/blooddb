@@ -98,7 +98,7 @@ priv fn merged_wal(old: blooddb.api.WalConfig, d: blooddb.api.WalConfigDiff) -> 
     }
 }
 
-priv fn merged_hnsw(old: blooddb.api.HnswConfig, d: blooddb.api.HnswConfigDiff) -> blooddb.api.HnswConfig {
+fn merged_hnsw(old: blooddb.api.HnswConfig, d: blooddb.api.HnswConfigDiff) -> blooddb.api.HnswConfig {
     blooddb.api.HnswConfig {
         m: d.m ?? old.m,
         ef_construct: either(d.ef_construct, old.ef_construct),

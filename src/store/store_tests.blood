@@ -163,3 +163,16 @@ priv fn alias(s: Store, actions: str) -> str needs { std.sys.Fs } fails { bloodd
     let r = body<blooddb.api.ChangeAliasesOperation>("{\"actions\": $actions}")?
     match try s.change_aliases(r) { .Ok(_) => "", .Err(e) => e.text() }
 }
+
+test "a change that couldn't be written is an error for everyone, other mistakes only for those who wait" {
+    let refused = Outcome { op: .Some(3), failure: .Some(bad_input("no")) }
+    assert (try refused.result(true)) == .Err(bad_input("no"))
+    assert (try refused.result(false)) == .Ok(blooddb.api.UpdateResult { operation_id: .Some(3), status: .Acknowledged })
+    for op in [Option<u64>.Some(3), .None] {
+        let unwritten = Outcome { op, failure: .Some(service_error("full")), is_unwritten: true }
+        assert (try unwritten.result(true)) == .Err(service_error("full"))
+        assert (try unwritten.result(false)) == .Err(service_error("full"))
+    }
+    let without_shards = Outcome { op: .None, failure: .None }
+    assert (try without_shards.result(true)) == .Ok(blooddb.api.UpdateResult { operation_id: .None, status: .Acknowledged })
+}

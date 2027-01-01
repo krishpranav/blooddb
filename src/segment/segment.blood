@@ -156,6 +156,9 @@ pub fn Segment.table(s: Segment, op: u64) -> Table {
 
 pub fn Table.count(t: Table) -> u64 { t.segment.count }
 
+/// Whether every row can be seen.
+pub fn Table.is_whole(t: Table) -> bool { t.is_whole }
+
 /// Whether the row still counts.
 @inline
 pub fn Table.is_visible(t: Table, row: u32) -> bool {

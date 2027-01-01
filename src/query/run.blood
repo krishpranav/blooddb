@@ -53,8 +53,8 @@ priv fn corpus_of(p: Option<blooddb.api.SearchParams>) -> Option<blooddb.api.Fil
 priv fn OneShard.look(s: OneShard, a: Ask, scope: Scope, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
     match a.what {
         .Ids => s.by_id(scope, a.limit),
-        .Like(l) => s.search(s.ready(l, a.params)?, scope, a.limit, a.threshold),
-        .Diverse { like, candidates, .. } => s.search(s.ready(like, a.params)?, scope, candidates, a.threshold),
+        .Like(l) => s.search(s.ready(l, a.params)?, scope, a.limit, a.threshold, a.params),
+        .Diverse { like, candidates, .. } => s.search(s.ready(like, a.params)?, scope, candidates, a.threshold, a.params),
         .Order(by) => s.in_order(by, scope, a.limit)?,
         .Random => s.at_random(scope, a.limit, mut random),
         .Text(w) => s.by_words(w, corpus_of(a.params), scope, a.limit, a.threshold),
