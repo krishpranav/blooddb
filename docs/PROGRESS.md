@@ -12,8 +12,9 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | Search along links: sketches, graphs, exact comparison, every metric and number type | works |
 | Storage: log, pieces, merging and linking in the background, crash safety | works |
 | Collections, named vectors, aliases, points, payloads, batches | works |
-| Queries: every kind, with any nesting, groups, facets, distance matrices | works. Only nearest neighbours of single dense vectors follow links, everything else looks at all vectors |
+| Queries: every kind, with any nesting, groups, facets, distance matrices | works. Nearest neighbours of single dense vectors follow links, those of sparse vectors use an index, and everything else looks at all vectors |
 | Filters: every condition | works. Payload indexes serve filters, counts, pages, orders, facets and BM25. A vector search looks at all sketches of what fits, or walks, whichever is better |
+| Sparse vectors | works, exactly: an index with bounds for blocks of four vectors, in files, also for `idf` |
 | Full text: word, space, prefix and code splitters, stop words, BM25 | works. Missing: folding accents, stemming, the multilingual splitter |
 | Strict mode, rate limits, quotas | works |
 | Service, cluster and shard addresses | works for a single server. Missing: `/telemetry`, `/metrics`, `/collections/NAME/memory` |
@@ -34,12 +35,13 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | `python3 tests/serde/compare.py 200000 1` | Reads random broken texts with BloodDB and with Rust's `serde_json`. Needs `build/json_echo` and Rust |
 | `uv run --project bench bench/compare.py` | Measures BloodDB and Qdrant in turns |
 | `uv run --project bench bench/filtered.py` | Measures vector searches with eleven kinds of filters on both in turns, at equal recall. Takes half an hour |
+| `uv run --project bench bench/sparse.py splade100k` | Measures searches with sparse vectors on both in turns. Takes ten minutes |
 | `uv run --project bench bench/fields.py` | Measures requests about payload fields on both in turns, and compares the answers |
 | `uv run --project bench bench/kinds.py PORT` | How much searches find on 22 kinds of made-up data, on a running server |
 
-On 2027-01-01, with the code of phase 20:
+On 2027-01-02, with the code of phase 21:
 
-- 289 unit tests pass.
+- 299 unit tests pass.
 - Recorded answers: 5,673 of 5,709 are the same, 13 differ on purpose. The other 23 are about `/telemetry`, `/metrics`,
   `/memory` and snapshots.
 - Qdrant's own API tests: 1,241 of the 1,319 that pass on Qdrant itself. The others need snapshots, metrics, telemetry,
@@ -83,6 +85,32 @@ setup with the fastest way that finds at least 99%. Qdrant's turbo4 wasn't measu
 
 Before phase 20, BloodDB did 2,300 to 12,300 of these per second, and with "5%, far from the query" it found at most 97.7%.
 
+With sparse vectors (`bench/sparse.py`, results in `bench/results/sparse-splade100k.jsonl` and `sparse-splade1m.jsonl`),
+medians of three rounds. The data is that of the sparse track of the BigANN benchmark 2023: texts from MS MARCO as SPLADE
+vectors. BloodDB and Qdrant's default setup find 100% of the best, Qdrant with `uint8` and one segment 99.4% to 99.8%:
+
+| 100,000 texts | BloodDB per second | Qdrant, default | Qdrant, uint8 | One client: BloodDB | Qdrant, default | Qdrant, uint8 |
+|---|--:|--:|--:|--:|--:|--:|
+| best 10 | 46,432 | 11,127 | 14,975 | 0.13 ms | 0.27 ms | 0.38 ms |
+| best 100 | 21,944 | 9,692 | 14,145 | 0.31 ms | 0.35 ms | 0.43 ms |
+| best 10, 50% fit | 43,401 | 8,563 | 13,603 | 0.14 ms | 0.28 ms | 0.39 ms |
+| best 10, 10% fit | 41,279 | 1,296 | 13,693 | 0.15 ms | 2.21 ms | 0.41 ms |
+| best 10, 1% fit | 30,786 | 4,086 | 4,158 | 0.22 ms | 0.74 ms | 1.77 ms |
+| best 10, 0.1% fit | 91,279 | 8,682 | 11,415 | 0.06 ms | 0.32 ms | 0.54 ms |
+
+| A million texts | BloodDB per second | Qdrant, default | Qdrant, uint8 | One client: BloodDB | Qdrant, default | Qdrant, uint8 |
+|---|--:|--:|--:|--:|--:|--:|
+| best 10 | 7,424 | 2,285 | 2,356 | 0.75 ms | 0.98 ms | 2.83 ms |
+| best 100 | 6,549 | 2,201 | 2,501 | 1.05 ms | 1.06 ms | 2.83 ms |
+| best 10, 50% fit | 8,984 | 2,263 | 2,512 | 0.77 ms | 1.00 ms | 2.82 ms |
+| best 10, 10% fit | 8,165 | 2,166 | 2,412 | 0.82 ms | 1.03 ms | 2.86 ms |
+| best 10, 1% fit | 4,280 | 386 | 2,272 | 1.16 ms | 5.49 ms | 3.14 ms |
+| best 10, 0.1% fit | 16,394 | 1,195 | 1,319 | 0.41 ms | 1.74 ms | 5.20 ms |
+
+Everything is uploaded and indexed after 2.5 s and 23.6 s, with Qdrant's default setup after 5.2 s and 49.8 s. BloodDB then
+holds 0.19 GB and 0.75 GB of memory of its own, and Qdrant 0.59 GB and 2.24 GB. Before phase 21, BloodDB compared all
+vectors and did 223 searches per second with 100,000 texts.
+
 Requests about payload fields, every field with an index, 100,000 points with made-up payloads (`bench/fields.py`, results
 in `bench/results/fields-cohere100k.jsonl`). All answers are the same on both servers, except for Qdrant's facets without
 `exact`, which are estimates:
@@ -119,6 +147,9 @@ Without the server, one thread (`blooddb.tools.main`, `hnsw_ef` 128): 99.8% in 0
 - Stopping by distance beats a fixed number of candidates: about twice as fast at equal recall.
 - Parts of files have to start at multiples of 128 bytes, the size of a cache line on Apple's processors. At multiples of
   64, searches were 20% slower.
+- Sparse vectors: blocks of four are better than blocks of eight, although their bounds take twice the space. And in a loop
+  that compares dimensions, `if a == b { … }` is a branch that nobody can foresee. Noting down all of them and moving on
+  only after those that are equal took a fifth off the time to find the best 100.
 - On macOS, `madvise(WILLNEED)` on a private writable mapping copies every page into the program's own memory. Files are
   read ahead while they are mapped read-only, and mapped writable afterwards.
 - One data set says nothing about recall. Tight groups, vectors of different lengths and copies each broke something that
@@ -130,7 +161,9 @@ Without the server, one thread (`blooddb.tools.main`, `hnsw_ef` 128): 99.8% in 0
 
 1. A shard usually has a few pieces, and each is searched with full effort. One search over all of them together should
    cost hardly more than over one.
-2. Sparse vectors, recommendations and several vectors per point without looking at everything.
-3. `/metrics`, `/telemetry`, `/memory`, snapshots, and then all of Qdrant's own tests.
-4. gRPC, API keys, TLS and inference.
-5. Clustering, client libraries, the dashboard, Linux, and the comparison with other databases.
+2. Recommendations, discoveries and several vectors per point without looking at everything.
+3. With a million sparse vectors, 80% of the time goes into adding up the bounds of all blocks. Bounds for larger groups of
+   blocks, with similar vectors next to each other, could spare most of that.
+4. `/metrics`, `/telemetry`, `/memory`, snapshots, and then all of Qdrant's own tests.
+5. gRPC, API keys, TLS and inference.
+6. Clustering, client libraries, the dashboard, Linux, and the comparison with other databases.

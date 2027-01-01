@@ -1,0 +1,181 @@
+/// Writing an index of sparse vectors as the parts of a file.
+namespace blooddb.sparse
+
+/// The different dimensions in order, and a table that leads to the place of each.
+struct Numbers {
+    dims: Vec<u32>,
+    /// For each value of the upper bits of a dimension, how many dimensions come before those with it.
+    starts: Vec<u32>,
+    shift: u32,
+}
+
+/// A dimension that came again after a while isn't always recognised. That many are kept until they're sorted.
+priv const UNSORTED: u64 = 4_194_304
+priv const RECENT: u64 = 65536
+
+/// The dimensions that any of the vectors has.
+priv fn dims_in(v: blooddb.segment.Vectors, count: u64) -> Vec<u32> {
+    let found: Vec<u32> = []
+    // Most dimensions come again and again. This remembers the last one for each value of the lower bits,
+    // and at the beginning one that has others.
+    let recent: Vec<u32> = [i.to_u32() ^ 1 for i in 0..RECENT]
+    for slot in 0..count {
+        let dims = v.dims_of(slot.to_u32())
+        for i in 0..dims.len() / 4 {
+            let dim = std.bytes.load_u32_le(dims, i * 4)
+            let at = dim.to_u64() % RECENT
+            if recent[at] == dim { continue }
+            recent[at] = dim
+            found.push(dim)
+        }
+        if found.len() > UNSORTED { std.slice.sort_u32(mut found); found.dedup() }
+    }
+    std.slice.sort_u32(mut found)
+    found.dedup()
+    found
+}
+
+fn Numbers.of(move dims: Vec<u32>) -> Numbers {
+    if dims.len() == 0 { return Numbers { dims, starts: [0u32, 0], shift: 0 } }
+    let last = dims[dims.len() - 1]
+    // About as many values of the upper bits as dimensions, so that hardly any is shared by many.
+    let (bits, wanted) = (32 - last.leading_zeros(), 65 - dims.len().leading_zeros().to_u32())
+    let shift = if bits > wanted { bits - wanted } else { 0u32 }
+    let starts = std.Vec.filled<u32>((last >> shift).to_u64() + 2, 0)
+    for d in dims { let at = (d >> shift).to_u64() + 1; starts[at] = starts[at] + 1 }
+    for i in 1..starts.len() { starts[i] = starts[i] + starts[i - 1] }
+    Numbers { dims, starts, shift }
+}
+
+/// The place of a dimension, which has to be there.
+@inline
+fn Numbers.at(n: Numbers, dim: u32) -> u64 {
+    let upper = (dim >> n.shift).to_u64()
+    let (low, high) = (n.starts[upper].to_u64(), n.starts[upper + 1].to_u64())
+    while high - low > 1 { let middle = (low + high) / 2; if n.dims[middle] <= dim { low = middle } else { high = middle } }
+    low
+}
+
+/// What was counted for a list.
+@derive(Copy)
+priv struct Counted { blocks: u32, groups: u32, last: u32, most: f32 }
+
+priv const NO_BLOCK: u32 = 0xFFFF_FFFF
+
+/// What was counted for all lists, those of negative values last, and how many vectors have each dimension.
+priv struct Counts { lists: Vec<Counted>, holders: Vec<u32>, filled: u64, has_negative: bool, has_infinite: bool }
+
+priv fn count_all(v: blooddb.segment.Vectors, count: u64, n: Numbers) -> Counts {
+    let dims = n.dims.len()
+    let c = Counts { lists: std.Vec.filled<Counted>(2 * dims, Counted { blocks: 0, groups: 0, last: NO_BLOCK, most: 0.0 }), holders: std.Vec.filled<u32>(dims, 0), filled: 0, has_negative: false, has_infinite: false }
+    for slot in 0..count {
+        let (own, values, block) = (v.dims_of(slot.to_u32()), v.values(slot.to_u32()), (slot / BLOCK).to_u32())
+        if own.len() > 0 { c.filled = c.filled + 1 }
+        for i in 0..own.len() / 4 {
+            let (at, value) = (n.at(std.bytes.load_u32_le(own, i * 4)), std.f32.from_bits(std.bytes.load_u32_le(values, i * 4)))
+            c.holders[at] = c.holders[at] + 1
+            if value == 0.0 { continue }
+            if !(value.abs() < std.f32.INFINITY) { c.has_infinite = true; return c }
+            if value < 0.0 { c.has_negative = true; at = at + dims }
+            let l = c.lists[at]
+            if l.last != block {
+                if l.last == NO_BLOCK || l.last / GROUP.to_u32() != block / GROUP.to_u32() { l.groups = l.groups + 1 }
+                l.blocks = l.blocks + 1
+                l.last = block
+            }
+            l.most = std.f32.max(l.most, value.abs())
+            c.lists[at] = l
+        }
+    }
+    c
+}
+
+/// Adding a group takes less time than adding a single block, but it's four times as many bytes. So a group
+/// should have at least so many blocks with the dimension.
+priv const FEW: u64 = 2
+
+/// How to keep a list that has so many blocks in so many of `all` groups.
+priv fn shape_of(blocks: u64, groups: u64, all: u64) -> Shape { if blocks < FEW * groups { .Blocks } else if 4 * groups >= 3 * all { .All } else { .Groups } }
+
+priv fn lists_of(c: Counts, count: u64) -> Vec<List> {
+    let (out, from, all) = (Vec.with_capacity<List>(c.lists.len()), 0u64, blooddb.math.steps(count, BLOCK * GROUP))
+    for i in 0..if c.has_negative { c.lists.len() } else { c.lists.len() / 2 } {
+        let shape = shape_of(c.lists[i].blocks.to_u64(), c.lists[i].groups.to_u64(), all)
+        let l = List { from, count: match shape { .Blocks => c.lists[i].blocks.to_u64(), .Groups => c.lists[i].groups.to_u64(), .All => all }, shape, most: c.lists[i].most }
+        from = from + l.bytes()
+        out.push(l)
+    }
+    out
+}
+
+/// The bound for a value, rounded up. 0 is only for blocks without the dimension.
+@inline
+priv fn bound_of(size: f32, most: f32) -> u8 { std.num.clamp<f32>((size / most * 255.0f32).ceil(), 1.0, 255.0).to_u8() }
+
+/// The bytes of the lists from number `first` up to but without number `end`.
+priv fn bytes_of(v: blooddb.segment.Vectors, count: u64, n: Numbers, lists: [List], first: u64, end: u64) -> Vec<u8> {
+    let start = lists[first].from
+    let out = Vec.zeroed_u8(lists[end - 1].from + lists[end - 1].bytes() - start)
+    // For each list the last block or group, and how many there were.
+    let done = std.Vec.filled<(u32, u32)>(end - first, (NO_BLOCK, 0))
+    for slot in 0..count {
+        let (own, values, block) = (v.dims_of(slot.to_u32()), v.values(slot.to_u32()), slot / BLOCK)
+        for i in 0..own.len() / 4 {
+            let (at, value) = (n.at(std.bytes.load_u32_le(own, i * 4)), std.f32.from_bits(std.bytes.load_u32_le(values, i * 4)))
+            if value < 0.0 { at = at + n.dims.len() }
+            if at < first || at >= end || value == 0.0 { continue }
+            let (l, d) = (lists[at], done[at - first])
+            let base = l.from - start
+            let (number, within) = match l.shape { .Blocks => (block, 0u64), .Groups => (block / GROUP, block % GROUP), .All => (0u64, block) }
+            if l.shape != .All && d.0.to_u64() != number {
+                std.bytes.store_u32_le_slice(mut out, base + d.1.to_u64() * 4, number.to_u32())
+                d = (number.to_u32(), d.1 + 1)
+                done[at - first] = d
+            }
+            let there = match l.shape { .Blocks => base + l.count * 4 + d.1.to_u64() - 1, .Groups => base + l.count * 4 + (d.1.to_u64() - 1) * GROUP + within, .All => base + within }
+            out[there] = std.num.max<u8>(out[there], bound_of(value.abs(), l.most))
+        }
+    }
+    out
+}
+
+/// So many bytes of lists are made at once. For each part, all vectors are read again.
+priv const ROOM: u64 = 268_435_456
+
+/// Writes the index of the vectors `v`, of which there are `count`.
+pub fn write(v: blooddb.segment.Vectors, count: u64, mut w: blooddb.disk.PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } { write_in_parts(v, count, ROOM, mut w)? }
+
+fn write_in_parts(v: blooddb.segment.Vectors, count: u64, room: u64, mut w: blooddb.disk.PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = Numbers.of(dims_in(v, count))
+    let c = count_all(v, count, n)
+    w.begin(blooddb.disk.Key { kind: HEAD })
+    let dims = if c.has_infinite { 0u64 } else { n.dims.len() }
+    w.add_u64s([v.number.to_u64(), count, c.filled, dims, if c.has_negative { 1u64 } else { 0 }, if c.has_infinite { 1u64 } else { 0 }, BLOCK])?
+    if c.has_infinite { return }
+    let lists = lists_of(c, count)
+    w.begin(blooddb.disk.Key { kind: DIMS })
+    w.add_u32s(n.dims)?
+    w.begin(blooddb.disk.Key { kind: HOLDERS })
+    w.add_u32s(c.holders)?
+    w.begin(blooddb.disk.Key { kind: LISTS })
+    w.add(records_of(lists))?
+    w.begin(blooddb.disk.Key { kind: BOUNDS })
+    let first = 0u64
+    while first < lists.len() {
+        let end = first + 1
+        while end < lists.len() && lists[end].from + lists[end].bytes() - lists[first].from <= room { end = end + 1 }
+        w.add(bytes_of(v, count, n, lists, first, end))?
+        first = end
+    }
+}
+
+priv fn records_of(lists: [List]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(lists.len() * LIST_BYTES)
+    for l in lists {
+        out.push_u64_le(l.from)
+        out.push_u64_le(l.count)
+        out.push_u32_le(match l.shape { .Blocks => 0u32, .Groups => 1, .All => 2 })
+        out.push_u32_le(l.most.to_bits())
+    }
+    out
+}

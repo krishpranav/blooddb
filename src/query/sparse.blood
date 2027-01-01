@@ -1,0 +1,125 @@
+/// Searching a shard for the best sparse vectors.
+namespace blooddb.query
+
+/// If at most so many points fit, or one in so many of all, each of them is compared. That's as quick as
+/// finding the best ones with the help of an index, which takes longer the more points there are.
+priv const LISTED: u64 = 400
+priv const LISTED_SHARE: u64 = 400
+
+/// A query for a sparse vector while the parts of a shard are searched, and the best scores up to now.
+priv struct Hunt {
+    r: view Ready,
+    p: blooddb.sparse.Probe,
+    limit: u64,
+    top: blooddb.sparse.Leaders,
+    /// For each part the points in the scope, and whether points with a score of 0 are found, once somebody
+    /// has asked. If payloads have to be read for that, it takes long.
+    rows: Vec<Option<Vec<u32>>>,
+    has_zeros: Option<bool>,
+}
+
+/// The best points of each part, unsorted. Only points that have a dimension in common with the query are
+/// found.
+fn OneShard.best_sparse(s: OneShard, r: Ready, scope: Scope, limit: u64, threshold: Option<f32>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let h = Hunt { r, p: blooddb.sparse.Probe.new(r.probes[0].dims, r.probes[0].values), limit, top: blooddb.sparse.Leaders.new(limit, threshold), rows: std.Vec.filled<Option<Vec<u32>>>(s.to - s.from, .None), has_zeros: .None }
+    // The largest part probably has most of the best points. Then little is left to look at in the others.
+    let parts: Vec<(u64, u64)> = []
+    for i in s.from..s.to { if s.o.parts[i].table.vectors(r.spec) is .Some(v) { parts.push((v.rows.len(), i)) } }
+    parts.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0).then(a.1.cmp(b.1)) })
+    for (_, i) in parts {
+        let v = s.o.parts[i].table.vectors(r.spec) ?? { continue }
+        s.add_hits(r, i, h.best_in(s, i, v, scope), mut out)
+    }
+    out
+}
+
+/// The best rows of a part, packed like those of [[Ready.best_of]]. Those that aren't as good as the best
+/// ones of the parts before may be missing.
+priv fn Hunt.best_in(mut h: Hunt, s: OneShard, i: u64, v: blooddb.segment.Vectors, scope: Scope) -> Vec<u64> {
+    if scope is .Passing(rule) {
+        let before = h.top.clone()
+        if h.by_bounds(s, i, v, scope, rule) is .Some(found) { return h.packed(v, found) }
+        h.top = before
+    }
+    h.list(s, i, scope)
+    let rows = std.mem.replace<Option<Vec<u32>>>(mut h.rows[i - s.from], .None) ?? []
+    let best = Best.new(h.limit)
+    let zeros = h.compare(v, rows, mut best)
+    h.rows[i - s.from] = .Some(rows)
+    if zeros.len() > 0 && h.wants_zeros(s, scope) { h.add_zeros(v, zeros, mut best) }
+    best.list()
+}
+
+/// Makes the list of the points of a part, unless it's there. Returns how many there are.
+priv fn Hunt.list(mut h: Hunt, s: OneShard, i: u64, scope: Scope) -> u64 {
+    let k = i - s.from
+    if h.rows[k] is .Some(there) { return there.len() }
+    let rows = scope.rows(s.o, i)
+    let count = rows.len()
+    h.rows[k] = .Some(rows)
+    count
+}
+
+/// Whether points with a score of 0 are among the best. Only a filter that lets few points through finds them:
+/// with `many`, the query isn't compared with each any more. All points of the shard count, so it doesn't
+/// matter which of them are in the same part.
+priv fn Hunt.wants_zeros(mut h: Hunt, s: OneShard, scope: Scope) -> bool {
+    if h.top.least() > 0.0 { return false }
+    if h.has_zeros is .Some(known) { return known }
+    let count = 0u64
+    if scope is .Passing(rule) {
+        if rule.is_all() { count = h.r.many }
+        for i in s.from..s.to { if count < h.r.many { count = count + h.list(s, i, scope) } }
+    }
+    let wanted = scope is .Those(_) || count < h.r.many
+    h.has_zeros = .Some(wanted)
+    wanted
+}
+
+/// Compares the query with each of the rows. Returns those with a score of 0.
+priv fn Hunt.compare(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut best: Best) -> Vec<u32> {
+    let (zeros, flip, room): (Vec<u32>, u32, Vec<u64>) = ([], h.r.flip(), h.p.room())
+    for row in rows {
+        let slot = v.slot(row)
+        if slot == blooddb.segment.NOWHERE { continue }
+        let score = h.p.score(v.dims_of(slot), v.values(slot), mut room)
+        if score == 0.0 { zeros.push(row); continue }
+        if score < h.top.least() { continue }
+        best.see(blooddb.math.pack(row ^ flip, score))
+        h.top.add(score)
+    }
+    zeros
+}
+
+/// Adds those of the rows with a score of 0 that have a dimension in common with the query. Most haven't.
+priv fn Hunt.add_zeros(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut best: Best) {
+    for row in rows {
+        let slot = v.slot(row)
+        if blooddb.sparse.product(v.dims_of(slot), v.values(slot), h.p.dims, h.p.weights) is .None { continue }
+        best.see(blooddb.math.pack(row ^ h.r.flip(), 0.0))
+        h.top.add(0.0)
+    }
+}
+
+/// The best vectors of a part by its index. None if there's none, or if it's of no use. Then the best scores
+/// aren't right any more.
+priv fn Hunt.by_bounds(mut h: Hunt, s: OneShard, i: u64, v: blooddb.segment.Vectors, scope: Scope, rule: blooddb.filter.Rule) -> Option<Vec<blooddb.sparse.Found>> {
+    let (t, piece) = (s.o.parts[i].table, s.o.parts[i].piece)
+    let x: view blooddb.sparse.SparseIndex = piece.sparse[piece.sparse_at(h.r.spec.number)?]
+    if rule.is_all() { return x.find(v, h.p, mut h.top, false, |slot: u32| -> bool { t.is_visible(v.row(slot)) }) }
+    let m = blooddb.filter.Matcher.new(rule, t, s.o.schema, piece.fields)
+    let (is_slow, few) = (m.reads_payloads(), std.num.max<u64>(LISTED, t.count() / LISTED_SHARE))
+    if m.most() <= few || (!is_slow && m.about(TRIES) <= few) { return .None }
+    let found = match m.glances() {
+        .Some(checks) => { let g = Glancing { t, v, checks }; x.find(v, h.p, mut h.top, false, |slot: u32| -> bool { g.accepts(slot) })? }
+        .None => { let g = Fitting { t, v, m }; x.find(v, h.p, mut h.top, is_slow, |slot: u32| -> bool { g.accepts(slot) })? }
+    }
+    if h.wants_zeros(s, scope) { .None } else { .Some(found) }
+}
+
+priv fn Hunt.packed(h: Hunt, v: blooddb.segment.Vectors, found: [blooddb.sparse.Found]) -> Vec<u64> {
+    let (best, flip) = (Best.new(h.limit), h.r.flip())
+    for f in found { best.see(blooddb.math.pack(v.row(f.slot) ^ flip, f.score)) }
+    best.list()
+}

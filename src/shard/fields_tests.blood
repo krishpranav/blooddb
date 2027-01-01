@@ -4,7 +4,7 @@ namespace blooddb.shard
 /// How many pieces with files there are, and how many of them have just the indexes that they should have.
 priv fn indexed(s: Shard) -> (u64, u64) {
     let (saved, right) = (0u64, 0u64)
-    s.read(|o: Opened| -> () { for p in o.parts { if p.piece.is_saved { saved = saved + 1; if p.piece.has_fields(o.schema) { right = right + 1 } } } })
+    s.read(|o: Opened| -> () { for p in o.parts { if p.piece.is_saved { saved = saved + 1; if p.piece.has_indexes(o.schema) { right = right + 1 } } } })
     (saved, right)
 }
 
@@ -102,6 +102,7 @@ priv fn stray_files(s: Shard) -> Vec<str> needs { std.sys.Fs } {
         kept.push("${p.number}.rows")
         for g in p.graphs { kept.push("${g.file}.graph") }
         for f in p.fields { kept.push("${f.file}.field") }
+        for x in p.sparse { kept.push("${x.file}.sparse") }
     }
     if m.gone is .Some(n) { kept.push("$n.gone") }
     [f.clone() for f in names_in("/shard") if !kept.contains(f) && !std.text.ends_with(f, ".log")]
@@ -183,5 +184,59 @@ test "a save or some work that fails leaves no files behind" {
             }
             assert failures > 10
         }
+    }
+}
+
+/// Points with a sparse vector "s" that has just the dimension of their number.
+priv fn put_sparse(s: Shard, from: u64, count: u64) -> bool needs { std.sys.Fs, blooddb.disk.Files } {
+    let points: Vec<blooddb.segment.NewPoint> = []
+    for id in from..from + count {
+        let (dims, values): (Vec<u8>, Vec<u8>) = ([], [])
+        dims.push_u32_le(id.to_u32())
+        values.push_u32_le(1.5f32.to_bits())
+        points.push(blooddb.segment.NewPoint { id: blooddb.api.PointId.number(id), payload: [], vectors: [blooddb.segment.NewVector { number: 4, values, dims }] })
+    }
+    (try s.apply(.Put { points, only: .None, mode: .All })) is .Ok(_)
+}
+
+/// How many vectors the indexes of all pieces know that have one of these dimensions.
+priv fn holders_of(s: Shard, dims: [u32]) -> Vec<u64> {
+    let bytes: Vec<u8> = []
+    for d in dims { bytes.push_u32_le(d) }
+    let sums = std.Vec.filled<u64>(dims.len(), 0)
+    s.read(|o: Opened| -> () {
+        for p in o.parts { for x in p.piece.sparse { let there = x.holders(bytes); for k in 0..sums.len() { sums[k] = sums[k] + there[k] } } }
+    })
+    sums
+}
+
+test "sparse vectors have an index that comes, goes and is made again like others" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        let busy = Pace { is_calm: false, is_late: false }
+        assert put_sparse(s, 0, 30) && save_it(s) && put_sparse(s, 30, 9) && save_it(s)
+        assert indexed(s) == (2, 2) && files_like(".sparse") == 2 && holders_of(s, [0, 35, 77]) == [1u64, 1, 0].to_vec()
+        s.close()
+        let files: Vec<str> = [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".sparse")]
+        // One is damaged, and after that the two have changed places.
+        assert spoil("/shard/${files[0]}")
+        s = Shard.open("/shard")?
+        assert indexed(s) == (2, 1) && files_like(".sparse") == 1 && stray_files(s) == []
+        assert improve_all(s, plain_aims(), busy) == .Some(1) && indexed(s) == (2, 2) && holders_of(s, [0, 35]) == [1u64, 1].to_vec()
+        s.close()
+        let now: Vec<str> = [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".sparse")]
+        let (one, other) = (std.sys.Fs.read("/shard/${now[0]}")?, std.sys.Fs.read("/shard/${now[1]}")?)
+        std.sys.Fs.write("/shard/${now[0]}", other)?
+        std.sys.Fs.write("/shard/${now[1]}", one)?
+        s = Shard.open("/shard")?
+        assert indexed(s) == (2, 0) && improve_all(s, plain_aims(), busy) == .Some(2) && indexed(s) == (2, 2)
+        // A merged piece has one for all. Without the name there is none.
+        assert improve_all(s, plain_aims(), Pace { is_calm: true, is_late: false }) is .Some(_)
+        assert put_sparse(s, 50, 20) && save_it(s) && improve_all(s, plain_aims(), Pace { is_calm: true, is_late: false }) is .Some(n) && n > 0
+        assert indexed(s) == (1, 1) && files_like(".sparse") == 1 && holders_of(s, [0, 35, 69, 70]) == [1u64, 1, 1, 0].to_vec()
+        assert (try s.apply(.SetSchema(blooddb.segment.Schema { vectors: [test_schema().vectors[0].clone()], fields: test_schema().fields }))) is .Ok(_)
+        assert improve_all(s, plain_aims(), busy) == .Some(1) && files_like(".sparse") == 0 && indexed(s) == (1, 1)
+        s.close()
     }
 }

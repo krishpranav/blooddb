@@ -41,6 +41,7 @@ storage/
     X.rows                       the rows of a piece
     X.graph                      the links between its vectors, and their sketches
     X.field                      the index of one payload field for the rows of a piece
+    X.sparse                     the index of the sparse vectors of a piece, for one vector name
     X.gone                       which rows are gone
     X.log                        changes that the pieces don't know of yet
 ```
@@ -92,6 +93,7 @@ RaBitQ). Comparing two of them takes a few instructions, and it's known how wron
 So scores are always exact. One number sets the effort, `hnsw_ef` (`src/index/near.blood`).
 
 Pieces without links, and everything that asks for more than the nearest few, are searched by looking at all vectors.
+Sparse vectors have [an index of another kind](#sparse-vectors).
 
 ### With a filter
 
@@ -109,6 +111,36 @@ reading payloads, which takes much longer, so only rare ones are listed then.
 A walk with a filter keeps two lists: the nearest vectors, and the nearest that fit. Both lead it. With only the first,
 it would end among the nearest vectors even if none of them fits, and never come to the place where those are that do. For
 example, somebody looks for texts like one about cats, but only among those about cars.
+
+## Sparse vectors
+
+A sparse vector has a number for each of a few dimensions, for example for each word of a text, and there may be billions
+of dimensions. A score only adds up what the dimensions that are also in the query bring. Usually such vectors are
+searched by going through lists: for each dimension of the query, all vectors that have it. But with the 50 dimensions of a
+text, these lists together can have more entries than there are vectors.
+
+So BloodDB doesn't ask how good a vector is, but how good it can be (`src/sparse`, after "block-max pruning"). Four
+vectors in a row are a block. For each dimension, the index knows the largest value that each block has, in one byte and
+rounded up. A search then has three steps:
+
+1. **Add up the bounds.** For each block, the largest values times the query's weights give a score that none of its four
+   vectors can exceed. 16 blocks are done at once, so this takes about 1 ns for 16 blocks and one dimension.
+2. **Look at the best blocks.** Their vectors are compared in full, the most promising block first.
+3. **Stop** as soon as the next block can't be better than the worst of the results.
+
+That finds exactly the same vectors with exactly the same scores as a comparison of all of them. For the best 10 of 100,000
+texts, about 125 are compared.
+
+Values less than 0 have bounds of their own, for weights that are less than 0 as well. Where the bounds can't tell, all
+vectors are compared after all: if fewer vectors than wanted have a score above 0 while others may have one below, or if
+numbers are too large or too small to be added up safely.
+
+With a filter, each vector is checked before it's compared. If only a few points fit, they are listed and compared one by
+one (`src/query/sparse.blood`). If there are several pieces, the largest one comes first, and the others only have to beat
+what it has found.
+
+For `idf`, the index also knows how many vectors have each dimension. Vectors that are gone are subtracted, so the
+weights are always those of the points that are there.
 
 ## Payloads and filters
 

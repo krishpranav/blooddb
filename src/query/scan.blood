@@ -48,27 +48,12 @@ pub fn rows_to_rows(metric: blooddb.math.Metric, probe: [u8], rows: blooddb.math
     sum
 }
 
-/// The product of two sparse vectors, nothing if they have no dimension in common.
-pub fn sparse_product(dims: [u8], values: [u8], other_dims: [u8], other_values: [u8]) -> Option<f32> {
-    let (i, k) = (0u64, 0u64)
-    let sum = 0.0f32
-    let has_common = false
-    while i < dims.len() && k < other_dims.len() {
-        let (a, b) = (std.bytes.load_u32_le(dims, i), std.bytes.load_u32_le(other_dims, k))
-        if a == b {
-            sum = sum + std.f32.from_bits(std.bytes.load_u32_le(values, i)) * std.f32.from_bits(std.bytes.load_u32_le(other_values, k))
-            has_common = true
-        }
-        if a <= b { i = i + 4 }
-        if b <= a { k = k + 4 }
-    }
-    if has_common { .Some(sum) } else { .None }
-}
-
 /// How near one vector of a query is to some vectors of a part.
 priv fn compare(v: blooddb.segment.Vectors, probe: blooddb.segment.NewVector, slots: [u32], mut room: Room, mut out: [f32]) {
     if v.is_sparse {
-        for i in 0..slots.len() { out[i] = sparse_product(v.dims_of(slots[i]), v.values(slots[i]), probe.dims, probe.values) ?? 0.0 }
+        let p = blooddb.sparse.Probe.new(probe.dims, probe.values)
+        let places = p.room()
+        for i in 0..slots.len() { out[i] = p.score(v.dims_of(slots[i]), v.values(slots[i]), mut places) }
     } else if v.is_multi {
         for i in 0..slots.len() {
             let (from, to) = v.span(slots[i])
@@ -114,18 +99,3 @@ pub fn Ready.best_of(r: Ready, v: blooddb.segment.Vectors, rows: [u32], limit: u
 
 /// What to change in a row before it's packed, and back again.
 pub fn Ready.flip(r: Ready) -> u32 { if r.rank() == .Lowest { 0 } else { 0xFFFF_FFFF } }
-
-/// [[Ready.best_of]] for a sparse vector, which only finds what it has something in common with.
-/// `has_zeros`: whether points with a score of 0 are found.
-pub fn Ready.best_sparse(r: Ready, v: blooddb.segment.Vectors, rows: [u32], limit: u64, has_zeros: bool) -> Vec<u64> {
-    let best = Best.new(limit)
-    let flip = r.flip()
-    let probe = r.probes[0]
-    for row in rows {
-        let slot = v.slot(row)
-        if slot == blooddb.segment.NOWHERE { continue }
-        let score = sparse_product(v.dims_of(slot), v.values(slot), probe.dims, probe.values) ?? { continue }
-        if score != 0.0 || has_zeros { best.see(blooddb.math.pack(row ^ flip, score)) }
-    }
-    best.list()
-}

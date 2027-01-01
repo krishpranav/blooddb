@@ -15,16 +15,37 @@ pub struct Piece {
     pub indexes: Vec<blooddb.index.VectorIndex>,
     /// What its rows have in those payload fields that have an index.
     pub fields: Vec<blooddb.terms.FieldIndex>,
+    /// What is known about its sparse vectors, for each vector name that has some.
+    pub sparse: Vec<blooddb.sparse.SparseIndex>,
+    /// For each of these, what is known about its vectors that are gone. It's empty until somebody asks.
+    pub gone: std.sync.Mutex<Vec<blooddb.sparse.Gone>>,
     /// The marks of fields that have too many values for an index.
     pub unfit: Vec<u64>,
 }
 
-/// A piece without any index.
-fn Piece.plain(number: u64, move segment: blooddb.segment.Segment, is_saved: bool) -> Piece {
-    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>(), fields: [], unfit: [] }
+fn nothing_gone() -> std.sync.Mutex<Vec<blooddb.sparse.Gone>> { std.sync.Mutex.new<Vec<blooddb.sparse.Gone>>([]) }
+
+/// How many of the vectors that `t` shows have any dimension, and each one of a query. None if the piece has no
+/// index that knows.
+pub fn Piece.holders(p: Piece, t: blooddb.segment.Table, v: blooddb.segment.Vectors, dims: [u8]) -> Option<blooddb.sparse.Holders> {
+    let at = p.sparse_at(v.number)?
+    if p.sparse[at].is_empty { return .None }
+    std.sync.Mutex.with<Vec<blooddb.sparse.Gone>, Option<blooddb.sparse.Holders>>(p.gone, |mut all: Vec<blooddb.sparse.Gone>| -> Option<blooddb.sparse.Holders> {
+        while all.len() < p.sparse.len() { all.push(blooddb.sparse.Gone.new()) }
+        p.sparse[at].holders_in(t, v, dims, mut all[at])
+    })
 }
 
-pub fn Piece.close(move p: Piece) { let Piece { indexes, .. } = move p; drop_indexes(move indexes) }
+/// A piece without any index.
+fn Piece.plain(number: u64, move segment: blooddb.segment.Segment, is_saved: bool) -> Piece {
+    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>(), fields: [], sparse: [], gone: nothing_gone(), unfit: [] }
+}
+
+pub fn Piece.close(move p: Piece) {
+    let Piece { indexes, gone, .. } = move p
+    drop_indexes(move indexes)
+    let _ = std.sync.Mutex.into_inner<Vec<blooddb.sparse.Gone>>(move gone)
+}
 
 fn drop_indexes(move all: Vec<blooddb.index.VectorIndex>) { std.Vec.drain_with(move all) { move x => x.close() } }
 
@@ -39,6 +60,12 @@ pub fn Piece.index_of(p: Piece, of: u32) -> Option<u64> {
 /// Where the index of the field with this mark is among the piece's `fields`.
 pub fn Piece.field_at(p: Piece, mark: u64) -> Option<u64> {
     for i in 0..p.fields.len() { if p.fields[i].of == mark { return .Some(i) } }
+    .None
+}
+
+/// Where the index of the sparse vectors with the number `of` is among the piece's.
+pub fn Piece.sparse_at(p: Piece, of: u32) -> Option<u64> {
+    for i in 0..p.sparse.len() { if p.sparse[i].of == of { return .Some(i) } }
     .None
 }
 

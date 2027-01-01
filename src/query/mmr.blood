@@ -41,7 +41,7 @@ priv fn candidate(h: Hit, v: blooddb.segment.NewVector, form: blooddb.segment.Fo
 /// How near a point is to what a query, or another point as a query, asks for.
 priv fn nearness(form: blooddb.segment.Form, asked: blooddb.segment.NewVector, v: blooddb.segment.NewVector, mut room: Room) -> f32 {
     match form {
-        .Sparse { .. } => sparse_product(v.dims, v.values, asked.dims, asked.values) ?? 0.0,
+        .Sparse { .. } => blooddb.sparse.product(v.dims, v.values, asked.dims, asked.values) ?? 0.0,
         .Dense { dim, metric, is_multi, .. } => {
             if !is_multi { return blooddb.math.score(metric, .F32, asked.values, v.values) }
             let rows = blooddb.math.Rows { bytes: v.values, dim, number: .F32 }

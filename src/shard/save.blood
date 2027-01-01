@@ -18,7 +18,7 @@ priv struct Cut {
     /// Pieces that somebody is making something of. Their files stay, whatever happens to their rows.
     busy: Vec<u64>,
     /// The indexes that the new piece gets.
-    fields: Vec<FieldWish>,
+    wishes: Vec<IndexWish>,
     /// Pieces with files that were replaced before.
     dropped: Vec<u64>,
 }
@@ -82,16 +82,16 @@ priv fn Shard.cut(s: Shard, h: Home, mut w: Writer) -> Option<Cut> needs { std.s
     let log = w.next
     s.start_log(h, mut w)?
     let view = s.view_now()
-    let (memory, fields): (Vec<u64>, Vec<FieldWish>) = ([], [])
+    let (memory, wishes): (Vec<u64>, Vec<IndexWish>) = ([], [])
     open(view, |o: Opened| -> () {
         memory = [p.piece.number for p in o.parts if !p.piece.is_saved]
-        if memory.len() > 0 { fields = w.wish_fields(o.schema, .None) }
+        if memory.len() > 0 { wishes = w.wish_indexes(o.schema, .None) }
     })
     let busy = w.busy.clone()
     for n in memory { w.busy.push(n) }
     let dropped = std.mem.replace<Vec<u64>>(mut w.dropped, [])
     w.is_changed = false
-    .Some(Cut { view, op: w.op, log, piece: w.new_number(), gone: w.new_number(), memory, busy, fields, dropped })
+    .Some(Cut { view, op: w.op, log, piece: w.new_number(), gone: w.new_number(), memory, busy, wishes, dropped })
 }
 
 priv fn write_cut(h: Home, cut: Cut, stop: blooddb.graph.Stopper) -> Written needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
@@ -99,7 +99,7 @@ priv fn write_cut(h: Home, cut: Cut, stop: blooddb.graph.Stopper) -> Written nee
     open(cut.view, |o: Opened| -> () { made = try h.write_files(o, cut, stop) })
     let written = match move made {
         .Ok(x) => move x,
-        .Err(e) => { h.remove([Named { number: cut.piece, kind: "rows" }, Named { number: cut.gone, kind: "gone" }]); h.remove_fields(cut.fields); fail e }
+        .Err(e) => { h.remove([Named { number: cut.piece, kind: "rows" }, Named { number: cut.gone, kind: "gone" }]); h.remove_indexes(cut.wishes); fail e }
     }
     // If this fails, the new manifest can be there all the same. So the files have to stay.
     h.write_manifest(written.manifest)?
@@ -125,7 +125,7 @@ priv fn Home.write_files(h: Home, o: Opened, cut: Cut, stop: blooddb.graph.Stopp
         }
         pieces.push(p.piece.saved())
     }
-    if segment is .Some(_) { pieces.push(SavedPiece { number: cut.piece, graphs: [], fields: saved_fields(indexed.fields) }) }
+    if segment is .Some(_) { pieces.push(SavedPiece { number: cut.piece, graphs: [], fields: saved_fields(indexed.fields), sparse: saved_sparse(indexed.sparse) }) }
     if marks.len() > 0 { h.write_gone(cut.gone, marks)? }
     let gone: Option<u64> = if marks.len() > 0 { .Some(cut.gone) } else { .None }
     Written { manifest: Manifest { format: FORMAT, op: cut.op, log: cut.log, pieces, gone, schema: o.schema.saved() }, segment, indexed, dead, useless }
@@ -135,11 +135,11 @@ priv fn Home.write_files(h: Home, o: Opened, cut: Cut, stop: blooddb.graph.Stopp
 priv struct Fresh { segment: Option<blooddb.segment.Segment>, indexed: Indexed }
 
 priv fn Home.write_fresh(h: Home, o: Opened, cut: Cut, stop: blooddb.graph.Stopper) -> Fresh needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let none = Indexed { fields: [], unfit: [] }
+    let none = Indexed.nothing()
     match h.write_rows(o, cut.memory, cut.piece)? {
         .None => Fresh { segment: .None, indexed: none },
         // A shard that nobody needs any more is saved without indexes.
-        .Some(rows) => { let indexed = h.index_fields(rows, cut.fields, stop)? ?? none; Fresh { segment: .Some(move rows), indexed } }
+        .Some(rows) => { let indexed = h.make_indexes(rows, cut.wishes, stop)? ?? none; Fresh { segment: .Some(move rows), indexed } }
     }
 }
 
@@ -194,13 +194,13 @@ priv fn write_marks(path: str, marks: [(u32, Vec<u32>)]) needs { std.sys.Fs, blo
 priv fn Shard.finish_cut(s: Shard, move cut: Cut, move segment: Option<blooddb.segment.Segment>, move indexed: Indexed, dead: [u64]) -> Vec<u64> {
     let Cut { view: old, op, piece, memory, dropped, .. } = move cut
     let held: Option<blooddb.segment.Segment> = move segment
-    let Indexed { fields, unfit } = indexed
+    let Indexed { fields, sparse, unfit } = indexed
     std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
         let view = s.view_now()
         let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
         if std.mem.replace<Option<blooddb.segment.Segment>>(mut held, .None) is .Some(x) {
             carry_over(old, memory, x, op)
-            added.push_linear(std.sync.Shared.new<Piece>(Piece { fields, unfit, ..Piece.plain(piece, move x, true) }))
+            added.push_linear(std.sync.Shared.new<Piece>(Piece { fields, sparse, unfit, ..Piece.plain(piece, move x, true) }))
         }
         let without = memory.clone()
         without.append_cloned(dead.to_vec())

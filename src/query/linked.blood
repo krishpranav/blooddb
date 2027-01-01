@@ -122,10 +122,6 @@ priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.V
 
 /// The best rows of a part, packed.
 fn OneShard.best_in(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, scope: Scope, limit: u64, how: How) -> Vec<u64> {
-    if v.is_sparse && r.way is .Nearest {
-        let rows = scope.rows(s.o, i)
-        return r.best_sparse(v, rows, limit, scope.has_zeros(rows.len(), r.many))
-    }
     if scope is .Passing(rule) { if s.along_links(r, i, v, rule, limit, how) is .Some(found) { return found } }
     let rows = scope.rows(s.o, i)
     let is_bare = s.o.parts[i].piece.index_of(r.spec.number) is .None

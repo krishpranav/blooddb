@@ -1,0 +1,263 @@
+/// Finding the best vectors with the help of the bounds.
+namespace blooddb.sparse
+
+/// A vector and its score.
+@derive(Copy, Eq, Show)
+pub struct Found { pub slot: u32, pub score: f32 }
+
+/// The scores of the best few that were found until now, maybe in several segments. The least of them is in
+/// the first place, and each one is at most as large as the two after it in a tree.
+pub struct Leaders { priv limit: u64, priv scores: Vec<f32>, priv floor: f32 }
+
+/// For `limit` scores. Those that aren't above `threshold` don't matter.
+pub fn Leaders.new(limit: u64, threshold: Option<f32>) -> Leaders requires limit > 0 {
+    Leaders { limit, scores: [], floor: if threshold is .Some(t) && t > 0.0 { t } else { std.f32.NEG_INFINITY } }
+}
+
+/// Others need at least this score.
+@inline
+pub fn Leaders.least(l: Leaders) -> f32 { if l.scores.len() < l.limit { l.floor } else { l.scores[0] } }
+
+pub fn Leaders.add(mut l: Leaders, score: f32) {
+    if score < l.floor { return }
+    if l.scores.len() < l.limit {
+        l.scores.push(score)
+        if l.scores.len() == l.limit { l.scores.sort_by(|a: f32, b: f32| -> std.Ordering { blooddb.math.rank_of(a).cmp(blooddb.math.rank_of(b)) }) }
+        return
+    }
+    if score <= l.scores[0] { return }
+    let at = 0u64
+    loop {
+        let next = 2 * at + 1
+        if next >= l.limit { break }
+        if next + 1 < l.limit && l.scores[next + 1] < l.scores[next] { next = next + 1 }
+        if l.scores[next] >= score { break }
+        l.scores[at] = l.scores[next]
+        at = next
+    }
+    l.scores[at] = score
+}
+
+/// How good the vectors of each block can be at most.
+priv struct Bounds {
+    /// For each block a whole number of 2 bytes, for all blocks of all groups.
+    sums: Vec<u8>,
+    /// What one of them stands for.
+    unit: f32,
+}
+
+/// With more dimensions, the sums would be too rough.
+priv const MOST_DIMS: u64 = 8192
+priv const MOST_SUM: u64 = 65535
+/// Still smaller numbers have fewer digits, so that the steps of a sum wouldn't be right.
+priv const SMALLEST: f32 = 0.000000000000000000000000000001
+
+/// A list that matters for a query, and what it adds for a bound `b`: `(b * factor + round) >> shift`.
+@derive(Copy)
+priv struct Added { list: List, factor: u32, shift: u32 }
+
+/// How to multiply a list's bounds, so that the largest one adds `share` or a bit more.
+priv fn Added.of(list: List, share: f32) -> Added {
+    let (each, shift) = (share / 255.0f32, 8u32)
+    loop {
+        let factor = (each * (1u32 << shift).to_f32()).ceil().to_u32()
+        // All of it has to fit into 16 bits.
+        if shift == 0 || factor * 255 + (1u32 << shift) - 1 <= MOST_SUM.to_u32() { return Added { list, factor: std.num.min<u32>(factor, 257), shift } }
+        shift = shift - 1
+    }
+}
+
+@inline
+priv fn Added.round(a: Added) -> u32 { (1u32 << a.shift) - 1 }
+
+/// The bounds of all blocks for a query. None if they would be of no use.
+priv fn SparseIndex.bounds(x: SparseIndex, p: Probe) -> Option<Bounds> {
+    let (lists, total): (Vec<(List, f32)>, f32) = ([], 0.0)
+    let places = x.find_dims(p.dims)
+    if places.len() > MOST_DIMS { return .None }
+    for k in 0..places.len() {
+        let weight = std.f32.from_bits(std.bytes.load_u32_le(p.weights, k * 4))
+        if !(weight.abs() < std.f32.INFINITY) { return .None }
+        // What makes a score smaller doesn't matter here.
+        if places[k] == NOT_THERE || weight == 0.0 || (weight < 0.0 && !x.has_negative) { continue }
+        let l = x.list(if weight < 0.0 { places[k] + x.dims } else { places[k] })?
+        if l.count == 0 { continue }
+        let share = weight.abs() * l.most
+        total = total + share
+        lists.push((l, share))
+    }
+    if !(total < std.f32.INFINITY) || (total > 0.0 && total < SMALLEST) { return .None }
+    // Each list adds up to 1 in 128 more than it should, and then up to 2, since everything is rounded up.
+    let unit = total * 1.01f32 / (MOST_SUM - 2 * lists.len()).to_f32()
+    let sums = Vec.zeroed_u8(x.groups() * GROUP * 2)
+    if total == 0.0 { return .Some(Bounds { sums, unit: 0.0 }) }
+    let (all, whole): ([u8], Vec<Added>) = (x.parts.at(x.places.bounds), [])
+    for (l, share) in lists {
+        let a = Added.of(l, share / unit)
+        match l.shape {
+            .Blocks => a.add_blocks(all[l.from..l.from + l.bytes()], mut sums),
+            .Groups => a.add_groups(all[l.from..l.from + l.bytes()], mut sums),
+            .All => whole.push(a),
+        }
+    }
+    add_whole(whole, all, mut sums)
+    .Some(Bounds { sums, unit })
+}
+
+@overflow(wrap)
+priv fn Added.add_blocks(a: Added, list: [u8], mut sums: [u8]) {
+    let (n, round) = (a.list.count, a.round())
+    let (blocks, bounds) = (list[0..n * 4], list[n * 4..n * 5])
+    for i in 0..n {
+        let at = std.bytes.load_u32_le(blocks, i * 4).to_u64() * 2
+        let more = (bounds[i].to_u32() * a.factor + round) >> a.shift
+        std.bytes.store_u16_le_slice(mut sums, at, std.bytes.load_u16_le(sums, at) + more.to_u16())
+    }
+}
+
+/// [[Added]] for 16 bounds at once.
+@derive(Copy)
+priv struct Wide { factor: simd<i16, 16>, round: simd<i16, 16>, shift: simd<i16, 16>, kept: simd<i16, 16> }
+
+priv fn Added.wide(a: Added) -> Wide {
+    let (factor, round) = (std.simd.i16x16.splat(a.factor.to_i16()), std.simd.i16x16.splat(a.round().to_i16()))
+    Wide { factor, round, shift: std.simd.i16x16.splat(a.shift.to_i16()), kept: std.simd.i16x16.splat((MOST_SUM >> a.shift.to_u64()).to_i16()) }
+}
+
+/// What the 16 bounds from `at` on add.
+@inline(always)
+@overflow(wrap)
+priv fn Wide.of(w: Wide, bounds: [u8], at: u64) -> simd<i16, 16> {
+    // These are whole numbers from 0 to 65535, although the processor takes them for signed ones. That only
+    // matters for the shift, which copies the sign into the upper bits.
+    ((std.simd.i16x16.widen_u8(std.simd.u8x16.load_slice(bounds, at)) * w.factor + w.round) >> w.shift) & w.kept
+}
+
+@overflow(wrap)
+priv fn Added.add_groups(a: Added, list: [u8], mut sums: [u8]) {
+    let (n, w) = (a.list.count, a.wide())
+    let (groups, bounds) = (list[0..n * 4], list[n * 4..n * (4 + GROUP)])
+    for i in 0..n {
+        let at = std.bytes.load_u32_le(groups, i * 4).to_u64() * GROUP * 2
+        std.simd.i16x16.store(std.simd.i16x16.load(sums, at) + w.of(bounds, i * GROUP), mut sums, at)
+    }
+}
+
+/// Adds lists that have all groups. With four of them at once, the sums are loaded and stored less often.
+@overflow(wrap)
+priv fn add_whole(lists: [Added], all: [u8], mut sums: [u8]) {
+    let (k, groups) = (0u64, sums.len() / (GROUP * 2))
+    while k + 4 <= lists.len() {
+        let (a, b, c, d) = (lists[k].wide(), lists[k + 1].wide(), lists[k + 2].wide(), lists[k + 3].wide())
+        let (x, y) = (all[lists[k].list.from..lists[k].list.from + groups * GROUP], all[lists[k + 1].list.from..lists[k + 1].list.from + groups * GROUP])
+        let (z, u) = (all[lists[k + 2].list.from..lists[k + 2].list.from + groups * GROUP], all[lists[k + 3].list.from..lists[k + 3].list.from + groups * GROUP])
+        for i in 0..groups {
+            let at = i * GROUP
+            std.simd.i16x16.store(std.simd.i16x16.load(sums, at * 2) + a.of(x, at) + b.of(y, at) + c.of(z, at) + d.of(u, at), mut sums, at * 2)
+        }
+        k = k + 4
+    }
+    for l in lists[k..] {
+        let (w, x) = (l.wide(), all[l.list.from..l.list.from + groups * GROUP])
+        for i in 0..groups { std.simd.i16x16.store(std.simd.i16x16.load(sums, i * GROUP * 2) + w.of(x, i * GROUP), mut sums, i * GROUP * 2) }
+    }
+}
+
+/// The blocks whose sums are at least `low` and less than `high`, with their sums in the upper half, the
+/// best last.
+priv fn Bounds.between(b: Bounds, low: u32, high: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (least, most) = (std.simd.u16x16.splat(low.to_u16()), std.simd.u16x16.splat((high - 1).to_u16()))
+    for i in 0..b.sums.len() / (GROUP * 2) {
+        let sums = std.simd.u16x16.load(b.sums, i * GROUP * 2)
+        let left = std.simd.boolx16.bitmask((sums >= least) & (sums <= most))
+        while left != 0 {
+            let block = i * GROUP + left.trailing_zeros().to_u64()
+            out.push(std.bytes.load_u16_le(b.sums, block * 2).to_u64() << 32 | block)
+            left = left & (left - 1)
+        }
+    }
+    std.slice.sort_u64(mut out)
+    out
+}
+
+/// So many kinds of sums are told apart when it's about how many blocks are good.
+priv const STEPS: u64 = 1024
+priv const STEP: u64 = 64
+
+/// If there are so many groups, only every fourth one is counted.
+priv const MANY_GROUPS: u64 = 256
+
+/// About how many blocks have a sum in each step.
+priv fn Bounds.steps(b: Bounds) -> Vec<u32> {
+    let (out, groups) = (std.Vec.filled<u32>(STEPS, 0), b.sums.len() / (GROUP * 2))
+    let each = if groups >= MANY_GROUPS { 4u64 } else { 1 }
+    for g in 0..groups / each {
+        for i in 0..GROUP {
+            let at = std.bytes.load_u16_le(b.sums, (g * each * GROUP + i) * 2).to_u64() / STEP
+            out[at] = out[at] + each.to_u32()
+        }
+    }
+    out
+}
+
+/// So many blocks are looked at before the others are judged, and then so many times as many.
+priv const FIRST: u64 = 32
+priv const TIMES: u64 = 4
+
+/// The best vectors among those that `accepts` accepts, in any order: every one that belongs to the leaders,
+/// and maybe others. None if the index can't tell, and then the leaders aren't right any more: if it's of no
+/// use for the query, or if vectors whose scores aren't above 0 may be among the best. Those with a score of
+/// 0 are never found. `is_slow`: whether `accepts` takes longer than comparing a vector.
+pub fn SparseIndex.find(x: SparseIndex, v: blooddb.segment.Vectors, p: Probe, mut leaders: Leaders, is_slow: bool, accepts: |u32| -> bool) -> Option<Vec<Found>> {
+    if x.is_empty { return .None }
+    let b = x.bounds(p)?
+    let (found, room): (Vec<Found>, Vec<u64>) = ([], p.room())
+    // Sums of the same numbers in another order can be a bit different.
+    let rounded = 1.0f32 + (p.dims.len() / 4 + 8).to_f32() * 0.0000002f32
+    let (steps, step, wanted, high) = (b.steps(), STEPS, std.num.max<u64>(FIRST, leaders.limit / 4), MOST_SUM.to_u32() + 1)
+    loop {
+        // The next best blocks, about so many, unless they can't have anything good any more.
+        let count = 0u64
+        while step > 0 && count < wanted { step = step - 1; count = count + steps[step].to_u64() }
+        let least = std.num.max<u32>(1, std.f32.max(leaders.least() / (b.unit * rounded), 0.0).to_u32())
+        let low = std.num.max<u32>((step * STEP).to_u32(), least)
+        if low >= high { break }
+        let blocks = b.between(low, high)
+        let i = blocks.len()
+        while i > 0 {
+            i = i - 1
+            if (blocks[i] >> 32).to_f32() * b.unit * rounded < leaders.least() { break }
+            x.look_into(blocks[i] & 0xFFFF_FFFF, v, p, is_slow, accepts, mut room, mut leaders, mut found)
+        }
+        if low <= least { break }
+        high = low
+        wanted = wanted * TIMES
+    }
+    // A vector that isn't in any of these blocks can still have a score, if something makes scores smaller.
+    if !(leaders.least() > 0.0) && (x.has_negative || p.has_negative()) { return .None }
+    let least = leaders.least()
+    .Some([f for f in found if f.score >= least])
+}
+
+/// Whether any weight is less than 0.
+priv fn Probe.has_negative(p: Probe) -> bool {
+    for k in 0..p.weights.len() / 4 { if std.f32.from_bits(std.bytes.load_u32_le(p.weights, k * 4)) < 0.0 { return true } }
+    false
+}
+
+/// The slots of a block.
+@inline
+priv fn SparseIndex.slots_of(x: SparseIndex, block: u64) -> (u32, u32) { ((block * BLOCK).to_u32(), std.num.min<u64>((block + 1) * BLOCK, x.count).to_u32()) }
+
+/// Compares the vectors of a block.
+priv fn SparseIndex.look_into(x: SparseIndex, block: u64, v: blooddb.segment.Vectors, p: Probe, is_slow: bool, accepts: |u32| -> bool, mut room: Vec<u64>, mut leaders: Leaders, mut found: Vec<Found>) {
+    let (from, to) = x.slots_of(block)
+    for slot in from..to {
+        if !is_slow && !accepts(slot) { continue }
+        let score = p.score(v.dims_of(slot), v.values(slot), mut room)
+        if score == 0.0 || score < leaders.least() || (is_slow && !accepts(slot)) { continue }
+        found.push(Found { slot, score })
+        leaders.add(score)
+    }
+}
