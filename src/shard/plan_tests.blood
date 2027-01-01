@@ -1,0 +1,94 @@
+namespace blooddb.shard
+
+priv const MB: u64 = 1048576
+
+/// A piece whose vectors have no links, and one whose vectors have some.
+priv fn bare(mb: u64) -> Facts { Facts { rows: mb * 300, gone: 0, size: mb * MB, bare: mb * MB, linked: 0 } }
+priv fn linked(mb: u64) -> Facts { Facts { rows: mb * 300, gone: 0, size: mb * MB, bare: 0, linked: mb * MB } }
+
+priv fn rules() -> Rules { Rules { enough: .Some(10 * MB), most: .None, gone_share: 0.2, gone_least: 1000 } }
+priv fn calm() -> Pace { Pace { is_calm: true, is_late: false } }
+priv fn busy() -> Pace { Pace { is_calm: false, is_late: false } }
+
+test "a single piece is linked once there's nothing else to do, if it's large enough" {
+    assert choose([bare(20)], rules(), calm()) == [0]
+    assert choose([bare(20)], rules(), busy()) == []
+    assert choose([bare(20)], rules(), Pace { is_calm: false, is_late: true }) == [0]
+    assert choose([bare(9)], rules(), calm()) == []
+    assert choose([linked(20)], rules(), calm()) == []
+    assert choose([bare(20)], Rules { enough: .None, ..rules() }, calm()) == []
+    assert choose([], rules(), calm()) == []
+}
+
+test "in calm times the smaller pieces go into a larger one once they are a fair share of it" {
+    assert choose([linked(800), bare(9)], rules(), calm()) == []
+    assert choose([bare(5), linked(800), bare(3), bare(1)], rules(), calm()) == [0u64, 2, 3].to_vec()
+    assert choose([linked(800), linked(199)], rules(), calm()) == []
+    assert choose([linked(800), linked(200)], rules(), calm()) == [0u64, 1].to_vec()
+    assert choose([linked(800), linked(180), bare(20)], rules(), calm()) == [0u64, 1, 2].to_vec()
+}
+
+test "vectors without links get some together with everything that's smaller" {
+    // The largest piece stays as it is: it's more than four times as large as the others together.
+    assert choose([linked(800), bare(50), linked(20), bare(1)], rules(), calm()) == [1u64, 2, 3].to_vec()
+    // Of two that are each too small, both together are enough.
+    assert choose([linked(800), bare(6), bare(6)], rules(), calm()) == [1u64, 2].to_vec()
+}
+
+test "while points keep coming, links wait until there are many points without" {
+    let some: Vec<Facts> = [bare(64) for _ in 0u64..3]
+    assert choose(some, rules(), busy()) == []
+    some.push(bare(64))
+    assert choose(some, rules(), busy()).len() == 4
+    assert choose([linked(300), bare(256)], rules(), busy()) == []
+    assert choose([linked(300), bare(301)], rules(), busy()) == [1u64, 0].to_vec()
+}
+
+test "many small pieces are merged also while points keep coming" {
+    let few: Vec<Facts> = [bare(1) for _ in 0u64..7]
+    assert choose(few, rules(), busy()) == []
+    few.push(bare(1))
+    assert choose(few, rules(), busy()).len() == 8
+}
+
+test "a piece with many gone rows is written again" {
+    let littered = Facts { gone: 1300, ..linked(20) }
+    assert choose([littered], rules(), busy()) == [0]
+    assert choose([Facts { gone: 1200, ..linked(20) }], rules(), calm()) == []
+    assert choose([Facts { rows: 999, gone: 900, ..linked(20) }], rules(), calm()) == []
+    // What's smaller comes with it, as that hardly costs anything.
+    assert choose([linked(3000), littered, bare(1)], rules(), busy()) == [1u64, 2].to_vec()
+}
+
+test "no piece gets larger than the settings allow" {
+    let r = Rules { most: .Some(100 * MB), ..rules() }
+    assert choose([linked(90), bare(60), bare(30)], r, calm()) == [1u64, 2].to_vec()
+    assert choose([linked(90), linked(80)], r, calm()) == []
+    // One that's too large already is linked alone.
+    assert choose([bare(200), bare(30)], r, calm()) == [0]
+    assert choose([linked(200), bare(30), bare(5)], r, calm()) == [1u64, 2].to_vec()
+    assert choose([linked(60), linked(60), linked(60)], r, calm()) == []
+}
+
+test "a collection that grows step by step has few pieces, and rows are seldom written again" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let all: Vec<Facts> = []
+    let (added, written) = (0u64, 0u64)
+    for _ in 0u64..3000 {
+        let fresh = bare(1 + random.below(4))
+        all.push(fresh)
+        added = added + fresh.size
+        loop {
+            let chosen = choose(all, rules(), calm())
+            if chosen.len() == 0 { break }
+            let size = 0u64
+            for i in chosen { size = size + all[i].size }
+            written = written + size
+            let kept: Vec<Facts> = [all[i] for i in 0..all.len() if !chosen.contains(i)]
+            kept.push(if size >= 10 * MB { linked(size / MB) } else { bare(size / MB) })
+            all = kept
+        }
+        assert all.len() <= 7
+    }
+    assert written < added * 14
+}
