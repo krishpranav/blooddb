@@ -44,6 +44,22 @@ pub struct Attrs {
     pub why: str = "",
     /// On a field of a type with `flat`: the struct inside of the flattened one that it is in.
     pub within: str = "",
+    /// On a field: what [[Check]] calls it, if that isn't its name.
+    pub path: str = "",
+    /// On an optional field: it can be null, but it has to be there.
+    pub needed: bool = false,
+    /// On a field: [[Check]] doesn't look inside.
+    pub unchecked: bool = false,
+    /// On a type: its [[CheckMore]] is called after its fields were checked.
+    pub more: bool = false,
+    /// On a type: what was read is refused if its [[Sound]] says so.
+    pub sound: bool = false,
+}
+
+/// A type whose fields can contradict each other, so that it can't be read (serde's `try_from`).
+pub trait Sound {
+    /// What is wrong with it.
+    fn trouble(x: Self) -> Option<str>
 }
 
 /// A type that can be read from JSON.
@@ -68,7 +84,7 @@ priv fn read_floats(mut r: Reader, src: [u8]) -> Vec<f32> fails { Bad } {
 pub fn read_items<T: Read>(mut r: Reader, src: [u8]) -> Vec<T> from {} fails { Bad } {
     r.open_list(src, "a sequence")?
     let out: Vec<T> = []
-    while r.has_next(src)? { out.push(Read.read<T>(mut r, src)?) }
+    try { while r.has_next(src)? { out.push(Read.read<T>(mut r, src)?) } } catch { e => fail r.fail_list(src, move e) }
     out
 }
 
@@ -120,6 +136,14 @@ pub fn filled<T: Read>(move got: Option<T>, name: str) -> T fails { Bad } {
     }
 }
 
+/// [[filled]] for a field with `needed`.
+pub fn demanded<T>(move got: Option<T>, name: str) -> T fails { Bad } {
+    match move got { .Some(x) => x, .None => fail bad_value("missing field `$name`") }
+}
+
+/// Refuses a value that isn't [[Sound]].
+pub fn ensure_sound<T: Sound>(x: T) fails { Bad } { if Sound.trouble(x) is .Some(why) { fail bad_value(why) } }
+
 /// Replaces the default in `into` if the field was there.
 pub fn put<T>(mut into: T, move got: Option<T>) { if move got is .Some(x) { into = x } }
 
@@ -159,6 +183,16 @@ pub fn Reader.fail_object(mut r: Reader, src: [u8], move b: Bad) -> Bad {
     r.place(move b)
 }
 
+/// An error inside a list gets the position after the list, or after the next comma.
+@cold
+pub fn Reader.fail_list(mut r: Reader, src: [u8], move b: Bad) -> Bad {
+    if b.is_placed { return b }
+    let next = r.peek(src)
+    if next == ']' || next == ',' { r.at = r.at + 1 }
+    if next == ',' { let _ = r.peek(src) }
+    r.place(move b)
+}
+
 /// An error inside of an object that started at `start` and has a flattened struct in it. Only
 /// mistakes in the JSON itself keep their position.
 @cold
@@ -167,6 +201,22 @@ pub fn Reader.fail_flat(mut r: Reader, src: [u8], start: u64, depth: u64, move b
     r.at = start
     r.depth = depth
     match try r.skip(src) { .Ok(_) => r.place(bad_value(b.why)), .Err(e) => e }
+}
+
+/// An error in a value that started at `start`, without a position: serde reads such values twice,
+/// and only sees mistakes in the JSON itself the first time.
+@cold
+pub fn Reader.fail_whole(mut r: Reader, src: [u8], start: u64, depth: u64, move b: Bad) -> Bad {
+    r.at = start
+    r.depth = depth
+    r.no_variant(src, b.why)
+}
+
+/// Goes back to where the reader was, to read a value again.
+pub fn Reader.go_back(mut r: Reader, at: u64, depth: u64) {
+    r.at = at
+    r.depth = depth
+    r.is_fresh = false
 }
 
 /// Sets whether unknown fields are checked too, and returns whether they were.
@@ -258,32 +308,47 @@ impl<T: Read> Read for Vec<T> {
     fn read_list(mut r: Reader, src: [u8]) -> Vec<Vec<T>> fails { Bad } { read_items(mut r, src)? }
 }
 
-/// An object whose keys are names chosen by the user, in the order they were written.
+/// An object whose keys are names chosen by the user, sorted by name.
 @derive(Eq, Show)
 pub struct Named<T> { pub items: Vec<(str, T)> }
 
 pub fn Named.none<T>() -> Named<T> { Named { items: [] } }
 
-/// The value called `name`.
-pub fn Named.get<T>(n: Named<T>, name: str) -> Option<view T> from { n } {
-    for i in 0..n.items.len() { if n.items[i].0 == name { return .Some(n.items[i].1) } }
-    .None
+/// Where `name` is, or where it would have to be.
+priv fn name_place<T>(n: Named<T>, name: str) -> (u64, bool) {
+    let (from, to) = (0u64, n.items.len())
+    while from < to {
+        let mid = from + (to - from) / 2
+        if n.items[mid].0 == name { return (mid, true) }
+        if n.items[mid].0 < name { from = mid + 1 } else { to = mid }
+    }
+    (from, false)
 }
 
-pub fn Named.has<T>(n: Named<T>, name: str) -> bool {
-    for i in 0..n.items.len() { if n.items[i].0 == name { return true } }
-    false
+/// The value called `name`.
+pub fn Named.get<T>(n: Named<T>, name: str) -> Option<view T> from { n } {
+    let (at, is_there) = name_place(n, name)
+    if is_there { .Some(n.items[at].1) } else { .None }
 }
+
+pub fn Named.has<T>(n: Named<T>, name: str) -> bool { name_place(n, name).1 }
 
 /// Sets the value called `name`, replacing the one it has.
 pub fn Named.set<T>(mut n: Named<T>, name: str, move x: T) {
-    for i in 0..n.items.len() {
-        if n.items[i].0 == name {
-            n.items[i].1 = x
-            return
-        }
-    }
+    let (at, is_there) = name_place(n, name)
+    if is_there { n.items[at].1 = x; return }
     n.items.push((name.clone(), x))
+    let i = n.items.len() - 1
+    while i > at { n.items.swap(i, i - 1); i = i - 1 }
+}
+
+/// Takes the value called `name` out.
+pub fn Named.take<T>(mut n: Named<T>, name: str) -> Option<T> {
+    let (at, is_there) = name_place(n, name)
+    if !is_there { return .None }
+    for i in at..n.items.len() - 1 { n.items.swap(i, i + 1) }
+    let (_, x) = n.items.pop() catch { _ => return .None }
+    .Some(x)
 }
 
 impl<T: Read> Read for Named<T> {

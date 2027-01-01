@@ -80,6 +80,16 @@ def id_text() -> str:
     return random.choice([text, text, text.upper(), "{" + text + "}", "urn:uuid:" + text, "+" + text, "0" + text, "{" + text, text + "-"])
 
 
+def spans() -> str:
+    """An object with lists of values that are sometimes refused after they were read."""
+    space = lambda: random.choice(["", "", "", " ", "\n"])
+    span = lambda: f'{{"a":{random.randrange(4)}{space()},{space()}"b":{random.choice(["1", "2", "3", "null", VALUES[random.randrange(12)]])}}}'
+    many = lambda f: space() + "[" + ",".join(space() + f() + space() for _ in range(random.randrange(4))) + "]" + space()
+    pairs = [f'"names":{many(span)}', f'"small":{many(lambda: many(span))}', f'"either":{span()}']
+    random.shuffle(pairs)
+    return "{" + ",".join(pairs[: random.choice([1, 2, 3, 3])]) + "}"
+
+
 def random_question() -> tuple[str, str]:
     roll = random.random()
     if roll > 0.9:
@@ -92,6 +102,8 @@ def random_question() -> tuple[str, str]:
         return "Bits32", f"{random.getrandbits(32):x}"
     if roll < 0.22:
         return "Quote", "".join(random.choice(["a", "é", '"', "'", "\\", "\n", "\t", "\r", "\0", "\x01", "\x1f", "\x7f", "/"]) for _ in range(6))
+    if roll < 0.35:
+        return "Spans", spans() if roll < 0.28 else damaged(spans())
     kind = random.choice(["Big", "Strict", "Either", "Flat", "Any"])
     return kind, damaged(thing() if kind != "Either" and random.random() < 0.9 else value())
 
@@ -136,7 +148,7 @@ def main() -> None:
     wrong = [(q, a, b) for q, a, b in zip(questions, mine, theirs) if a != b and not is_expected(*q, a, b)]
     # Of several mistakes in an object with a flattened struct, serde finds others first.
     wrong = [(q, a, b) for q, a, b in wrong if q in fixed or q[0] != "Flat" or a.startswith("ok") or b.startswith("ok")]
-    for (kind, text), a, b in wrong[:25]:
+    for (kind, text), a, b in wrong[:8]:
         print(f"{kind} {text!r}\n   blooddb {a}\n   serde  {b}")
     accepted = sum(b.startswith("ok") for b in theirs)
     print(f"{len(questions)} texts, {accepted} of them accepted: {len(wrong)} differences")

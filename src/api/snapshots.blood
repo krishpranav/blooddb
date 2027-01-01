@@ -1,0 +1,63 @@
+/// Snapshots: copies of collections in a file.
+namespace blooddb.api
+
+/// Defines source of truth for snapshot recovery:
+///
+/// `NoSync` means - restore snapshot without *any* additional synchronization.
+/// `Snapshot` means - prefer snapshot data over the current state.
+/// `Replica` means - prefer existing data over the snapshot.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum SnapshotPriority {
+    NoSync,
+    Snapshot,
+    Replica,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct SnapshotRecover {
+    /// Examples:
+    /// - URL `http://localhost:8080/collections/my_collection/snapshots/my_snapshot`
+    /// - Local path `file:///qdrant/snapshots/test_collection-2022-08-04-10-49-10.snapshot`
+    pub location: Url,
+    /// Defines which data should be used as a source of truth if there are other replicas in the
+    /// cluster.
+    /// If set to `Snapshot`, the snapshot will be used as a source of truth, and the current state
+    /// will be overwritten.
+    /// If set to `Replica`, the current state will be used as a source of truth, and after recovery
+    /// it will be synchronized from other replicas.
+    pub priority: Option<SnapshotPriority>,
+    /// Optional SHA256 checksum to verify snapshot integrity before recovery.
+    pub checksum: Option<str>,
+    /// Optional API key used when fetching the snapshot from a remote URL.
+    pub api_key: Option<str>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum ShardSnapshotLocation {
+    Url(Url),
+    Path(str),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct ShardSnapshotRecover {
+    pub location: ShardSnapshotLocation,
+    pub priority: Option<SnapshotPriority>,
+    /// Optional SHA256 checksum to verify snapshot integrity before recovery.
+    pub checksum: Option<str>,
+    /// Optional API key used when fetching the snapshot from a remote URL.
+    pub api_key: Option<str>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct SnapshotDescription {
+    pub name: str,
+    pub creation_time: Option<str>,
+    @blooddb.json.Read(is: "u64")
+    pub size: u64,
+    @blooddb.json.Read(omit: true)
+    pub checksum: Option<str>,
+}

@@ -1,0 +1,37 @@
+/// Reading the points of an upsert, which come in a list or in columns.
+namespace blooddb.api
+
+/// A field that can be missing, but unlike an `Option` not `null`.
+priv struct Given<T> { it: Option<T> }
+
+impl<T: blooddb.json.Read> blooddb.json.Read for Given<T> {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Given<T> fails { blooddb.json.Bad } { Given { it: .Some(blooddb.json.Read.read<T>(mut r, src)?) } }
+    fn absent() -> Option<Given<T>> { .Some(Given { it: .None }) }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Given<T>> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+/// Both forms at once, to read them in one go.
+@derive(blooddb.json.Read)
+priv struct Inserts {
+    batch: Given<Batch>,
+    points: Given<Vec<PointStruct>>,
+    shard_key: Option<ShardKeySelector>,
+    update_filter: Option<Filter>,
+    update_mode: Option<UpdateMode>,
+}
+
+const NOT_AN_INSERT: str = "Invalid PointInsertOperations format"
+
+impl blooddb.json.Read for PointInsertOperations {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> PointInsertOperations fails { blooddb.json.Bad } {
+        if !(r.kind(src)? is .Object) { fail r.no_variant(src, NOT_AN_INSERT) }
+        let (start, depth) = (r.at, r.level())
+        let all = try { blooddb.json.Read.read<Inserts>(mut r, src)? } catch { e => fail r.fail_whole(src, start, depth, move e) }
+        let Inserts { batch, points, shard_key, update_filter, update_mode } = all
+        if move batch.it is .Some(batch) { return .PointsBatch(PointsBatch { batch, shard_key, update_filter, update_mode }) }
+        if move points.it is .Some(points) { return .PointsList(PointsList { points, shard_key, update_filter, update_mode }) }
+        fail blooddb.json.bad_value(NOT_AN_INSERT)
+    }
+    fn absent() -> Option<PointInsertOperations> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<PointInsertOperations> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}

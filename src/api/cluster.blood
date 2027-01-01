@@ -1,0 +1,468 @@
+/// Shards, peers and moving data between them.
+namespace blooddb.api
+
+/// State of the single shard within a replica set.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub enum ReplicaState {
+    Active,
+    Dead,
+    Partial,
+    Initializing,
+    Listener,
+    PartialSnapshot,
+    Recovery,
+    Resharding,
+    ReshardingScaleDown,
+    ActiveRead,
+    ManualRecovery,
+}
+
+/// Methods for transferring a shard from one node to another.
+///
+/// - `stream_records` - Stream all shard records in batches until the whole shard is transferred.
+///
+/// - `snapshot` - Snapshot the shard, transfer and restore it on the receiver.
+///
+/// - `wal_delta` - Attempt to transfer shard difference by WAL delta.
+///
+/// - `resharding_stream_records` - Shard transfer for resharding: stream all records in batches
+/// until all points are transferred.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum ShardTransferMethod {
+    StreamRecords,
+    Snapshot,
+    WalDelta,
+    ReshardingStreamRecords,
+}
+
+/// Resharding direction, scale up or down in number of shards
+///
+/// - `up` - Scale up, add a new shard
+///
+/// - `down` - Scale down, remove a shard
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum ReshardingDirection {
+    Up,
+    Down,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct LocalShardInfo {
+    /// Local shard id
+    pub shard_id: u32,
+    /// User-defined sharding key
+    @blooddb.json.Read(omit: true)
+    pub shard_key: Option<ShardKey>,
+    /// Number of points in the shard
+    pub points_count: u64,
+    /// Is replica active
+    pub state: ReplicaState,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct RemoteShardInfo {
+    /// Remote shard id
+    pub shard_id: u32,
+    /// User-defined sharding key
+    @blooddb.json.Read(omit: true)
+    pub shard_key: Option<ShardKey>,
+    /// Remote peer id
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: u64,
+    /// Is replica active
+    pub state: ReplicaState,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ShardTransferInfo {
+    pub shard_id: u32,
+    /// Target shard ID if different than source shard ID
+    ///
+    /// Used exclusively with `ReshardingStreamRecords` transfer method.
+    @blooddb.json.Read(omit: true)
+    pub to_shard_id: Option<u32>,
+    /// Source peer id
+    @blooddb.json.Read(is: "u64")
+    pub from: u64,
+    /// Destination peer id
+    @blooddb.json.Read(is: "u64")
+    pub to: u64,
+    /// If `true` transfer is a synchronization of a replicas
+    /// If `false` transfer is a moving of a shard from one peer to another
+    pub sync: bool,
+    @blooddb.json.Read(omit: true)
+    pub method: Option<ShardTransferMethod>,
+    /// A human-readable report of the transfer progress. Available only on the source peer, and
+    /// on the target peer during snapshot recovery.
+    @blooddb.json.Read(omit: true)
+    pub comment: Option<str>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ReshardingInfo {
+    pub uuid: str,
+    pub direction: ReshardingDirection,
+    pub shard_id: u32,
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: u64,
+    pub shard_key: Option<ShardKey>,
+}
+
+/// Current clustering distribution for the collection
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionClusterInfo {
+    /// ID of this peer
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: u64,
+    /// Total number of shards
+    pub shard_count: u64,
+    /// Local shards
+    pub local_shards: Vec<LocalShardInfo>,
+    /// Remote shards
+    pub remote_shards: Vec<RemoteShardInfo>,
+    /// Shard transfers
+    pub shard_transfers: Vec<ShardTransferInfo>,
+    /// Resharding operations
+    @blooddb.json.Read(omit: true)
+    pub resharding_operations: Option<Vec<ReshardingInfo>>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ShardKeyDescription {
+    pub key: ShardKey,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ShardKeysResponse {
+    /// The existing shard keys. Only available when sharding method is `custom`
+    @blooddb.json.Read(omit: true)
+    pub shard_keys: Option<Vec<ShardKeyDescription>>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CreateShardingKey {
+    pub shard_key: ShardKey,
+    /// How many shards to create for this key
+    /// If not specified, will use the default value from config
+    @blooddb.json.Read(alias: "shard_number", is: "a nonzero u32")
+    pub shards_number: Option<u32>,
+    /// How many replicas to create for each shard
+    /// If not specified, will use the default value from config
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub replication_factor: Option<u32>,
+    /// Placement of shards for this key
+    /// List of peer ids, that can be used to place shards for this key
+    /// If not specified, will be randomly placed among all peers
+    @blooddb.json.Read(is: "u64")
+    pub placement: Option<Vec<u64>>,
+    /// Initial state of the shards for this key
+    /// If not specified, will be `Initializing` first and then `Active`
+    /// Warning: do not change this unless you know what you are doing
+    pub initial_state: Option<ReplicaState>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CreateShardingKeyOperation {
+    @blooddb.json.Read(unchecked: true)
+    pub create_sharding_key: CreateShardingKey,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DropShardingKey {
+    pub shard_key: ShardKey,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DropShardingKeyOperation {
+    @blooddb.json.Read(unchecked: true)
+    pub drop_sharding_key: DropShardingKey,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct MoveShard {
+    pub shard_id: u32,
+    @blooddb.json.Read(omit: true)
+    pub to_shard_id: Option<u32>,
+    @blooddb.json.Read(is: "u64")
+    pub to_peer_id: u64,
+    @blooddb.json.Read(is: "u64")
+    pub from_peer_id: u64,
+    /// Method for transferring the shard from one node to another
+    pub method: Option<ShardTransferMethod>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct MoveShardOperation {
+    pub move_shard: MoveShard,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct ReplicateShard {
+    pub shard_id: u32,
+    @blooddb.json.Read(omit: true)
+    pub to_shard_id: Option<u32>,
+    @blooddb.json.Read(is: "u64")
+    pub to_peer_id: u64,
+    @blooddb.json.Read(is: "u64")
+    pub from_peer_id: u64,
+    /// Method for transferring the shard from one node to another
+    pub method: Option<ShardTransferMethod>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ReplicateShardOperation {
+    pub replicate_shard: ReplicateShard,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct AbortShardTransfer {
+    pub shard_id: u32,
+    @blooddb.json.Read(omit: true)
+    pub to_shard_id: Option<u32>,
+    @blooddb.json.Read(is: "u64")
+    pub to_peer_id: u64,
+    @blooddb.json.Read(is: "u64")
+    pub from_peer_id: u64,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct AbortTransferOperation {
+    pub abort_transfer: AbortShardTransfer,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Replica {
+    pub shard_id: u32,
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: u64,
+    /// Drop the replica only if at least this many *other* replicas of the shard are active
+    /// when the request is received. If fewer are active, the request is refused.
+    /// If not set, the replica is dropped unconditionally.
+    @blooddb.json.Read(omit: true)
+    pub min_active: Option<u32>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DropReplicaOperation {
+    pub drop_replica: Replica,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct RestartTransfer {
+    pub shard_id: u32,
+    @blooddb.json.Read(omit: true)
+    pub to_shard_id: Option<u32>,
+    @blooddb.json.Read(is: "u64")
+    pub from_peer_id: u64,
+    @blooddb.json.Read(is: "u64")
+    pub to_peer_id: u64,
+    pub method: ShardTransferMethod,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct RestartTransferOperation {
+    pub restart_transfer: RestartTransfer,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct StartResharding {
+    /// Unique identifier of this resharding operation, random if not specified.
+    pub uuid: Option<str>,
+    /// Whether to add a shard (`up`) or remove the last shard (`down`).
+    pub direction: ReshardingDirection,
+    /// Peer to create the new shard on, or to migrate points away from when scaling down.
+    /// If not specified, the least loaded peer is picked when scaling up, a peer holding the
+    /// removed shard when scaling down.
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: Option<u64>,
+    /// Custom shard key to reshard, must already exist.
+    /// If not specified, shards without a shard key are resharded.
+    pub shard_key: Option<ShardKey>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct StartReshardingOperation {
+    pub start_resharding: StartResharding,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct FinishMigratingPoints {
+    pub shard_id: Option<u32>,
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct FinishMigratingPointsOperation {
+    pub finish_migrating_points: FinishMigratingPoints,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CommitReadHashRing {
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CommitReadHashRingOperation {
+    pub commit_read_hash_ring: CommitReadHashRing,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CommitWriteHashRing {
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct CommitWriteHashRingOperation {
+    pub commit_write_hash_ring: CommitWriteHashRing,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct FinishResharding {
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct FinishReshardingOperation {
+    pub finish_resharding: FinishResharding,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct AbortResharding {
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct AbortReshardingOperation {
+    pub abort_resharding: AbortResharding,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct ReplicatePoints {
+    @blooddb.json.Read(unchecked: true)
+    pub filter: Option<Filter>,
+    pub from_shard_key: ShardKey,
+    pub to_shard_key: ShardKey,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ReplicatePointsOperation {
+    pub replicate_points: ReplicatePoints,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum ClusterOperations {
+    /// Move shard to a different peer
+    MoveShard(MoveShardOperation),
+    /// Replicate shard to a different peer
+    ReplicateShard(ReplicateShardOperation),
+    /// Abort currently running shard moving operation
+    AbortTransfer(AbortTransferOperation),
+    /// Drop replica of a shard from a peer
+    DropReplica(DropReplicaOperation),
+    /// Create a custom shard partition for a given key
+    CreateShardingKey(CreateShardingKeyOperation),
+    /// Drop a custom shard partition for a given key
+    DropShardingKey(DropShardingKeyOperation),
+    /// Restart transfer
+    RestartTransfer(RestartTransferOperation),
+    /// Start resharding
+    StartResharding(StartReshardingOperation),
+    /// Finish migrating points on specified shard, mark shard as `Active`
+    FinishMigratingPoints(FinishMigratingPointsOperation),
+    /// Commit read hashring
+    CommitReadHashRing(CommitReadHashRingOperation),
+    /// Commit write hashring
+    CommitWriteHashRing(CommitWriteHashRingOperation),
+    /// Finish resharding
+    FinishResharding(FinishReshardingOperation),
+    /// Abort resharding
+    AbortResharding(AbortReshardingOperation),
+    /// Trigger replication of points between two shards
+    ReplicatePoints(ReplicatePointsOperation),
+}
+
+/// Information of a peer in the cluster
+@derive(blooddb.json.Write, Eq, Show)
+pub struct PeerInfo {
+    pub uri: str,
+}
+
+/// Role of the peer in the consensus
+@derive(blooddb.json.Write, Eq, Show)
+pub enum StateRole {
+    Follower,
+    Candidate,
+    Leader,
+    PreCandidate,
+}
+
+/// Summary information about the current raft state
+@derive(blooddb.json.Write, Eq, Show)
+pub struct RaftInfo {
+    /// Raft divides time into terms of arbitrary length, each beginning with an election.
+    /// If a candidate wins the election, it remains the leader for the rest of the term.
+    /// The term number increases monotonically.
+    /// Each server stores the current term number which is also exchanged in every communication.
+    @blooddb.json.Read(is: "u64")
+    pub term: u64,
+    /// The index of the latest committed (finalized) operation that this peer is aware of.
+    @blooddb.json.Read(is: "u64")
+    pub commit: u64,
+    /// Number of consensus operations pending to be applied on this peer
+    pub pending_operations: u64,
+    /// Leader of the current term
+    @blooddb.json.Read(is: "u64")
+    pub leader: Option<u64>,
+    /// Role of this peer in the current term
+    pub role: Option<StateRole>,
+    /// Is this peer a voter or a learner
+    pub is_voter: bool,
+}
+
+/// Information about current consensus thread status
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(tag: "consensus_thread_status", rename_all: "snake_case")
+pub enum ConsensusThreadStatus {
+    Working { last_update: Moment },
+    Stopped,
+    StoppedWithErr { err: str },
+}
+
+/// Message send failures for a particular peer
+@derive(blooddb.json.Write, Eq, Show)
+pub struct MessageSendErrors {
+    pub count: u64,
+    pub latest_error: Option<str>,
+    /// Timestamp of the latest error
+    pub latest_error_timestamp: Option<Moment>,
+}
+
+/// Description of enabled cluster
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ClusterInfo {
+    /// ID of this peer
+    @blooddb.json.Read(is: "u64")
+    pub peer_id: u64,
+    /// Peers composition of the cluster with main information
+    pub peers: blooddb.json.Named<PeerInfo>,
+    /// Status of the Raft consensus
+    pub raft_info: RaftInfo,
+    /// Status of the thread that executes raft consensus
+    pub consensus_thread_status: ConsensusThreadStatus,
+    /// Consequent failures of message send operations in consensus by peer address.
+    /// On the first success to send to that peer - entry is removed from this hashmap.
+    pub message_send_failures: blooddb.json.Named<MessageSendErrors>,
+}
+
+/// Information about current cluster status and structure
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(tag: "status", rename_all: "snake_case")
+pub enum ClusterStatus {
+    Disabled,
+    Enabled(ClusterInfo),
+}

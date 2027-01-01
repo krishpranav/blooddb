@@ -171,3 +171,13 @@ Big {"names":[],"small":{"size":1,"shade":{"blue":null
 Big {"names":[],"small":{"size":1,"shade":{"blue":null,"a":1}}}
 Big {"names":[],"small":{"size":1,"shade":{"pink":null}}}
 Big {"names":[],"small":{"size":1,"shade":
+Span {"a":2,"b":1}
+Span {"a":1}
+Span  {"a":2,"b":1} 
+Spans {"names":[{"a":2,"b":1}]}
+Spans {"names":[{"a":2,"b":1} , {"a":1}]}
+Spans {"names":[{"a":2,"b":1} ,]}
+Spans {"names":[{"a":2,"b":1} x]}
+Spans {"names":[{"a":2,"b":1}
+Spans {"names":[],"either":{"a":2,"b":1},"small":[]}
+Spans {"names":[],"small":[[{"a":1}],[{"a":2,"b":1}],[]]}

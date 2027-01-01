@@ -1,0 +1,337 @@
+/// Filters: which points a request is about.
+namespace blooddb.api
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum ValueVariants {
+    String(str),
+    Integer(i64),
+    Bool(bool),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum AnyVariants {
+    Strings(Vec<str>),
+    Integers(Vec<i64>),
+}
+
+/// Exact match of the given value
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchValue {
+    pub value: ValueVariants,
+}
+
+/// Full-text match of the strings.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchText {
+    pub text: str,
+}
+
+/// Full-text match of at least one token of the string.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchTextAny {
+    pub text_any: str,
+}
+
+/// Full-text phrase match of the string.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchPhrase {
+    pub phrase: str,
+}
+
+/// Match keyword values that start with the given string.
+///
+/// Byte-wise (hence, for valid UTF-8, character-wise) and case-sensitive,
+/// consistent with exact keyword matching. Served efficiently by a keyword
+/// index created with the `prefix` option.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchPrefix {
+    pub prefix: str,
+}
+
+/// Match keyword values that contain the given string.
+///
+/// Byte-wise (hence, for valid UTF-8, character-wise) and case-sensitive,
+/// consistent with exact keyword and prefix matching. Served by a keyword
+/// index with the `prefix` option, through a scan of its key dictionary;
+/// without one, falls back to reading the payload.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchSubstring {
+    pub substring: str,
+}
+
+/// Exact match on any of the given values
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchAny {
+    pub any: AnyVariants,
+}
+
+/// Should have at least one value not matching the any given values
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MatchExcept {
+    pub except: AnyVariants,
+}
+
+/// Match filter request
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true, called: "MatchInterface")
+pub enum Match {
+    Value(MatchValue),
+    Text(MatchText),
+    TextAny(MatchTextAny),
+    Phrase(MatchPhrase),
+    Prefix(MatchPrefix),
+    Substring(MatchSubstring),
+    Any(MatchAny),
+    Except(MatchExcept),
+}
+
+/// A range of numbers. What is nothing isn't a limit.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(called: "Range")
+pub struct NumberRange {
+    /// point.key < range.lt
+    pub lt: Option<f64>,
+    /// point.key > range.gt
+    pub gt: Option<f64>,
+    /// point.key >= range.gte
+    pub gte: Option<f64>,
+    /// point.key <= range.lte
+    pub lte: Option<f64>,
+}
+
+/// A range of dates. What is nothing isn't a limit.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(called: "Range")
+pub struct DateRange {
+    /// point.key < range.lt
+    pub lt: Option<Moment>,
+    /// point.key > range.gt
+    pub gt: Option<Moment>,
+    /// point.key >= range.gte
+    pub gte: Option<Moment>,
+    /// point.key <= range.lte
+    pub lte: Option<Moment>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum RangeInterface {
+    Float(NumberRange),
+    DateTime(DateRange),
+}
+
+/// Values count filter request
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct ValuesCount {
+    /// point.key.length() < values_count.lt
+    pub lt: Option<u64>,
+    /// point.key.length() > values_count.gt
+    pub gt: Option<u64>,
+    /// point.key.length() >= values_count.gte
+    pub gte: Option<u64>,
+    /// point.key.length() <= values_count.lte
+    pub lte: Option<u64>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(sound: true, called: "GeoPointShadow")
+pub struct GeoPoint {
+    pub lon: f64,
+    pub lat: f64,
+}
+
+/// Geo filter request
+///
+/// Matches coordinates inside the rectangle, described by coordinates of lop-left and bottom-right
+/// edges
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct GeoBoundingBox {
+    /// Coordinates of the top left point of the area rectangle
+    pub top_left: GeoPoint,
+    /// Coordinates of the bottom right point of the area rectangle
+    pub bottom_right: GeoPoint,
+}
+
+/// Geo filter request
+///
+/// Matches coordinates inside the circle of `radius` and center with coordinates `center`
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct GeoRadius {
+    /// Coordinates of the top left point of the area rectangle
+    pub center: GeoPoint,
+    /// Radius of the area in meters
+    pub radius: f64,
+}
+
+/// Ordered sequence of GeoPoints representing the line
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct GeoLineString {
+    pub points: Vec<GeoPoint>,
+}
+
+/// Geo filter request
+///
+/// Matches coordinates inside the polygon, defined by `exterior` and `interiors`
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(sound: true, called: "GeoPolygonShadow")
+pub struct GeoPolygon {
+    /// The exterior line bounds the surface
+    /// must consist of a minimum of 4 points, and the first and last points
+    /// must be the same.
+    pub exterior: GeoLineString,
+    /// Interior lines (if present) bound holes within the surface
+    /// each GeoLineString must consist of a minimum of 4 points, and the first
+    /// and last points must be the same.
+    pub interiors: Option<Vec<GeoLineString>>,
+}
+
+/// All possible payload filtering conditions
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct FieldCondition {
+    /// Payload key
+    pub key: Path,
+    /// Check if point has field with a given value
+    @blooddb.json.Read(omit: true)
+    pub r#match: Option<Match>,
+    /// Check if points value lies in a given range
+    @blooddb.json.Read(omit: true)
+    pub range: Option<RangeInterface>,
+    /// Check if points geolocation lies in a given area
+    @blooddb.json.Read(omit: true)
+    pub geo_bounding_box: Option<GeoBoundingBox>,
+    /// Check if geo point is within a given radius
+    @blooddb.json.Read(omit: true)
+    pub geo_radius: Option<GeoRadius>,
+    /// Check if geo point is within a given polygon
+    @blooddb.json.Read(omit: true)
+    pub geo_polygon: Option<GeoPolygon>,
+    /// Check number of values of the field
+    @blooddb.json.Read(omit: true)
+    pub values_count: Option<ValuesCount>,
+    /// Check that the field is empty, alternative syntax for `is_empty: "field_name"`
+    @blooddb.json.Read(omit: true)
+    pub is_empty: Option<bool>,
+    /// Check that the field is null, alternative syntax for `is_null: "field_name"`
+    @blooddb.json.Read(omit: true)
+    pub is_null: Option<bool>,
+}
+
+/// Payload field
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct PayloadField {
+    /// Payload field name
+    pub key: Path,
+}
+
+/// Select points with empty payload for a specified field
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct IsEmptyCondition {
+    pub is_empty: PayloadField,
+}
+
+/// Select points with null payload for a specified field
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct IsNullCondition {
+    pub is_null: PayloadField,
+}
+
+/// ID-based filtering condition
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct HasIdCondition {
+    pub has_id: Vec<PointId>,
+}
+
+/// Filter points which have specific vector assigned
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct HasVectorCondition {
+    pub has_vector: str,
+}
+
+/// One of `total` disjoint deterministic slices of the id space.
+///
+/// A point belongs to the slice iff `hash(id) % total == index`, where `hash`
+/// is SipHash-2-4 with a zero key over the canonical id bytes: 8 little-endian
+/// bytes for numeric ids, the 16 RFC 4122 bytes for UUIDs. For a fixed
+/// `total`, slices `0..total` are disjoint and together cover all points;
+/// membership is uniform regardless of the id scheme and stable across
+/// queries, segments, platforms and Qdrant versions.
+///
+/// Slices with different `total` values are correlated (same hash, no salt):
+/// e.g. slice `0` of `total: 4` is a strict subset of slice `0` of `total: 2`.
+/// This keeps a smaller sample contained in a larger one.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct Slice {
+    /// Total number of disjoint slices the id space is split into
+    @blooddb.json.Read(is: "a nonzero u32")
+    pub total: u32,
+    /// Which slice to select, must be in `0..total`
+    pub index: u32,
+}
+
+/// Select points that fall into one of `total` disjoint deterministic slices
+/// of the id space, for parallel scans and reproducible sampling.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct SliceCondition {
+    pub slice: Slice,
+}
+
+/// Select points with payload for a specified nested field
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Nested {
+    pub key: Path,
+    pub filter: Filter,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct NestedCondition {
+    pub nested: Nested,
+}
+
+@derive(blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected some form of condition, which can be a field condition (like {\"key\": ..., \"match\": ... }), or some other mentioned in the documentation: https://qdrant.tech/documentation/concepts/filtering/#filtering-conditions")
+pub enum Condition {
+    /// Check if field satisfies provided condition
+    Field(FieldCondition),
+    /// Check if payload field is empty: equals to empty array, or does not exists
+    IsEmpty(IsEmptyCondition),
+    /// Check if payload field equals `NULL`
+    IsNull(IsNullCondition),
+    /// Check if points id is in a given set
+    HasId(HasIdCondition),
+    /// Check if point has vector assigned
+    HasVector(HasVectorCondition),
+    /// Check if point id falls into a deterministic slice of the id space
+    Slice(SliceCondition),
+    /// Nested filters
+    Nested(NestedCondition),
+    /// Nested filter
+    Filter(Filter),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct MinShould {
+    pub conditions: Vec<Condition>,
+    @blooddb.json.Read(min: "1", why: "min_count must be greater than 0")
+    pub min_count: u64,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(strict: true)
+pub struct Filter {
+    /// At least one of those conditions should match
+    @blooddb.json.Read(omit: true, one_or_many: true)
+    pub should: Option<Vec<Condition>>,
+    /// At least minimum amount of given conditions should match
+    @blooddb.json.Read(omit: true)
+    pub min_should: Option<MinShould>,
+    /// All conditions must match
+    @blooddb.json.Read(omit: true, one_or_many: true)
+    pub must: Option<Vec<Condition>>,
+    /// All conditions must NOT match
+    @blooddb.json.Read(omit: true, one_or_many: true)
+    pub must_not: Option<Vec<Condition>>,
+}

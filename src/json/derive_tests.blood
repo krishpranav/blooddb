@@ -91,7 +91,7 @@ test "any default can be used" {
     let empty = parse<Defaults>("{}")?
     assert to_text(empty) == r#"{"list":[7],"names":{},"shade":"blue","maybe":3}"#
     assert empty.hidden == 9
-    let full = r#"{"list":[],"names":{"b":1,"a":2},"shade":"dark_red","maybe":null}"#
+    let full = r#"{"list":[],"names":{"a":2,"b":1},"shade":"dark_red","maybe":null}"#
     let got = parse<Defaults>(full)?
     assert to_text(got) == full
 }
@@ -116,4 +116,39 @@ test "numbers are called what Rust calls them" {
 test "a variant's name and value can be written as two fields" {
     assert to_text(Paired.WithNumber(5)) == r#"{"type":"with_number","options":5}"#
     assert to_text(Paired.Plain) == r#"{"type":"plain"}"#
+}
+
+@derive(Read, Show)
+@Read(sound: true, called: "SpanText")
+struct Span { from: u64, to: u64 }
+
+impl Sound for Span {
+    fn trouble(x: Span) -> Option<str> { if x.from > x.to { .Some("${x.from} is after ${x.to}") } else { .None } }
+}
+
+test "a value whose fields contradict each other is refused" {
+    let text = r#"[{"from":1,"to":2},{"from":5,"to":3}]"#
+    let why = match try parse<Vec<Span>>(text) { .Ok(_) => "", .Err(b) => b.describe(text) }
+    assert why == "5 is after 3 at line 1 column 37"
+    let first = r#"[{"from":5,"to":3}, {"from":1,"to":2}]"#
+    assert (match try parse<Vec<Span>>(first) { .Ok(_) => "", .Err(b) => b.describe(first) }) == "5 is after 3 at line 1 column 20"
+    assert parse<Vec<Span>>(r#"[{"from":1,"to":2}]"#)?.len() == 1
+}
+
+test "names are kept in order" {
+    let n = Named.none<u64>()
+    for name in ["m", "a", "z", "c", "a", "y"] { n.set(name, name.len() + n.items.len()) }
+    assert to_text(n).starts_with(r#"{"a":"#) && std.text.join([name.clone() for (name, _) in n.items], "") == "acmyz"
+    assert n.get("a") is .Some(5)
+    assert n.take("c") is .Some(4)
+    assert !n.has("c") && n.has("y") && n.take("c") is .None
+    assert std.text.join([name.clone() for (name, _) in n.items], "") == "amyz"
+}
+
+@derive(Read, Write, Show)
+@Read(rename_all: "snake_case")
+enum Sizes { Bits1_5, Float32, XHigh, OneAndHalfBits, ABTest }
+
+test "names of variants are changed as serde does it" {
+    assert to_text([Sizes.Bits1_5, .Float32, .XHigh, .OneAndHalfBits, .ABTest].to_vec()) == r#"["bits1_5","float32","x_high","one_and_half_bits","a_b_test"]"#
 }

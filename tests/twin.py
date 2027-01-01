@@ -1,0 +1,102 @@
+"""Ask Qdrant and BloodDB the same questions and compare the answers.
+
+    python3 tests/twin.py record wrong_requests   # ask Qdrant, and keep its answers
+    python3 tests/twin.py check wrong_requests    # ask BloodDB, and compare
+    python3 tests/twin.py show wrong_requests     # print the kept answers
+
+Each file in tests/twin has a list REQUESTS of (method, path, body). They are sent in this order. A
+body that is text is sent as it is, anything else as JSON. The answers of Qdrant are in
+tests/twin/answers. What can't be the same is left out: the time taken, and `usage`.
+"""
+
+import http.client
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+from conformance import HTTP_PORT, ROOT, start
+
+FOLDER = Path(__file__).parent / "twin"
+# The asked server keeps its files here. Answers name it SERVER, because it is elsewhere on every computer.
+SERVER_FOLDER = ROOT / ".data" / "twin" / "server"
+
+
+def questions(name):
+    spec = importlib.util.spec_from_file_location(name, FOLDER / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.REQUESTS
+
+
+def same_text(text):
+    """An error message in one form: Rust lists several problems in a random order."""
+    start, _, rest = text.partition(": [")
+    if not text.startswith("Validation error in") or not rest.endswith("]"):
+        return text
+    problems = [re.sub(r"\[\{(.+)\}\]$", lambda m: "[{" + ", ".join(sorted(m[1].split(", "))) + "}]", p) for p in rest[:-1].split("; ")]
+    return f"{start}: [{'; '.join(sorted(problems))}]"
+
+
+def without_noise(answer):
+    """What can be compared: all but the time taken and the usage."""
+    if not isinstance(answer, dict):
+        return answer
+    kept = {key: value for key, value in answer.items() if key not in ("time", "usage")}
+    status = kept.get("status")
+    if isinstance(status, dict) and isinstance(status.get("error"), str):
+        kept["status"] = {**status, "error": same_text(status["error"])}
+    return kept
+
+
+def ask(connection, method, path, body):
+    data = body if body is None or isinstance(body, str) else json.dumps(body)
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    connection.request(method, path, data.encode() if data is not None else None, headers)
+    answer = connection.getresponse()
+    text = answer.read().decode(errors="replace").replace(str(SERVER_FOLDER), "SERVER")
+    try:
+        content = without_noise(json.loads(text))
+    except ValueError:
+        content = text
+    return {"status": answer.status, "type": answer.getheader("content-type"), "body": content}
+
+
+def ask_all(server, name):
+    process = start(server, SERVER_FOLDER)
+    try:
+        connection = http.client.HTTPConnection("127.0.0.1", HTTP_PORT, timeout=60)
+        return [ask(connection, *question) for question in questions(name)]
+    finally:
+        process.terminate()
+        process.wait(timeout=30)
+
+
+def main():
+    command, name = sys.argv[1], sys.argv[2]
+    kept = FOLDER / "answers" / f"{name}.json"
+    if command == "record":
+        answers = ask_all("qdrant", name)
+        kept.write_text("[\n" + ",\n".join(json.dumps(a, ensure_ascii=False) for a in answers) + "\n]\n")
+        print(f"{len(answers)} answers kept in {kept.relative_to(ROOT)}")
+        return
+    wanted = json.loads(kept.read_text())
+    if command == "show":
+        for (method, path, body), answer in zip(questions(name), wanted, strict=True):
+            said = answer["body"]
+            said = said["status"].get("error", said) if isinstance(said, dict) and isinstance(said.get("status"), dict) else said
+            print(f"{method} {path} {body if isinstance(body, str) else json.dumps(body)}\n    {answer['status']} {said if isinstance(said, str) else json.dumps(said)}")
+        return
+    different = 0
+    for question, want, got in zip(questions(name), wanted, ask_all("blooddb", name), strict=True):
+        if want == got:
+            continue
+        different += 1
+        print(f"{question[0]} {question[1]} {json.dumps(question[2])}\n    wanted {json.dumps(want, ensure_ascii=False)}\n    got    {json.dumps(got, ensure_ascii=False)}")
+    print(f"{len(wanted)} questions, {different} different answers")
+    raise SystemExit(1 if different else 0)
+
+
+if __name__ == "__main__":
+    main()

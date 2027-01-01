@@ -1,0 +1,144 @@
+/// The checks of configurations and of cluster operations.
+namespace blooddb.api
+
+priv fn check_dense_memory(memory: Option<Memory>, mut found: blooddb.json.Problems) {
+    if memory is .Some(.Pinned) { found.add("memory", "`pinned` memory placement is not supported for dense vector storage") }
+}
+
+priv fn check_sparse_datatype(datatype: Option<Datatype>, mut found: blooddb.json.Problems) {
+    let name = match datatype { .Some(.Turbo4) => "turbo4", .Some(.Turbo8) => "turbo8", .Some(.Turbo16) => "turbo16", _ => return }
+    found.add("datatype", "sparse vectors do not support the `$name` datatype")
+}
+
+impl blooddb.json.CheckMore for VectorParams {
+    fn check_more(x: VectorParams, _is_clean: bool, mut found: blooddb.json.Problems) { check_dense_memory(x.memory, mut found) }
+}
+
+impl blooddb.json.CheckMore for VectorParamsDiff {
+    fn check_more(x: VectorParamsDiff, _is_clean: bool, mut found: blooddb.json.Problems) { check_dense_memory(x.memory, mut found) }
+}
+
+impl blooddb.json.CheckMore for SparseIndexParams {
+    fn check_more(x: SparseIndexParams, _is_clean: bool, mut found: blooddb.json.Problems) { check_sparse_datatype(x.datatype, mut found) }
+}
+
+impl blooddb.json.CheckMore for SparseVectorConfig {
+    fn check_more(x: SparseVectorConfig, _is_clean: bool, mut found: blooddb.json.Problems) { check_sparse_datatype(x.datatype, mut found) }
+}
+
+impl blooddb.json.CheckMore for PayloadStorageParams {
+    fn check_more(x: PayloadStorageParams, _is_clean: bool, mut found: blooddb.json.Problems) {
+        if x.memory is .Some(.Pinned) { found.add("memory", "`pinned` memory placement is not supported for payload storage") }
+    }
+}
+
+impl blooddb.json.Check for VectorsConfig {
+    fn check(x: VectorsConfig, mut found: blooddb.json.Problems) {
+        match x {
+            .Single(params) => blooddb.json.Check.check(params, mut found),
+            .Multi(all) => blooddb.json.check_unnamed(all, mut found),
+        }
+    }
+}
+
+impl blooddb.json.Read for VectorsConfigDiff {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> VectorsConfigDiff fails { blooddb.json.Bad } {
+        VectorsConfigDiff { vectors: blooddb.json.Read.read<blooddb.json.Named<VectorParamsDiff>>(mut r, src)? }
+    }
+    fn absent() -> Option<VectorsConfigDiff> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<VectorsConfigDiff> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for VectorsConfigDiff {
+    fn write_to(x: VectorsConfigDiff, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, x.vectors) }
+    fn is_nothing(_x: VectorsConfigDiff) -> bool { false }
+}
+
+impl blooddb.json.Check for VectorsConfigDiff {
+    fn check(x: VectorsConfigDiff, mut found: blooddb.json.Problems) { blooddb.json.check_unnamed(x.vectors, mut found) }
+}
+
+impl blooddb.json.Read for TextScoring {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> TextScoring fails { blooddb.json.Bad } {
+        if r.is_null(src)? { return TextScoring { params: .None } }
+        if blooddb.json.attempt<bool>(mut r, src) is .Some(is_on) {
+            return TextScoring { params: if is_on { .Some(TextScoringParams { r#type: .Bm25 }) } else { .None } }
+        }
+        let params = blooddb.json.attempt<TextScoringParams>(mut r, src)
+        if params is .None { fail r.no_variant(src, "Expected a boolean, or an object with a type") }
+        TextScoring { params }
+    }
+    fn absent() -> Option<TextScoring> { .Some(TextScoring { params: .None }) }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<TextScoring> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for TextScoring {
+    fn write_to(x: TextScoring, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, x.params) }
+    fn is_nothing(x: TextScoring) -> bool { x.params is .None }
+}
+
+impl blooddb.json.CheckMore for IntegerIndexParams {
+    fn check_more(x: IntegerIndexParams, _is_clean: bool, mut found: blooddb.json.Problems) {
+        if x.lookup is .Some(false) && x.range is .Some(false) { add_code(mut found, "lookup", "the 'lookup' and 'range' capabilities can't be both disabled") }
+    }
+}
+
+impl blooddb.json.CheckMore for TextIndexParams {
+    fn check_more(x: TextIndexParams, _is_clean: bool, mut found: blooddb.json.Problems) {
+        if x.min_token_len is .Some(least) && x.max_token_len is .Some(most) && least > most {
+            add_code(mut found, "min_token_len", "min_token_len can't be greater than max_token_len")
+        }
+    }
+}
+
+/// The checksum of a snapshot: a SHA-256 in hexadecimal digits.
+priv fn check_checksum(checksum: Option<str>, mut found: blooddb.json.Problems) {
+    let text = checksum ?? { return }
+    let bytes: [u8] = text
+    if bytes.len() != 64 {
+        found.add("checksum", "Validation error: invalid_sha256_hash [{\"length\": Number(${bytes.len()}), \"expected_length\": Number(64), \"value\": String(${blooddb.json.in_quotes(text)})}]")
+        return
+    }
+    for i in 0..bytes.len() {
+        if std.enc.hex_nibble(bytes[i]) is .Some(_) { continue }
+        found.add("checksum", "invalid characters, expected 0-9, a-f, A-F")
+        return
+    }
+}
+
+impl blooddb.json.CheckMore for SnapshotRecover {
+    fn check_more(x: SnapshotRecover, _is_clean: bool, mut found: blooddb.json.Problems) { check_checksum(x.checksum, mut found) }
+}
+
+impl blooddb.json.CheckMore for ShardSnapshotRecover {
+    fn check_more(x: ShardSnapshotRecover, _is_clean: bool, mut found: blooddb.json.Problems) { check_checksum(x.checksum, mut found) }
+}
+
+/// A shard can only be transferred within a peer if it gets another number there.
+priv fn check_transfer(from: u64, to: u64, shard: u32, to_shard: Option<u32>, mut found: blooddb.json.Problems) {
+    if from != to { return }
+    if to_shard is .Some(other) && other != shard { return }
+    found.add("to_peer_id", "cannot transfer shard to itself, \"to_peer_id\" must be different than $from in \"from_peer_id\"")
+}
+
+impl blooddb.json.CheckMore for MoveShard {
+    fn check_more(x: MoveShard, _is_clean: bool, mut found: blooddb.json.Problems) { check_transfer(x.from_peer_id, x.to_peer_id, x.shard_id, x.to_shard_id, mut found) }
+}
+
+impl blooddb.json.CheckMore for ReplicateShard {
+    fn check_more(x: ReplicateShard, _is_clean: bool, mut found: blooddb.json.Problems) { check_transfer(x.from_peer_id, x.to_peer_id, x.shard_id, x.to_shard_id, mut found) }
+}
+
+impl blooddb.json.CheckMore for AbortShardTransfer {
+    fn check_more(x: AbortShardTransfer, _is_clean: bool, mut found: blooddb.json.Problems) { check_transfer(x.from_peer_id, x.to_peer_id, x.shard_id, x.to_shard_id, mut found) }
+}
+
+impl blooddb.json.CheckMore for RestartTransfer {
+    fn check_more(x: RestartTransfer, _is_clean: bool, mut found: blooddb.json.Problems) { check_transfer(x.from_peer_id, x.to_peer_id, x.shard_id, x.to_shard_id, mut found) }
+}
+
+impl blooddb.json.CheckMore for ReplicatePoints {
+    fn check_more(x: ReplicatePoints, _is_clean: bool, mut found: blooddb.json.Problems) {
+        if x.from_shard_key == x.to_shard_key { add_code(mut found, "to_shard_key", "must be different from from_shard_key") }
+    }
+}

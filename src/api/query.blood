@@ -1,0 +1,453 @@
+/// The universal query: searches, mixed in any way.
+namespace blooddb.api
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct NearestQuery {
+    /// The vector to search for nearest neighbors.
+    pub nearest: VectorInput,
+    /// Perform MMR (Maximal Marginal Relevance) reranking after search,
+    /// using the same vector in this query to calculate relevance.
+    pub mmr: Option<Mmr>,
+}
+
+/// Maximal Marginal Relevance (MMR) algorithm for re-ranking the points.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Mmr {
+    /// Tunable parameter for the MMR algorithm.
+    /// Determines the balance between diversity and relevance.
+    ///
+    /// A higher value favors diversity (dissimilarity to selected results),
+    /// while a lower value favors relevance (similarity to the query vector).
+    ///
+    /// Must be in the range [0, 1].
+    /// Default value is 0.5.
+    @blooddb.json.Read(min: "0.0", max: "1.0")
+    pub diversity: Option<f32>,
+    /// The maximum number of candidates to consider for re-ranking.
+    ///
+    /// If not specified, the `limit` value is used.
+    @blooddb.json.Read(max: "16384")
+    pub candidates_limit: Option<u64>,
+}
+
+/// How to use positive and negative examples to find the results, default is `average_vector`:
+///
+/// * `average_vector` - Average positive and negative vectors and create a single query
+/// with the formula `query = avg_pos + avg_pos - avg_neg`. Then performs normal search.
+///
+/// * `best_score` - Uses custom search objective. Each candidate is compared against all
+/// examples, its score is then chosen from the `max(max_pos_score, max_neg_score)`.
+/// If the `max_neg_score` is chosen then it is squared and negated, otherwise it is just
+/// the `max_pos_score`.
+///
+/// * `sum_scores` - Uses custom search objective. Compares against all inputs, sums all the scores.
+/// Scores against positive vectors are added, against negatives are subtracted.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum RecommendStrategy {
+    AverageVector,
+    BestScore,
+    SumScores,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct RecommendInput {
+    /// Look for vectors closest to the vectors from these points
+    @blooddb.json.Read(unchecked: true)
+    pub positive: Option<Vec<VectorInput>>,
+    /// Try to avoid vectors like the vector from these points
+    @blooddb.json.Read(unchecked: true)
+    pub negative: Option<Vec<VectorInput>>,
+    /// How to use the provided vectors to find the results
+    pub strategy: Option<RecommendStrategy>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct RecommendQuery {
+    pub recommend: RecommendInput,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ContextPair {
+    /// A positive vector
+    pub positive: VectorInput,
+    /// Repel from this vector
+    pub negative: VectorInput,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DiscoverInput {
+    /// Use this as the primary search objective
+    pub target: VectorInput,
+    /// Search space will be constrained by these pairs of vectors
+    @blooddb.json.Read(one_or_many: true, needed: true)
+    pub context: Option<Vec<ContextPair>>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DiscoverQuery {
+    pub discover: DiscoverInput,
+}
+
+/// Pairs of examples. In JSON, a single pair needs no list.
+@derive(Eq, Show)
+pub struct ContextInput { pub pairs: Option<Vec<ContextPair>> }
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ContextQuery {
+    pub context: ContextInput,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct OrderByQuery {
+    pub order_by: OrderByInterface,
+}
+
+/// Fusion algorithm allows to combine results of multiple prefetches.
+///
+/// Available fusion algorithms:
+///
+/// * `rrf` - Reciprocal Rank Fusion (with default parameters)
+/// * `dbsf` - Distribution-Based Score Fusion
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Fusion {
+    Rrf,
+    Dbsf,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct FusionQuery {
+    pub fusion: Fusion,
+}
+
+/// Parameters for Reciprocal Rank Fusion
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Rrf {
+    /// K parameter for reciprocal rank fusion
+    @blooddb.json.Read(min: "1")
+    pub k: Option<u64>,
+    /// Weights for each prefetch source. Higher weight gives more influence on the final ranking.
+    /// If not specified, all prefetches are weighted equally.
+    /// The number of weights should match the number of prefetches.
+    @blooddb.json.Read(omit: true)
+    pub weights: Option<Vec<f32>>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct RrfQuery {
+    pub rrf: Rrf,
+}
+
+/// Parameters for Distribution-Based Score Fusion
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Dbsf {
+    /// Weights for each prefetch source. Normalized scores of each prefetch are multiplied by its
+    /// weight
+    /// before being summed. Higher weight gives more influence on the final ranking.
+    /// If not specified, all prefetches are weighted equally.
+    /// The number of weights should match the number of prefetches. Weights must be non-negative.
+    @blooddb.json.Read(omit: true)
+    pub weights: Option<Vec<f32>>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct DbsfQuery {
+    pub dbsf: Dbsf,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct FormulaQuery {
+    @blooddb.json.Read(unchecked: true)
+    pub formula: Expression,
+    pub defaults: blooddb.json.Named<Json> = blooddb.json.Named.none(),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Sample {
+    Random,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct SampleQuery {
+    pub sample: Sample,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct FeedbackItem {
+    pub example: VectorInput,
+    pub score: f32,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct NaiveFeedbackStrategyParams {
+    pub a: f32,
+    @blooddb.json.Read(min: "0.0")
+    pub b: f32,
+    pub c: f32,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct NaiveFeedbackStrategy {
+    pub naive: NaiveFeedbackStrategyParams,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum FeedbackStrategy {
+    Naive(NaiveFeedbackStrategy),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct RelevanceFeedbackInput {
+    pub target: VectorInput,
+    pub feedback: Vec<FeedbackItem>,
+    pub strategy: FeedbackStrategy,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct RelevanceFeedbackQuery {
+    pub relevance_feedback: RelevanceFeedbackInput,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Bm25Params {
+    /// Term frequency saturation. Default is 1.2.
+    @blooddb.json.Read(min: "0.0")
+    pub k: Option<f32>,
+    /// Document length normalization, from 0 (none) to 1 (full). Default is 0.75.
+    @blooddb.json.Read(min: "0.0", max: "1.0")
+    pub b: Option<f32>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Bm25Scoring {
+    /// BM25 parameters, for a field scored with BM25.
+    pub bm25: Bm25Params,
+}
+
+/// Parameters of one scorer, keyed by its name.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected parameters of one scorer, keyed by its name, such as bm25")
+pub enum TextQueryScoring {
+    Bm25(Bm25Scoring),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct TextQueryInput {
+    /// Text to search for, tokenized by the field's text index.
+    pub query: str,
+    /// Parameters of the scorer, keyed by its name. They must match the `scoring` type of the
+    /// field's text index. If absent, the scorer runs with its defaults.
+    pub scoring: Option<TextQueryScoring>,
+}
+
+/// The text to search for, or the text with scorer parameters.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected a string, or an object with a query and optional scorer parameters")
+pub enum TextInterface {
+    Query(str),
+    Struct(TextQueryInput),
+}
+
+/// Rank by BM25 over the text index of the payload field named by `using`, which must have
+/// `scoring` set. A point scores when it holds any of the query's terms: required or excluded
+/// terms belong in the request's `filter`.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct TextQuery {
+    pub text: TextInterface,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum Query {
+    /// Find the nearest neighbors to this vector.
+    Nearest(NearestQuery),
+    /// Use multiple positive and negative vectors to find the results.
+    Recommend(RecommendQuery),
+    /// Search for nearest points, but constrain the search space with context
+    Discover(DiscoverQuery),
+    /// Return points that live in positive areas.
+    Context(ContextQuery),
+    /// Order the points by a payload field.
+    OrderBy(OrderByQuery),
+    /// Fuse the results of multiple prefetches.
+    Fusion(FusionQuery),
+    /// Apply reciprocal rank fusion to multiple prefetches
+    Rrf(RrfQuery),
+    /// Apply distribution-based score fusion to multiple prefetches
+    Dbsf(DbsfQuery),
+    /// Score boosting via an arbitrary formula
+    Formula(FormulaQuery),
+    /// Sample points from the collection, non-deterministically.
+    Sample(SampleQuery),
+    /// Use feedback from an oracle to improve the results
+    RelevanceFeedback(RelevanceFeedbackQuery),
+    /// Rank by BM25 over the text index of the payload field named by `using`.
+    Text(TextQuery),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true, expecting: "Expected some form of vector, id, or a type of query")
+pub enum QueryInterface {
+    Nearest(VectorInput),
+    Query(Query),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct Prefetch {
+    /// Sub-requests to perform first. If present, the query will be performed on the results of the
+    /// prefetches.
+    @blooddb.json.Read(one_or_many: true)
+    pub prefetch: Option<Vec<Prefetch>>,
+    /// Query to perform. If missing without prefetches, returns points ordered by their IDs.
+    pub query: Option<QueryInterface>,
+    /// Define which vector name to use for querying. If missing, the default vector is used.
+    /// For a `text` query, the payload field whose text index to search.
+    pub using: Option<str>,
+    /// Filter conditions - return only those points that satisfy the specified conditions.
+    pub filter: Option<Filter>,
+    /// Search params for when there is no prefetch
+    pub params: Option<SearchParams>,
+    /// Return points with scores better than this threshold.
+    pub score_threshold: Option<f32>,
+    /// Max number of points to return. Default is 10.
+    @blooddb.json.Read(min: "1")
+    pub limit: Option<u64>,
+    /// The location to use for IDs lookup, if not specified - use the current collection and the
+    /// 'using' vector
+    /// Note: the other collection vectors should have the same vector size as the 'using' vector in
+    /// the current collection
+    pub lookup_from: Option<LookupLocation>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "internal")
+pub struct QueryRequest {
+    /// Sub-requests to perform first. If present, the query will be performed on the results of the
+    /// prefetch(es).
+    @blooddb.json.Read(one_or_many: true)
+    pub prefetch: Option<Vec<Prefetch>>,
+    /// Query to perform. If missing without prefetches, returns points ordered by their IDs.
+    pub query: Option<QueryInterface>,
+    /// Define which vector name to use for querying. If missing, the default vector is used.
+    /// For a `text` query, the payload field whose text index to search.
+    pub using: Option<str>,
+    /// Filter conditions - return only those points that satisfy the specified conditions.
+    pub filter: Option<Filter>,
+    /// Search params for when there is no prefetch
+    pub params: Option<SearchParams>,
+    /// Return points with scores better than this threshold.
+    pub score_threshold: Option<f32>,
+    /// Max number of points to return. Default is 10.
+    @blooddb.json.Read(min: "1")
+    pub limit: Option<u64>,
+    /// Offset of the result. Skip this many points. Default is 0
+    pub offset: Option<u64>,
+    /// Options for specifying which vectors to include into the response. Default is false.
+    @blooddb.json.Read(alias: "with_vectors")
+    pub with_vector: Option<WithVector>,
+    /// Options for specifying which payload to include or not. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// The location to use for IDs lookup, if not specified - use the current collection and the
+    /// 'using' vector
+    /// Note: the other collection vectors should have the same vector size as the 'using' vector in
+    /// the current collection
+    pub lookup_from: Option<LookupLocation>,
+    /// Options for returning the score of each point in every prefetch of the request. Default is
+    /// false.
+    /// The scores are returned in the `prefetch` field of each point, in the same shape as the
+    /// request's `prefetch`.
+    pub with_prefetch_scores: Option<WithPrefetchScores>,
+    @blooddb.json.Read(own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+/// Defines how an error in one of the queries of a batch affects the whole batch
+///
+/// * `fail_batch` - default, an error in any query fails the whole batch request
+/// * `fail_query` - an error caused by a query itself (e.g. a referenced point is not found)
+/// fails only that query. Its result is returned with empty `points` and the `error` field set,
+/// other queries are executed normally.
+/// Errors not related to a specific query (e.g. timeout, unavailable shards, strict mode)
+/// still fail the whole batch.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum BatchErrorMode {
+    FailBatch,
+    FailQuery,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct QueryRequestBatch {
+    pub searches: Vec<QueryRequest>,
+    /// What to do if one of the queries in the batch fails.
+    /// Default: `fail_batch`
+    @blooddb.json.Read(omit: true)
+    pub on_error: Option<BatchErrorMode>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "search_group_request")
+pub struct QueryGroupsRequest {
+    /// Sub-requests to perform first. If present, the query will be performed on the results of the
+    /// prefetch(es).
+    @blooddb.json.Read(one_or_many: true)
+    pub prefetch: Option<Vec<Prefetch>>,
+    /// Query to perform. If missing without prefetches, returns points ordered by their IDs.
+    pub query: Option<QueryInterface>,
+    /// Define which vector name to use for querying. If missing, the default vector is used.
+    /// For a `text` query, the payload field whose text index to search.
+    pub using: Option<str>,
+    /// Filter conditions - return only those points that satisfy the specified conditions.
+    pub filter: Option<Filter>,
+    /// Search params for when there is no prefetch
+    pub params: Option<SearchParams>,
+    /// Return points with scores better than this threshold.
+    pub score_threshold: Option<f32>,
+    /// Options for specifying which vectors to include into the response. Default is false.
+    pub with_vector: Option<WithVector>,
+    /// Options for specifying which payload to include or not. Default is false.
+    pub with_payload: Option<WithPayloadInterface>,
+    /// The location to use for IDs lookup, if not specified - use the current collection and the
+    /// 'using' vector
+    /// Note: the other collection vectors should have the same vector size as the 'using' vector in
+    /// the current collection
+    pub lookup_from: Option<LookupLocation>,
+    /// Payload field to group by, must be a string or number field.
+    /// If the field contains more than 1 value, all values will be used for grouping.
+    /// One point can be in multiple groups.
+    @blooddb.json.Read(within: "group_request")
+    pub group_by: Path,
+    /// Maximum amount of points to return per group. Default is 3.
+    @blooddb.json.Read(min: "1", within: "group_request")
+    pub group_size: Option<u64>,
+    /// Maximum amount of groups to return. Default is 10.
+    @blooddb.json.Read(min: "1", within: "group_request")
+    pub limit: Option<u64>,
+    /// Look for points in another collection using the group ids
+    @blooddb.json.Read(within: "group_request")
+    pub with_lookup: Option<WithLookupInterface>,
+    @blooddb.json.Read(own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "search_request")
+pub struct SearchMatrixRequest {
+    /// Look only for points which satisfies this conditions
+    pub filter: Option<Filter>,
+    /// How many points to select and search within. Default is 10.
+    @blooddb.json.Read(min: "2")
+    pub sample: Option<u64>,
+    /// How many neighbours per sample to find. Default is 3.
+    @blooddb.json.Read(min: "1")
+    pub limit: Option<u64>,
+    /// Define which vector name to use for querying. If missing, the default vector is used.
+    pub using: Option<str>,
+    /// Specify in which shards to look for the points, if not specified - look in all shards
+    @blooddb.json.Read(omit: true, own: true)
+    pub shard_key: Option<ShardKeySelector>,
+}

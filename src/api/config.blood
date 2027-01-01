@@ -1,0 +1,501 @@
+/// The configuration of vectors and of their indexes.
+namespace blooddb.api
+
+/// Memory placement of a component's data.
+///
+/// Data is always persisted on disk regardless of this setting; it only controls
+/// how the data is held in RAM.
+///
+/// Options:
+///
+/// * `Cold` - Data is not pre-loaded from disk to RAM. Preferred for rarely queried components or
+/// components larger than RAM size. First request might be slow, but data is cached with
+/// usage.
+///
+/// * `Cached` - Data is pre-loaded into disk-cache RAM on start. First request is fast, but data
+/// may be
+/// evicted if there is not enough memory and some other component's data is used more
+/// frequently.
+///
+/// * `Pinned` - Data is loaded in RAM and never evicted. First request is fast, but the component
+/// must
+/// fit in RAM at all times. Recommended for frequently queried small components like
+/// quantized vectors or primary indexes.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Memory {
+    Cold,
+    Cached,
+    Pinned,
+}
+
+/// Distance function types used to compare vectors
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub enum Distance {
+    Cosine,
+    Euclid,
+    Dot,
+    Manhattan,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Datatype {
+    Float32,
+    Uint8,
+    Float16,
+    Turbo4,
+    Turbo8,
+    Turbo16,
+}
+
+/// If used, include weight modification, which will be applied to sparse vectors at query time:
+/// None - no modification (default)
+/// Idf - inverse document frequency, based on statistics of the collection
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Modifier {
+    None,
+    Idf,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum MultiVectorComparator {
+    MaxSim,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct MultiVectorConfig {
+    /// How to compare multivector points
+    pub comparator: MultiVectorComparator,
+}
+
+/// Algorithm that builds the HNSW graph. Searches work the same way on graphs built by any of
+/// them.
+///
+/// * `auto` - Pick per segment: PiPNN for the main graph of large segments with vectors it
+/// supports, HNSW otherwise. Default.
+///
+/// * `hnsw` - Insert the points one by one into the graph. `ef_construct` controls the quality.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum IndexingAlgorithm {
+    Auto,
+    Hnsw,
+}
+
+/// How much work the graph build may spend on quality. Higher efforts take longer to build and
+/// give more accurate searches.
+///
+/// Sets the parameters of graphs built by PiPNN, and the default `ef_construct` of graphs built
+/// by HNSW. An `ef_construct` set explicitly takes precedence.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum IndexingEffort {
+    Low,
+    Medium,
+    High,
+    @blooddb.json.Read(rename: "xhigh") XHigh,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct HnswConfigDiff {
+    /// Number of edges per node in the index graph. Larger the value - more accurate the search,
+    /// more space required.
+    /// Set to 0 to disable the main HNSW graph. Additional payload-aware links
+    /// may still be built when the effective payload M is positive (see payload_m).
+    /// This setting alone does not guarantee exact search.
+    @blooddb.json.Read(omit: true)
+    pub m: Option<u64>,
+    /// Number of neighbours to consider during the index building. Larger the value - more accurate
+    /// the search, more time required to build the index.
+    /// If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium`,
+    /// 200 for `high`, 400 for `xhigh`.
+    @blooddb.json.Read(omit: true, min: "4")
+    pub ef_construct: Option<u64>,
+    /// Minimal size threshold (in KiloBytes) below which full-scan is preferred over HNSW search.
+    /// This measures the total size of vectors being queried against.
+    /// When the maximum estimated amount of points that a condition satisfies is smaller than
+    /// `full_scan_threshold_kb`, the query planner will use full-scan search instead of HNSW index
+    /// traversal for better performance.
+    /// Note: 1Kb = 1 vector of size 256
+    @blooddb.json.Read(alias: "full_scan_threshold_kb", omit: true, min: "10")
+    pub full_scan_threshold: Option<u64>,
+    /// Number of parallel threads used for background index building.
+    /// If 0 - automatically select from 8 to 16.
+    /// Best to keep between 8 and 16 to prevent likelihood of building broken/inefficient HNSW
+    /// graphs.
+    /// On small CPUs, less threads are used.
+    @blooddb.json.Read(omit: true)
+    pub max_indexing_threads: Option<u64>,
+    /// Deprecated: use `memory` instead.
+    /// Store HNSW index on disk. If set to false, the index will be stored in RAM. Default: false
+    @blooddb.json.Read(omit: true)
+    pub on_disk: Option<bool>,
+    /// Memory placement of the HNSW graph. Overrides the deprecated `on_disk` flag if both are
+    /// set. Default: `cached` (`cold` if `on_disk` is set to true).
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+    /// Number of additional payload-aware links per node. If unset, the value of m is used.
+    /// An effective value of 0 disables these additional links. A positive value allows
+    /// them for indexed payload fields with HNSW enabled, even when m is 0.
+    @blooddb.json.Read(omit: true)
+    pub payload_m: Option<u64>,
+    /// Store copies of original and quantized vectors within the HNSW index file. Default: false.
+    /// Enabling this option will trade the search speed for disk usage by reducing amount of
+    /// random seeks during the search.
+    /// Requires quantized vectors to be enabled. Multi-vectors are not supported.
+    @blooddb.json.Read(omit: true)
+    pub inline_storage: Option<bool>,
+    /// Algorithm that builds the graph. Default: `auto`.
+    @blooddb.json.Read(omit: true)
+    pub indexing_algorithm: Option<IndexingAlgorithm>,
+    /// How much work the graph build may spend on quality. Sets the parameters of graphs built
+    /// by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.
+    @blooddb.json.Read(omit: true)
+    pub indexing_effort: Option<IndexingEffort>,
+}
+
+/// Config of HNSW index
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct HnswConfig {
+    /// Number of edges per node in the index graph. Larger the value - more accurate the search,
+    /// more space required.
+    /// Set to 0 to disable the main HNSW graph. Additional payload-aware links
+    /// may still be built when the effective payload M is positive (see payload_m).
+    /// This setting alone does not guarantee exact search.
+    pub m: u64,
+    /// Number of neighbours to consider during the index building. Larger the value - more accurate
+    /// the search, more time required to build index.
+    /// If unset, derived from `indexing_effort`: 64 for `low`, 100 for `medium`,
+    /// 200 for `high`, 400 for `xhigh`.
+    @blooddb.json.Read(omit: true, min: "4")
+    pub ef_construct: Option<u64>,
+    /// Minimal size threshold (in KiloBytes) below which full-scan is preferred over HNSW search.
+    /// This measures the total size of vectors being queried against.
+    /// When the maximum estimated amount of points that a condition satisfies is smaller than
+    /// `full_scan_threshold_kb`, the query planner will use full-scan search instead of HNSW index
+    /// traversal for better performance.
+    /// Note: 1Kb = 1 vector of size 256
+    @blooddb.json.Read(alias: "full_scan_threshold_kb")
+    pub full_scan_threshold: u64,
+    /// Number of parallel threads used for background index building.
+    /// If 0 - automatically select from 8 to 16.
+    /// Best to keep between 8 and 16 to prevent likelihood of slow building or broken/inefficient
+    /// HNSW graphs.
+    /// On small CPUs, less threads are used.
+    pub max_indexing_threads: u64 = 0,
+    /// Deprecated: use `memory` instead.
+    /// Store HNSW index on disk. If set to false, index will be stored in RAM. Default: false
+    @blooddb.json.Read(omit: true)
+    pub on_disk: Option<bool>,
+    /// Memory placement of the HNSW graph. Overrides the deprecated `on_disk` flag if both are
+    /// set. Default: `cached` (`cold` if `on_disk` is set to true).
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+    /// Number of additional payload-aware links per node. If unset, the value of m is used.
+    /// An effective value of 0 disables these additional links. A positive value allows
+    /// them for indexed payload fields with HNSW enabled, even when m is 0.
+    @blooddb.json.Read(omit: true)
+    pub payload_m: Option<u64>,
+    /// Store copies of original and quantized vectors within the HNSW index file. Default: false.
+    /// Enabling this option will trade the search speed for disk usage by reducing amount of
+    /// random seeks during the search.
+    /// Requires quantized vectors to be enabled. Multi-vectors are not supported.
+    @blooddb.json.Read(omit: true)
+    pub inline_storage: Option<bool>,
+    /// Algorithm that builds the graph. Default: `auto`.
+    @blooddb.json.Read(omit: true)
+    pub indexing_algorithm: Option<IndexingAlgorithm>,
+    /// How much work the graph build may spend on quality. Sets the parameters of graphs built
+    /// by PiPNN, and the default `ef_construct` of graphs built by HNSW. Default: `medium`.
+    @blooddb.json.Read(omit: true)
+    pub indexing_effort: Option<IndexingEffort>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "lowercase")
+pub enum ScalarType {
+    Int8,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ScalarQuantizationConfig {
+    /// Type of quantization to use
+    /// If `int8` - 8 bit quantization will be used
+    pub r#type: ScalarType,
+    /// Quantile for quantization. Expected value range in [0.5, 1.0]. If not set - use the whole
+    /// range of values
+    @blooddb.json.Read(omit: true, min: "0.5", max: "1.0")
+    pub quantile: Option<f32>,
+    /// Deprecated: use `memory` instead.
+    /// If true - quantized vectors always will be stored in RAM, ignoring the config of main
+    /// storage
+    @blooddb.json.Read(omit: true)
+    pub always_ram: Option<bool>,
+    /// Memory placement of quantized vectors. Overrides the deprecated `always_ram` flag if
+    /// both are set. Default: follow the memory placement of the original vector storage.
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ScalarQuantization {
+    pub scalar: ScalarQuantizationConfig,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "lowercase")
+pub enum CompressionRatio {
+    X4,
+    X8,
+    X16,
+    X32,
+    X64,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ProductQuantizationConfig {
+    pub compression: CompressionRatio,
+    /// Deprecated: use `memory` instead.
+    @blooddb.json.Read(omit: true)
+    pub always_ram: Option<bool>,
+    /// Memory placement of quantized vectors. Overrides the deprecated `always_ram` flag if
+    /// both are set. Default: follow the memory placement of the original vector storage.
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct ProductQuantization {
+    pub product: ProductQuantizationConfig,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum BinaryQuantizationEncoding {
+    OneBit,
+    TwoBits,
+    OneAndHalfBits,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "lowercase")
+pub enum BinaryQuantizationQueryEncoding {
+    Default,
+    Binary,
+    Scalar4Bits,
+    Scalar8Bits,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct BinaryQuantizationConfig {
+    /// Deprecated: use `memory` instead.
+    @blooddb.json.Read(omit: true)
+    pub always_ram: Option<bool>,
+    /// Memory placement of quantized vectors. Overrides the deprecated `always_ram` flag if
+    /// both are set. Default: follow the memory placement of the original vector storage.
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+    @blooddb.json.Read(omit: true)
+    pub encoding: Option<BinaryQuantizationEncoding>,
+    /// Asymmetric quantization configuration allows a query to have different quantization than
+    /// stored vectors.
+    /// It can increase the accuracy of search at the cost of performance.
+    @blooddb.json.Read(omit: true)
+    pub query_encoding: Option<BinaryQuantizationQueryEncoding>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct BinaryQuantization {
+    pub binary: BinaryQuantizationConfig,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum TurboQuantBitSize {
+    Bits1,
+    Bits1_5,
+    Bits2,
+    Bits4,
+    Bits8,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct TurboQuantQuantizationConfig {
+    /// Deprecated: use `memory` instead.
+    @blooddb.json.Read(omit: true)
+    pub always_ram: Option<bool>,
+    /// Memory placement of quantized vectors. Overrides the deprecated `always_ram` flag if
+    /// both are set. Default: follow the memory placement of the original vector storage.
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+    @blooddb.json.Read(omit: true)
+    pub bits: Option<TurboQuantBitSize>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct TurboQuantization {
+    pub turbo: TurboQuantQuantizationConfig,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum QuantizationConfig {
+    Scalar(ScalarQuantization),
+    Product(ProductQuantization),
+    Binary(BinaryQuantization),
+    Turbo(TurboQuantization),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub enum Disabled {
+    Disabled,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum QuantizationConfigDiff {
+    Scalar(ScalarQuantization),
+    Product(ProductQuantization),
+    Binary(BinaryQuantization),
+    Turbo(TurboQuantization),
+    Disabled(Disabled),
+}
+
+/// Params of single vector data storage
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct VectorParams {
+    /// Size of a vectors used
+    @blooddb.json.Read(is: "a nonzero u64", min: "1", max: "65536")
+    pub size: u64,
+    /// Type of distance function used for measuring distance between vectors
+    pub distance: Distance,
+    /// Custom params for HNSW index. If none - values from collection configuration are used.
+    @blooddb.json.Read(omit: true)
+    pub hnsw_config: Option<HnswConfigDiff>,
+    /// Custom params for quantization. If none - values from collection configuration are used.
+    @blooddb.json.Read(alias: "quantization", omit: true)
+    pub quantization_config: Option<QuantizationConfig>,
+    /// Deprecated: use `memory` instead.
+    /// If true, vectors are served from disk, improving RAM usage at the cost of latency
+    /// Default: false
+    @blooddb.json.Read(omit: true)
+    pub on_disk: Option<bool>,
+    /// Memory placement of the original vector storage. Overrides the deprecated `on_disk`
+    /// flag if both are set. `pinned` is not supported for dense vector storage.
+    /// Default: `cached` (`cold` if `on_disk` is set to true).
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+    /// Defines which datatype should be used to represent vectors in the storage.
+    /// Choosing different datatypes allows to optimize memory usage and performance vs accuracy.
+    ///
+    /// - For `float32` datatype - vectors are stored as single-precision floating point numbers,
+    /// 4 bytes.
+    /// - For `float16` datatype - vectors are stored as half-precision floating point numbers,
+    /// 2 bytes.
+    /// - For `uint8` datatype - vectors are stored as unsigned 8-bit integers, 1 byte.
+    /// It expects vector elements to be in range `[0, 255]`.
+    /// - For `turbo4` datatype - vectors are quantized to 4 bits per element using the
+    /// TurboQuant algorithm.
+    /// - For `turbo8` datatype - vectors are quantized to 8 bits per element using the
+    /// TurboQuant algorithm.
+    /// - For `turbo16` datatype - vectors are quantized to 16 bits per element using the
+    /// TurboQuant algorithm.
+    @blooddb.json.Read(omit: true)
+    pub datatype: Option<Datatype>,
+    @blooddb.json.Read(omit: true)
+    pub multivector_config: Option<MultiVectorConfig>,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct VectorParamsDiff {
+    /// Update params for HNSW index. If empty object - it will be unset.
+    @blooddb.json.Read(omit: true)
+    pub hnsw_config: Option<HnswConfigDiff>,
+    /// Update params for quantization. If none - it is left unchanged.
+    @blooddb.json.Read(alias: "quantization", omit: true)
+    pub quantization_config: Option<QuantizationConfigDiff>,
+    /// Deprecated: use `memory` instead.
+    /// If true, vectors are served from disk, improving RAM usage at the cost of latency
+    @blooddb.json.Read(omit: true)
+    pub on_disk: Option<bool>,
+    /// Memory placement of the original vector storage. Overrides the deprecated `on_disk`
+    /// flag if both are set. `pinned` is not supported for dense vector storage.
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+}
+
+/// Vector params separator for single and multiple vector modes
+/// Single mode:
+///
+/// { "size": 128, "distance": "Cosine" }
+///
+/// or multiple mode:
+///
+/// {
+/// "default": {
+/// "size": 128,
+/// "distance": "Cosine"
+/// }
+/// }
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum VectorsConfig {
+    Single(VectorParams),
+    Multi(blooddb.json.Named<VectorParams>),
+}
+
+/// Vector update params for multiple vectors
+///
+/// ```json
+/// { "vector_name": { "hnsw_config": { "m": 8 } } }
+/// ```
+@derive(Eq, Show)
+pub struct VectorsConfigDiff { pub vectors: blooddb.json.Named<VectorParamsDiff> }
+
+/// Configuration for sparse inverted index.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(more: true)
+pub struct SparseIndexParams {
+    /// We prefer a full scan search upto (excluding) this number of vectors.
+    ///
+    /// Note: this is number of vectors, not KiloBytes.
+    @blooddb.json.Read(omit: true)
+    pub full_scan_threshold: Option<u64>,
+    /// Deprecated: use `memory` instead.
+    /// Store index on disk. If set to false, the index will be stored in RAM. Default: false
+    @blooddb.json.Read(omit: true)
+    pub on_disk: Option<bool>,
+    /// Memory placement of the index. Overrides the deprecated `on_disk` flag if both are set.
+    /// Default: `pinned` (`cold` if `on_disk` is set to true).
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<Memory>,
+    /// Defines which datatype should be used for the index.
+    /// Choosing different datatypes allows to optimize memory usage and performance vs accuracy.
+    ///
+    /// - For `float32` datatype - vectors are stored as single-precision floating point numbers,
+    /// 4 bytes.
+    /// - For `float16` datatype - vectors are stored as half-precision floating point numbers,
+    /// 2 bytes.
+    /// - For `uint8` datatype - vectors are quantized to unsigned 8-bit integers, 1 byte.
+    /// Quantization to fit byte range `[0, 255]` happens during indexing automatically, so the
+    /// actual vector data does not need to conform to this range.
+    @blooddb.json.Read(omit: true)
+    pub datatype: Option<Datatype>,
+}
+
+/// Params of single sparse vector data storage
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+pub struct SparseVectorParams {
+    /// Custom params for index. If none - values from collection configuration are used.
+    @blooddb.json.Read(omit: true)
+    pub index: Option<SparseIndexParams>,
+    /// Configures addition value modifications for sparse vectors.
+    /// Default: none
+    @blooddb.json.Read(omit: true)
+    pub modifier: Option<Modifier>,
+}
