@@ -13,7 +13,11 @@ priv const TOP: f32 = 127.0
 priv const TASK_ROWS: u64 = 1024
 
 /// The rounded vectors. The score of rows `a` and `b` is
-/// `unit[a] * unit[b] * (numbers[a] . numbers[b]) + offset[a] + offset[b]`.
+/// `unit[a] * unit[b] * (numbers[a] . numbers[b]) + offset[a] + offset[b] + extra[a] * extra[b]`.
+///
+/// For `Dot`, the longest vector is the best answer to many queries, and a short one is hardly ever
+/// near to another one. So that the short ones are found too, every vector gets an extra number that
+/// makes it as long as the longest. Queries have a zero there: for them nothing changes.
 pub struct Codes {
     priv dim: u64,
     /// Bytes per row.
@@ -23,7 +27,12 @@ pub struct Codes {
     /// What one step of a row's numbers is worth.
     priv units: Vec<f32>,
     priv offsets: Vec<f32>,
+    priv extras: Vec<f32>,
+    /// The score of every row with itself.
+    pub top: f32,
 }
+
+pub fn Codes.extra(c: Codes, id: u32) -> f32 { c.extras[id.to_u64()] }
 
 pub fn Codes.len(c: Codes) -> u64 { c.units.len() }
 pub fn Codes.stride(c: Codes) -> u64 { c.stride }
@@ -59,13 +68,13 @@ pub fn Codes.from_rows(rows: blooddb.math.Rows, metric: blooddb.math.Metric) -> 
     let count = rows.len()
     let stride = (dim + STEP - 1) / STEP * STEP
     let is_distance = metric is .Euclid | .Manhattan
-    // For every row, what one step is worth and the offset.
+    // For every row, what one step is worth and the square of its length.
     let pairs = Vec.filled<(f32, f32)>(count, (0.0f32, 0.0f32))
     std.tasks.par_for_chunks_mut(mut pairs.view_of_mut(), TASK_ROWS, |task: u64, mut part: [(f32, f32)]| -> () {
         let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() {
             rows.read((task * TASK_ROWS + i).to_u32(), mut v)
-            part[i] = (reach(v) / TOP, if is_distance { -0.5f32 * blooddb.math.dot(v, v) } else { 0.0f32 })
+            part[i] = (reach(v) / TOP, blooddb.math.dot(v, v))
         }
     })
     let known: view Vec<(f32, f32)> = pairs
@@ -78,7 +87,17 @@ pub fn Codes.from_rows(rows: blooddb.math.Rows, metric: blooddb.math.Metric) -> 
             round_into(v, known[id].0, mut part[i * stride..(i + 1) * stride])
         }
     })
-    Codes { dim, stride, numbers, units: [p.0 for p in pairs], offsets: [p.1 for p in pairs] }
+    let top = 0.0f32
+    if metric == .Dot { for p in pairs { if p.1 > top && p.1 < std.f32.INFINITY { top = p.1 } } }
+    Codes {
+        dim,
+        stride,
+        numbers,
+        units: [p.0 for p in pairs],
+        offsets: [if is_distance { -0.5f32 * p.1 } else { 0.0f32 } for p in pairs],
+        extras: [if p.1 < top { (top - p.1).sqrt() } else { 0.0f32 } for p in pairs],
+        top: if metric == .Cosine { 1.0f32 } else { top },
+    }
 }
 
 /// Some of the rows, copied next to one another: comparing them with each other then reads memory
@@ -89,10 +108,11 @@ pub struct Group {
     priv numbers: Vec<u8>,
     priv units: Vec<f32>,
     priv offsets: Vec<f32>,
+    priv extras: Vec<f32>,
 }
 
 /// An empty group for rows of `stride` bytes.
-pub fn Group.new(stride: u64) -> Group { Group { stride, len: 0, numbers: [], units: [], offsets: [] } }
+pub fn Group.new(stride: u64) -> Group { Group { stride, len: 0, numbers: [], units: [], offsets: [], extras: [] } }
 pub fn Group.len(g: Group) -> u64 { g.len }
 
 /// Replaces the group's rows with the rows `ids` of `c`.
@@ -102,6 +122,7 @@ pub fn Group.fill(mut g: Group, c: Codes, ids: [u32]) requires g.stride == c.str
         g.numbers = Vec.filled<u8>(room * g.stride, 0u8)
         g.units = Vec.filled<f32>(room, 0.0f32)
         g.offsets = Vec.filled<f32>(room, blooddb.math.LOWEST_SCORE)
+        g.extras = Vec.filled<f32>(room, 0.0f32)
     }
     g.len = ids.len()
     for i in 0..ids.len() {
@@ -109,9 +130,11 @@ pub fn Group.fill(mut g: Group, c: Codes, ids: [u32]) requires g.stride == c.str
         let _ = std.slice.copy_bytes(mut g.numbers[i * g.stride..(i + 1) * g.stride], c.row(ids[i]))
         g.units[i] = c.units[id]
         g.offsets[i] = c.offsets[id]
+        g.extras[i] = c.extras[id]
     }
     for i in ids.len()..room {
         g.units[i] = 0.0f32
         g.offsets[i] = blooddb.math.LOWEST_SCORE
+        g.extras[i] = 0.0f32
     }
 }

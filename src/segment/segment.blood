@@ -265,7 +265,7 @@ pub fn Table.vectors(t: Table, spec: VectorSpec) -> Option<Vectors> {
         }
         return .Some(Vectors {
             number: spec.number,
-            rows: blooddb.math.Rows { bytes: t.segment.parts.at(there.values), dim, number, is_scaled: metric == .Cosine && number != .U8 },
+            rows: blooddb.math.Rows { bytes: t.segment.parts.at(there.values), dim, number, is_scaled: metric == .Cosine && number == .U8 },
             owners: t.segment.parts.at(there.owners),
             slots: t.segment.parts.at(there.slots),
             ends: t.segment.parts.at(there.ends),

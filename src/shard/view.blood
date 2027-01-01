@@ -11,6 +11,25 @@ pub struct Piece {
     pub segment: blooddb.segment.Segment,
     /// Whether it has files of its own. The others are only in memory and in the log.
     pub is_saved: bool,
+    /// The links between its vectors, for each vector name that has some.
+    pub indexes: Vec<blooddb.index.VectorIndex>,
+}
+
+/// A piece without links.
+fn Piece.plain(number: u64, move segment: blooddb.segment.Segment, is_saved: bool) -> Piece {
+    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>() }
+}
+
+pub fn Piece.close(move p: Piece) { let Piece { indexes, .. } = move p; drop_indexes(move indexes) }
+
+fn drop_indexes(move all: Vec<blooddb.index.VectorIndex>) { std.Vec.drain_with(move all) { move x => x.close() } }
+
+fn drop_piece(move p: std.sync.Shared<Piece>) { p.release_with({ move x => x.close() }) }
+
+/// Where the links of the vectors with the number `of` are among the piece's indexes.
+pub fn Piece.index_of(p: Piece, of: u32) -> Option<u64> {
+    for i in 0..p.indexes.len() { if p.indexes[i].of == of { return .Some(i) } }
+    .None
 }
 
 pub struct View {
@@ -23,7 +42,7 @@ pub struct View {
 pub fn drop_view(move v: View) {
     let View { schema, pieces, .. } = move v
     schema.release()
-    std.Vec.drain_with(move pieces) { move p => p.release() }
+    std.Vec.drain_with(move pieces) { move p => drop_piece(move p) }
 }
 
 /// Lets go of a view after reading it.

@@ -20,17 +20,20 @@ priv const SIDES_SEED: u64 = 0x7369_6465_73
 /// On which side of each plane the vectors lie: how far along the plane's axis each vector is.
 priv struct Sides { along: Vec<f32> }
 
-priv fn sides_of(rows: blooddb.math.Rows) -> Sides needs { std.tasks.Tasks } {
+priv fn sides_of(rows: blooddb.math.Rows, codes: blooddb.codes.Codes) -> Sides needs { std.tasks.Tasks } {
     let dim = rows.dim
     let random = std.rand.seeded(SIDES_SEED)
     let planes: Vec<f32> = [random.normal_f32() for _ in 0..PLANES * dim]
+    // The planes in the direction of the extra numbers of the codes.
+    let extra_planes: Vec<f32> = [random.normal_f32() for _ in 0..PLANES]
     let along = Vec.filled<f32>(rows.len() * PLANES, 0.0f32)
     std.tasks.par_for_chunks_mut(mut along.view_of_mut(), 1024 * PLANES, |task: u64, mut part: [f32]| -> () {
         let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() / PLANES {
-            rows.read((task * 1024 + i).to_u32(), mut v)
+            let id = (task * 1024 + i).to_u32()
+            rows.read(id, mut v)
             for p in 0..PLANES {
-                let x = blooddb.math.dot(v, planes[p * dim..(p + 1) * dim])
+                let x = blooddb.math.dot(v, planes[p * dim..(p + 1) * dim]) + codes.extra(id) * extra_planes[p]
                 // Not a number: such a vector has no direction.
                 part[i * PLANES + p] = if x == x { x } else { 0.0f32 }
             }
@@ -178,14 +181,15 @@ priv fn offer_within(s: Source, places: [u32], mut g: blooddb.codes.Group, mut o
     }
 }
 
-/// The candidates of every place of `s.ids`, `room` at most for each.
-priv fn collect(s: Source, groups: [Vec<u32>], room: u64) -> Vec<Shelf> needs { std.tasks.Tasks } {
+/// The candidates of every place of `s.ids`, `room` at most for each. Not all of them if it has to stop.
+priv fn collect(s: Source, groups: [Vec<u32>], room: u64, stop: Stopper) -> Vec<Shelf> needs { std.tasks.Tasks } {
     let count = s.ids.len()
     let numbers: Vec<u64> = [i for i in 0..(count + SHELF - 1) / SHELF]
     let shelves = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> Shelf {
         empty_shelf(std.num.min<u64>(SHELF, count - i * SHELF), room)
     })
     for round in ranges(groups.len(), GROUPS_PER_ROUND) {
+        if stop.is_set() { break }
         let tasks: Vec<(u64, u64)> = [(round.0 + r.0, round.0 + r.1) for r in ranges(round.1 - round.0, GROUPS_PER_TASK)]
         let found = std.tasks.par_map_dynamic(tasks, 1, |r: (u64, u64)| -> Sorted {
             let g = blooddb.codes.Group.new(s.codes.stride())

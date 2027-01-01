@@ -1,0 +1,172 @@
+/// Shards whose pieces are merged and linked while they are used.
+namespace blooddb.shard
+
+/// Links for five vectors already, and a piece is written again if a fifth of three rows is gone.
+priv fn tiny_aims() -> Aims {
+    Aims {
+        graphs: [Wanted { of: 0, care: blooddb.index.Care { links: 4, effort: 20 } }],
+        rules: Rules { enough: .Some(40), most: .None, gone_share: 0.2, gone_least: 3 },
+    }
+}
+
+priv fn some_pace(mut random: std.rand.Rng) -> Pace { Pace { is_calm: random.below(3) > 0, is_late: random.below(2) == 0 } }
+
+/// How many pieces there are, and how many of them have links. None if some links don't fit.
+priv fn links_of(s: Shard) -> Option<(u64, u64)> {
+    let (pieces, linked, is_right) = (0u64, 0u64, true)
+    s.read(|o: Opened| -> () {
+        for p in o.parts {
+            pieces = pieces + 1
+            if p.piece.indexes.len() == 0 { continue }
+            linked = linked + 1
+            let count = if p.table.vectors(o.schema.vectors[0]) is .Some(v) { v.rows.len() } else { 0 }
+            is_right = is_right && p.piece.is_saved && p.piece.has_links(tiny_aims().graphs[0]) && p.piece.indexes[0].count == count
+        }
+    })
+    if is_right { .Some((pieces, linked)) } else { .None }
+}
+
+/// Whether there was something to do. None if that went wrong.
+priv fn improve_once(s: Shard, a: Aims, p: Pace, most: u64) -> Option<bool> needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } { try s.improve(a, p, most) }
+
+/// Works until there's nothing to do. Returns how often there was something. None if that went wrong.
+priv fn improve_all(s: Shard, a: Aims, p: Pace) -> Option<u64> needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    let n = 0u64
+    while improve_once(s, a, p, u64.MAX)? { n = n + 1 }
+    .Some(n)
+}
+
+priv fn save_it(s: Shard) -> bool needs { std.sys.Fs, blooddb.disk.Files } { (try s.save()) is .Ok(_) }
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    [f.name.clone() for f in all ?? []]
+}
+
+priv fn spoil(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write(path, std.bytes.of_str("nonsense"))) is .Ok(_) }
+
+test "a shard has the same points however it's improved, now and when it's opened again" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        let m = Model { points: [] }
+        let most_linked = 0u64
+        for _ in 0u64..80 {
+            assert is_done(s, mut m, mut random)
+            let kind = random.below(8)
+            if kind <= 1 { assert save_it(s) }
+            if kind >= 1 && kind <= 3 { assert improve_once(s, tiny_aims(), some_pace(mut random), u64.MAX) is .Some(_) }
+            if kind == 4 {
+                s.close()
+                s = Shard.open("/shard")?
+            }
+            let (_, linked) = links_of(s) ?? (0, 99)
+            assert linked < 99
+            most_linked = std.num.max<u64>(most_linked, linked)
+            assert read_all(s) == m.points
+        }
+        assert most_linked > 0
+        s.close()
+    }
+}
+
+test "changes that come while pieces are merged and linked are there, now and when it's opened again" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        let m = Model { points: [] }
+        let worked = 0u64
+        for _ in 0u64..20 {
+            for _ in 0..random.below(8) { assert is_done(s, mut m, mut random) }
+            if random.below(2) == 0 { assert save_it(s) }
+            let all_right = true
+            let did: Option<bool> = try s.improve_while(tiny_aims(), some_pace(mut random), u64.MAX, || -> () {
+                for _ in 0..random.below(8) { all_right = all_right && is_done(s, mut m, mut random) }
+                // All rows of a piece that is being worked on can be gone when somebody else saves.
+                if random.below(2) == 0 { all_right = all_right && save_it(s) }
+            })
+            if did == .Some(true) { worked = worked + 1 }
+            assert did is .Some(_) && all_right && read_all(s) == m.points
+            assert links_of(s) is .Some(_)
+            if random.below(3) == 0 {
+                s.close()
+                s = Shard.open("/shard")?
+                assert read_all(s) == m.points
+            }
+        }
+        assert worked > 3
+        s.close()
+    }
+}
+
+test "a shard at rest comes to one piece with links, and then there's nothing left to do" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        for round in 0u64..6 {
+            let points: Vec<blooddb.segment.NewPoint> = [blooddb.segment.NewPoint { id: blooddb.api.PointId.number(round * 100 + i), payload: [], vectors: [blooddb.segment.NewVector { number: 0, values: bytes_of([random.unit_f32(), 1.0f32]), dims: [] }] } for i in 0u64..20]
+            assert (try s.apply(.Put { points, only: .None, mode: .All })) is .Ok(_)
+            assert save_it(s)
+        }
+        let calm = Pace { is_calm: true, is_late: false }
+        assert improve_all(s, tiny_aims(), calm) is .Some(n) && n > 0
+        assert links_of(s) == .Some((1, 1))
+        assert improve_all(s, tiny_aims(), calm) == .Some(0)
+        // Other links only need another graph, not other rows.
+        let before: Vec<u64> = []
+        s.read(|o: Opened| -> () { before = [p.piece.number for p in o.parts] })
+        let others = Aims { graphs: [Wanted { of: 0, care: blooddb.index.Care { links: 9, effort: 20 } }], ..tiny_aims() }
+        assert improve_all(s, others, calm) == .Some(1)
+        s.read(|o: Opened| -> () { assert [p.piece.number for p in o.parts] == before && o.parts[0].piece.indexes[0].care.links == 9 })
+        // The old files are gone, and what's there is enough to open it again.
+        let files: Vec<str> = [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".graph") || std.text.ends_with(f, ".rows")]
+        assert files.len() == 2
+        let there = read_all(s)
+        s.close()
+        s = Shard.open("/shard")?
+        assert read_all(s) == there && improve_all(s, others, calm) == .Some(0)
+        s.close()
+    }
+}
+
+test "work that has to stop, or is too much, leaves everything as it was" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let random = std.rand.seeded(5)
+        let s = Shard.create("/shard", test_schema())?
+        let m = Model { points: [] }
+        for _ in 0u64..30 { assert is_done(s, mut m, mut random) }
+        assert save_it(s)
+        let calm = Pace { is_calm: true, is_late: false }
+        assert improve_once(s, tiny_aims(), calm, 10) == .Some(false)
+        let before = names_in("/shard").len()
+        s.stop.set()
+        assert improve_once(s, tiny_aims(), calm, u64.MAX) == .Some(false)
+        assert names_in("/shard").len() == before
+        assert read_all(s) == m.points && links_of(s) is .Some(l) && l.1 == 0
+        s.close()
+    }
+}
+
+test "links that can't be read are made again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let random = std.rand.seeded(8)
+        let s = Shard.create("/shard", test_schema())?
+        let m = Model { points: [] }
+        for _ in 0u64..40 { assert is_done(s, mut m, mut random) }
+        let calm = Pace { is_calm: true, is_late: false }
+        assert improve_all(s, tiny_aims(), calm) is .Some(n) && n > 0
+        assert links_of(s) is .Some(l) && l.1 == 1
+        s.close()
+        for f in names_in("/shard") { if std.text.ends_with(f, ".graph") { assert spoil("/shard/$f") } }
+        s = Shard.open("/shard")?
+        assert read_all(s) == m.points && links_of(s) is .Some(l) && l.1 == 0
+        assert improve_all(s, tiny_aims(), calm) is .Some(n) && n > 0
+        assert read_all(s) == m.points && links_of(s) is .Some(l) && l.1 == 1
+        s.close()
+    }
+}

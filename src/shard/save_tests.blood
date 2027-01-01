@@ -95,14 +95,14 @@ priv fn Past.fits(p: Past, there: [(blooddb.segment.NewPoint, u64)]) -> bool {
     false
 }
 
-/// Makes random changes, and saves every now and then. Changes that fail leave everything as it was.
-/// Ends at the first failure if `is_strict`.
-priv fn act(s: Shard, mut m: Model, mut random: std.rand.Rng, steps: u64, mut past: Past, is_strict: bool) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+/// Makes random changes, and saves, merges or links every now and then. Changes that fail leave
+/// everything as it was. Ends at the first failure if `is_strict`.
+priv fn act(s: Shard, mut m: Model, mut random: std.rand.Rng, steps: u64, mut past: Past, is_strict: bool) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     for _ in 0..steps {
         let before = Model { points: m.points.clone() }
         let (change, _) = m.step(mut random, s.last_op() + 1)
         m.sort()
-        let kind = random.below(6)
+        let kind = random.below(8)
         // If the power fails now, the change may be there or not.
         past.states.push(m.points.clone())
         if (try s.apply(move change)) is .Err(e) {
@@ -113,6 +113,12 @@ priv fn act(s: Shard, mut m: Model, mut random: std.rand.Rng, steps: u64, mut pa
         }
         if kind <= 1 { past.reach(try s.sync(), is_strict)? }
         if kind >= 1 && kind <= 3 { past.reach(try s.save(), is_strict)? }
+        if kind >= 3 && kind <= 5 {
+            match try s.improve(tiny_aims(), some_pace(mut random), u64.MAX) {
+                .Ok(_) => { }
+                .Err(e) => { if is_strict { fail e }; past.failures = past.failures + 1 }
+            }
+        }
     }
 }
 
@@ -145,7 +151,7 @@ priv fn is_well(past: Past) -> bool needs { std.sys.Fs, blooddb.disk.Files } fai
 }
 
 /// A shard whose power is cut at any moment.
-priv layer Play(seed: u64): std.sim.CutSweepTarget needs { std.sys.Fs, blooddb.disk.Files } {
+priv layer Play(seed: u64): std.sim.CutSweepTarget needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
     let past: std.sync.Mutex<Past> = std.sync.Mutex.new<Past>(Past.new())
     fn setup() fails { std.sys.IoError } { play(past, seed, true)? }
     fn run() fails { std.sys.IoError } { play(past, seed, false)? }
@@ -156,14 +162,14 @@ priv layer Play(seed: u64): std.sim.CutSweepTarget needs { std.sys.Fs, blooddb.d
 }
 
 /// Makes a shard with some changes that are only in its log, or opens it again and goes on.
-priv fn play(past: std.sync.Mutex<Past>, seed: u64, is_first: bool) needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError } {
+priv fn play(past: std.sync.Mutex<Past>, seed: u64, is_first: bool) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError } {
     let known = if is_first { Past.new() } else { std.sync.Mutex.with<Past, Past>(past, |mut p: Past| -> Past { p.clone() }) }
     let done = try play_some(mut known, seed, is_first)
     std.sync.Mutex.with<Past, ()>(past, |mut p: Past| -> () { p = known.clone() })
     if done is .Err(e) { fail as_io(e) }
 }
 
-priv fn play_some(mut past: Past, seed: u64, is_first: bool) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+priv fn play_some(mut past: Past, seed: u64, is_first: bool) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let random = std.rand.seeded(if is_first { seed } else { seed + 1000 })
     let m = Model { points: if is_first { [] } else { past.states[past.states.len() - 1].clone() } }
     let s = if is_first { Shard.create("/shard", test_schema())? } else { Shard.open("/shard")? }
@@ -186,7 +192,7 @@ priv fn act_early(s: Shard, mut m: Model, mut random: std.rand.Rng, mut past: Pa
 @timeout(ms: 180000)
 test "no loss of power at any write loses a change that was safe, or leaves half a change" {
     for seed in 0u64..4 {
-        provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, Play(seed) } {
+        provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks, Play(seed) } {
             let swept = std.sim.sim_fs_cut_sweep()?
             assert swept.edges() > 20 && swept.baseline()
             assert swept.first_bad() == (0u64, false)
@@ -197,7 +203,7 @@ test "no loss of power at any write loses a change that was safe, or leaves half
 
 /// Goes through some changes while the disk fails once or is full for a while. Returns how often
 /// something failed, or nothing if the shard wasn't right then or after the power was gone.
-priv fn survive(seed: u64, faults: std.sim.SimFsFaults) -> Option<u64> needs { std.sim.Disk, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+priv fn survive(seed: u64, faults: std.sim.SimFsFaults) -> Option<u64> needs { std.sim.Disk, std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let random = std.rand.seeded(seed)
     let m = Model { points: [] }
     let past = Past.new()
@@ -228,7 +234,7 @@ priv fn troubles(n: u64) -> Vec<std.sim.SimFsFaults> {
 }
 
 test "a disk that fails at any one moment, or is full, does no harm" {
-    provide { std.sim.SimDisk, blooddb.disk.Copied, std.sys.SimFs } {
+    provide { std.sim.SimDisk, blooddb.disk.Copied, std.sys.SimFs, std.tasks.PoolTasks } {
         let seen: Vec<u64> = [0, 0, 0, 0, 0]
         for seed in 0u64..4 {
             for n in 1u64..90 {

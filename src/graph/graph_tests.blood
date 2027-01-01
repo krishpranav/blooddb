@@ -27,7 +27,7 @@ priv fn index_of(floats: [f32], dim: u64, metric: blooddb.math.Metric, has_sketc
     blooddb.math.encode(floats, .F32, mut bytes)
     let rows = blooddb.math.Rows { bytes, dim, number: .F32 }
     let centre = blooddb.sketch.centre_of(rows)
-    let g = build(rows, metric, metric == .Dot, centre, options)
+    let g = build(rows, metric, centre, options, Stopper.new()) ?? Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0, top: 0.0 }
     let frame = blooddb.sketch.Frame.new(centre, metric != .Dot)
     let records = frame.encode_all(rows)
     let guide: Guide = if has_sketches { .Sketched(blooddb.sketch.Sketches { frame, records }) } else { .Exact(rows) }

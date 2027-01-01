@@ -99,7 +99,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
         let frame = blooddb.sketch.Frame.new(blooddb.sketch.centre_of(d.stored()), false)
         let records = frame.encode_all(d.stored())
         let sketched = seconds_since(start)
-        let g = blooddb.graph.build(d.stored(), .Dot, true, frame.centre(), options)
+        let .Some(g) = blooddb.graph.build(d.stored(), .Dot, frame.centre(), options, blooddb.graph.Stopper.new()) else { return }
         std.sys.Stdio.write_out("${d.stored().len()} vectors, ${d.dim} numbers: built in ${seconds_since(start)}s, sketches in ${sketched}s\n")?
         let guide = blooddb.graph.Guide.Sketched(blooddb.sketch.Sketches { frame, records })
         let w = blooddb.disk.PartsWriter.in_memory(0)

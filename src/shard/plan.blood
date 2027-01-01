@@ -1,0 +1,112 @@
+/// Choosing which pieces are merged and linked, and when.
+///
+/// A search looks into every piece, so there should be few. But each merge writes all rows again and
+/// links them anew. So a piece takes in those that are smaller than itself once they have become a
+/// fair share of its size. Then there are only ever a few pieces, each several times smaller than the
+/// one before it, and a row is written again only a few times, however slowly a collection grows.
+namespace blooddb.shard
+
+/// What matters about a piece for the choice.
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    pub rows: u64,
+    pub gone: u64,
+    /// The bytes of its file, without the share of the rows that are gone.
+    pub size: u64,
+    /// The bytes of its largest vectors that should have links but don't.
+    pub bare: u64,
+    /// The bytes of its largest vectors that have links.
+    pub linked: u64,
+}
+
+/// What the settings say about it.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// Vectors get links as soon as there are so many bytes of them without. None: never.
+    pub enough: Option<u64>,
+    /// How many bytes a piece may have. None: as many as it takes.
+    pub most: Option<u64>,
+    /// A piece with at least `gone_least` rows is written again if more than this share is gone.
+    pub gone_share: f64,
+    pub gone_least: u64,
+}
+
+/// How things are going.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    /// Nobody is changing anything.
+    pub is_calm: bool,
+    /// There have been enough vectors without links for a long time.
+    pub is_late: bool,
+}
+
+/// In calm times a piece takes in the smaller ones once it's no more than so many times as large as
+/// all of them together. With 8, a collection that grows step by step would be written half as often
+/// again, and searches would hardly have fewer pieces to look into.
+priv const CALM_RATIO: u64 = 4
+/// While points keep coming, only so many pieces are worth a merge, and only when those after the
+/// first are as large as the first.
+priv const BUSY_GROUP: u64 = 8
+/// While points keep coming, links are for so many bytes of vectors at least: looking at all of them
+/// takes a few milliseconds.
+priv const BUSY_LEAST: u64 = 268435456
+
+/// Whether it's time to link vectors.
+pub fn is_due(all: [Facts], r: Rules, p: Pace) -> bool {
+    let enough = r.enough ?? { return false }
+    let (bare, linked) = (0u64, 0u64)
+    for x in all { bare = bare + x.bare; linked = linked + x.linked }
+    bare > 0 && bare >= enough && (p.is_calm || p.is_late || bare >= std.num.max<u64>(BUSY_LEAST, linked))
+}
+
+priv fn is_littered(x: Facts, r: Rules) -> bool { x.rows >= r.gone_least && x.gone > 0 && x.gone.to_f64() > r.gone_share * x.rows.to_f64() }
+
+/// Why pieces are written again.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// Their vectors get links.
+    Links,
+    /// Many of their rows are gone.
+    Gone,
+    /// There are too many of them.
+    Many,
+}
+
+/// Some pieces that should become one.
+@derive(Eq, Show)
+pub struct Choice {
+    /// Their places, the largest first.
+    pub places: Vec<u64>,
+    pub why: Why,
+    /// Whether the new piece gets links.
+    pub is_linked: bool,
+}
+
+/// What should be done now. None if everything is fine as it is.
+pub fn choose(all: [Facts], r: Rules, p: Pace) -> Option<Choice> {
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { all[b].size.cmp(all[a].size).then(a.cmp(b)) })
+    let is_linking = is_due(all, r, p)
+    for i in 0..order.len() {
+        let first = all[order[i]]
+        let sizes: Vec<u64> = [all[k].size for k in order[i..]]
+        let (is_first, is_gone) = (takes_rest(sizes, p), is_littered(first, r))
+        if !is_first && !is_gone && !(is_linking && first.bare > 0) { continue }
+        let fits = total(sizes) <= (r.most ?? u64.MAX)
+        // If all of them together would be too large, one that has to be written again is written alone.
+        let places: Vec<u64> = if fits { order[i..].to_vec() } else { [order[i]] }
+        let (bare, linked) = (total([all[k].bare for k in places]), total([all[k].linked for k in places]))
+        let is_enough = if r.enough is .Some(n) { bare.saturating_add(linked) >= n } else { false }
+        let why: Why = if is_linking && is_enough && bare > 0 { .Links } else if is_gone { .Gone } else if is_first && fits { .Many } else { continue }
+        return .Some(Choice { places, why, is_linked: is_enough && (why == .Links || linked > 0) })
+    }
+    .None
+}
+
+priv fn total(sizes: [u64]) -> u64 { let n = 0u64; for x in sizes { n = n.saturating_add(x) }; n }
+
+/// Whether the first of some pieces, sorted from large to small, should take in the others.
+priv fn takes_rest(sizes: [u64], p: Pace) -> bool {
+    let others = total(sizes[1..])
+    if p.is_calm { sizes.len() >= 2 && others.saturating_mul(CALM_RATIO) >= sizes[0] } else { sizes.len() >= BUSY_GROUP && others >= sizes[0] }
+}

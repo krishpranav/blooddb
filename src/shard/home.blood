@@ -2,6 +2,7 @@
 ///
 ///     manifest.json  what of all the other files counts
 ///     N.rows         the rows of a piece
+///     N.graph        the links between the vectors of a piece, for one vector name
 ///     N.gone         which rows are gone
 ///     N.log          changes that the pieces don't know of yet
 namespace blooddb.shard
@@ -11,6 +12,23 @@ pub struct Home { priv folder: str }
 /// The form of the files that this program writes, and the only one that it reads.
 priv const FORMAT: u32 = 1
 
+/// A file with the links between the vectors that have the number `of`.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+priv struct SavedGraph { of: u32, file: u64 }
+
+/// The files of a piece. That with the rows has the piece's number.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+priv struct SavedPiece { number: u64, graphs: Vec<SavedGraph> }
+
+fn Piece.saved(p: Piece) -> SavedPiece { SavedPiece { number: p.number, graphs: [SavedGraph { of: p.indexes[i].of, file: p.indexes[i].file } for i in 0..p.indexes.len()] } }
+
+/// The numbers of all files of a piece.
+fn Piece.files(p: Piece) -> Vec<u64> {
+    let out: Vec<u64> = [p.number]
+    for i in 0..p.indexes.len() { out.push(p.indexes[i].file) }
+    out
+}
+
 /// What a shard has on the disk: all changes up to one of them.
 @derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
 priv struct Manifest {
@@ -19,8 +37,7 @@ priv struct Manifest {
     op: u64,
     /// The number of the first log that has later ones.
     log: u64,
-    /// The numbers of the pieces.
-    pieces: Vec<u64>,
+    pieces: Vec<SavedPiece>,
     /// The number of the file that tells which rows of the pieces are gone, if any are.
     gone: Option<u64>,
     schema: blooddb.segment.SavedSchema,
@@ -92,15 +109,50 @@ fn Home.open_parts(h: Home, number: u64, kind: str) -> blooddb.disk.Parts needs 
     }
 }
 
+/// Opens the rows of a piece.
+fn Home.open_rows(h: Home, number: u64) -> blooddb.segment.Segment needs { blooddb.disk.Files } fails { Trouble } {
+    let parts = h.open_parts(number, "rows")?
+    try { blooddb.segment.Segment.new(parts)? } catch { blooddb.disk.Damaged { why } => fail Trouble { why: "$why: ${h.path(number, "rows")}" } }
+}
+
+/// Opens the links between the vectors that `spec` tells of.
+fn Home.open_graph(h: Home, file: u64, spec: blooddb.segment.VectorSpec, rows: blooddb.segment.Segment) -> blooddb.index.VectorIndex needs { blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(file, "graph")
+    let v = rows.table(0).vectors(spec) ?? { fail Trouble { why: "there are links without vectors: $path" } }
+    let parts = h.open_parts(file, "graph")?
+    let x = try { blooddb.index.VectorIndex.new(parts, spec.number, file, v.metric)? } catch { blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" } }
+    if x.count == v.rows.len() { return x }
+    x.close()
+    fail Trouble { why: "there are links for another number of vectors: $path" }
+}
+
 /// Opens the pieces that a manifest tells of, and marks the rows that are gone.
 fn Home.open_pieces(h: Home, m: Manifest) -> Vec<Piece> needs { blooddb.disk.Files } fails { Trouble } {
-    let out: Vec<Piece> = []
-    for number in m.pieces {
-        let parts = h.open_parts(number, "rows")?
-        let segment = try { blooddb.segment.Segment.new(parts)? } catch { blooddb.disk.Damaged { why } => fail Trouble { why: "$why: ${h.path(number, "rows")}" } }
-        out.push(Piece { number, segment, is_saved: true })
+    let out: Vec<Piece> = Vec.new_linear<Piece>()
+    match try h.open_into(m, mut out) {
+        .Ok(_) => out,
+        .Err(t) => { std.Vec.drain_with(move out) { move p => p.close() }; fail t }
     }
-    let number = m.gone ?? { return out }
+}
+
+priv fn Home.open_into(h: Home, m: Manifest, mut out: Vec<Piece>) needs { blooddb.disk.Files } fails { Trouble } {
+    let schema = m.schema.schema()
+    for p in m.pieces {
+        let segment = h.open_rows(p.number)?
+        let indexes: Vec<blooddb.index.VectorIndex> = Vec.new_linear<blooddb.index.VectorIndex>()
+        for g in p.graphs {
+            let spec = schema.numbered(g.of) ?? { continue }
+            // If the links can't be read, nothing is lost: the vectors get new ones.
+            if (try h.open_graph(g.file, spec, segment)) is .Ok(x) { indexes.push_linear(move x) }
+        }
+        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes })
+    }
+    h.mark_all(m, out.view_linear())?
+}
+
+/// Marks the rows that are gone, as the manifest tells.
+priv fn Home.mark_all(h: Home, m: Manifest, out: [Piece]) needs { blooddb.disk.Files } fails { Trouble } {
+    let number = m.gone ?? { return }
     let gone = h.open_parts(number, "gone")?
     for i in gone.indexes(GONE) {
         let rows = gone.get(blooddb.disk.Key { kind: GONE, index: i })
@@ -111,5 +163,4 @@ fn Home.open_pieces(h: Home, m: Manifest) -> Vec<Piece> needs { blooddb.disk.Fil
             let _ = out[i.to_u64()].segment.mark_gone(row, m.op)
         }
     }
-    out
 }

@@ -39,22 +39,30 @@ priv struct Material {
     codes: view blooddb.codes.Codes,
     sides: view Sides,
     rows: blooddb.math.Rows,
-    /// The score of a vector with itself, from which distances are measured.
-    top: f32,
+    stop: view Stopper,
 }
 
-/// The links between the rows `ids`, by their places in `ids`.
+/// Tells long work that nobody needs it any more.
+pub struct Stopper { priv flag: std.sync.Atomic<bool> }
+
+pub fn Stopper.new() -> Stopper { Stopper { flag: std.sync.Atomic.new<bool>(false) } }
+pub fn Stopper.set(s: Stopper) { std.sync.Atomic.store<bool>(s.flag, true, .Relaxed) }
+pub fn Stopper.is_set(s: Stopper) -> bool { std.sync.Atomic.load<bool>(s.flag, .Relaxed) }
+
+/// The links between the rows `ids`, by their places in `ids`. Nothing useful once it has to stop.
 priv fn link_all(m: Material, ids: [u32], degree: u64, options: BuildOptions, seed: u64) -> Vec<u32> needs { std.tasks.Tasks } {
     let copies = find_copies(m.codes, m.rows, ids)
     let places = without_copies(ids.len(), copies)
     let kept: Vec<u32> = [ids[place.to_u64()] for place in places]
+    if m.stop.is_set() { return [] }
     let groups = split_into_groups(m.codes, kept, [options.first_spread, options.second_spread], seed)
     let room = degree * options.reserve
     // With a single group, every candidate a vector can get comes from there.
     let near = if groups.len() == 1 { room } else { options.near }
     let source = Source { codes: m.codes, sides: m.sides, ids: kept.view_of(), near }
-    let shelves = collect(source, groups, room)
-    let links = choose_all(m.codes, kept, shelves, degree, options.slack, m.top)
+    let shelves = collect(source, groups, room, m.stop)
+    if m.stop.is_set() { return [] }
+    let links = choose_all(m.codes, kept, shelves, degree, options.slack, m.codes.top)
     links = add_backlinks(links, degree)
     link_strays(mut links, degree)
     if copies.len() == 0 { return links }
@@ -101,27 +109,25 @@ priv fn nearest_to(rows: blooddb.math.Rows, ids: [u32], centre: [f32]) -> u32 {
     if best == 0 { 0u32 } else { blooddb.math.packed_id(best) }
 }
 
-/// Builds the graph of `rows`. For `Dot` over vectors of length 1, `is_unit` tells the builder that a
-/// score of 1 is a perfect match.
-pub fn build(rows: blooddb.math.Rows, metric: blooddb.math.Metric, is_unit: bool, centre: [f32], options: BuildOptions) -> Built needs { std.tasks.Tasks }
+/// Builds the graph of `rows`. None if it had to stop before it was ready.
+pub fn build(rows: blooddb.math.Rows, metric: blooddb.math.Metric, centre: [f32], options: BuildOptions, stop: Stopper) -> Option<Built> needs { std.tasks.Tasks }
     requires rows.dim > 0 && rows.len() <= MAX_NODES && options.degree >= 2 && options.near > 0 && options.reserve > 0 {
     let count = rows.len()
-    if count == 0 { return Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0 } }
+    if count == 0 { return .Some(Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0, top: 0.0 }) }
     let codes = blooddb.codes.Codes.from_rows(rows, metric)
-    let sides = sides_of(rows)
-    let m = Material { codes, sides, rows: rows.clone(), top: if is_unit { 1.0f32 } else { 0.0f32 } }
-    // Distances to the best possible score only make sense when there is one.
-    let slack = if metric == .Dot && !is_unit { 1.0f32 } else { options.slack }
-    let options = BuildOptions { slack, ..options }
+    let sides = sides_of(rows, codes)
+    let m = Material { codes, sides, rows: rows.clone(), stop }
     let random = std.rand.seeded(options.seed)
     let ids: Vec<u32> = [i.to_u32() for i in 0..count]
     let bottom = BuiltLayer { degree: options.degree, links: link_all(m, ids, options.degree, options, random.next()), below: [] }
     let upper: Vec<BuiltLayer> = []
     let degree = options.degree / 2
     for members in choose_layers(count, random.next()) {
+        if stop.is_set() { return .None }
         ids = [ids[place.to_u64()] for place in members]
         upper.push(BuiltLayer { degree, links: link_all(m, ids, degree, options, random.next()), below: members.clone() })
     }
+    if stop.is_set() { return .None }
     upper.reverse()
-    Built { bottom, upper, entry: nearest_to(rows, ids, centre) }
+    .Some(Built { bottom, upper, entry: nearest_to(rows, ids, centre), top: codes.top })
 }
