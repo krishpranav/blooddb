@@ -9,6 +9,7 @@ same answers: the same value written the same way, or the same error at the same
 import json
 import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -90,16 +91,24 @@ def spans() -> str:
     return "{" + ",".join(pairs[: random.choice([1, 2, 3, 3])]) + "}"
 
 
+def number() -> tuple[str, str]:
+    """A number as its bits, often one that two short decimals are equally close to."""
+    size, form, whole = random.choice([(64, "d", "Q"), (32, "f", "I")])
+    bits = random.getrandbits(size)
+    if random.random() < 0.5:
+        x = random.choice([-1, 1]) * random.randrange(1, 2 ** random.randrange(1, 25)) * 2.0 ** random.randrange(-60, 40)
+        bits = struct.unpack(whole, struct.pack(form, x))[0]
+    return f"{random.choice(['Bits', 'Plain'])}{size}", f"{bits:x}"
+
+
 def random_question() -> tuple[str, str]:
     roll = random.random()
     if roll > 0.9:
         return "Date", date() if roll < 0.98 else damaged(date())
     if roll > 0.87:
         return "Id", id_text() if roll < 0.89 else damaged(id_text())
-    if roll < 0.1:
-        return "Bits64", f"{random.getrandbits(64):x}"
     if roll < 0.2:
-        return "Bits32", f"{random.getrandbits(32):x}"
+        return number()
     if roll < 0.22:
         return "Quote", "".join(random.choice(["a", "é", '"', "'", "\\", "\n", "\t", "\r", "\0", "\x01", "\x1f", "\x7f", "/"]) for _ in range(6))
     if roll < 0.35:
@@ -117,9 +126,11 @@ def answers(command: list[str], **more) -> list[str]:
 
 def is_expected(question: str, text: str, mine: str, theirs: str) -> bool:
     """Whether BloodDB means to differ here."""
+    if question[:4] in ("Bits", "Plai"):
+        return False
     # serde takes a list of values for an object with fields. Nobody writes that on purpose, and it
     # makes Qdrant take the vectors [[1,2],[3,4]] for a sparse one.
-    if "invalid type: sequence, expected struct" in mine or question == "Either" and "[" in text:
+    if "invalid type: sequence, expected struct" in mine or "[" in text and (question == "Either" or "enum Either" in mine):
         return True
     # Rust also escapes characters that can't be printed on their own.
     if "\\u{" in theirs:

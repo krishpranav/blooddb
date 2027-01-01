@@ -1,0 +1,90 @@
+/// Limits on how much clients can ask of a collection within a minute. Every shard has its own
+/// budget for reads, and another one for changes.
+namespace blooddb.store
+
+@derive(Copy, Eq)
+priv enum Work { Read, Write }
+
+priv fn Work.text(w: Work) -> str { match w { .Read => "Read", .Write => "Write" } }
+
+priv const MILLISECOND: u64 = 1_000_000
+
+/// Why some work can't be done now, if that's so.
+priv fn overspent(w: Work, cost: u64, spent: blooddb.shard.Spent) -> Option<Failure> {
+    let (why, wait_ms) = match spent {
+        .Done => return .None,
+        .Never => ("${w.text()} rate limit exceeded, request larger than rate limiter capacity, please try to split your request", 0u64),
+        .Later { left, wait_ns } => {
+            let wait_ms = blooddb.math.steps(wait_ns, MILLISECOND)
+            ("${w.text()} rate limit exceeded: Operation requires $cost tokens but only ${std.text.fmt_f64_fixed_ties_even(left, 1)} were available. Retry after ${blooddb.math.steps(wait_ms, 1000)}s", wait_ms)
+        }
+    }
+    .Some(Failure { kind: .RateLimit, why, wait_ms })
+}
+
+/// What one shard may do per minute, if that's limited.
+priv fn State.budget(s: State, w: Work) -> Option<u64> {
+    let c = s.config.strict_mode_config ?? { return .None }
+    if c.enabled != .Some(true) { return .None }
+    match w { .Read => c.read_rate_limit, .Write => c.write_rate_limit }
+}
+
+/// Takes the cost of some work out of the budget of a shard.
+priv fn Slot.spend(s: Slot, w: Work, cost: u64, most: u64, now: u64) -> Option<Failure> {
+    let spent = std.sync.Shared.with<blooddb.shard.Shard, blooddb.shard.Spent>(s.shard, |x: blooddb.shard.Shard| -> blooddb.shard.Spent {
+        match w { .Read => x.reads.spend(cost, most, now), .Write => x.writes.spend(cost, most, now) }
+    })
+    overspent(w, cost, spent)
+}
+
+/// Lets a request read some shards, or refuses it if that costs more than is left for reads. `price`
+/// is only asked if there's a limit.
+pub fn State.spend_reads(s: State, places: [u64], price: || -> u64) needs { std.sys.Clock } fails { Failure } {
+    let most = s.budget(.Read) ?? { return }
+    if places.len() == 0 { return }
+    let (cost, now) = (price(), std.sys.Clock.now())
+    for at in places { if s.slots[at].spend(.Read, cost, most, now) is .Some(f) { fail f.clone() } }
+}
+
+/// Takes what a change costs out of the budgets of the shards that it goes to. If that's too much
+/// for one of them, no shard does anything.
+pub fn State.spend_writes(s: State, parts: [Part]) needs { std.sys.Clock } fails { Failure } {
+    let most = s.budget(.Write) ?? { return }
+    let now = std.sys.Clock.now()
+    let failures: Vec<Failure> = []
+    for p in parts {
+        let at = s.slot(p.shard) ?? { continue }
+        let price = 0u64
+        std.sync.Shared.with<blooddb.shard.Shard, ()>(s.slots[at].shard, |x: blooddb.shard.Shard| -> () { x.read(|o: blooddb.shard.Opened| -> () { price = p.change.price(o) }) })
+        if s.slots[at].spend(.Write, std.num.max<u64>(price + p.wrong, 1), most, now) is .Some(f) { failures.push(f.clone()) }
+    }
+    if all_in_one(failures, parts.len()) is .Some(f) { fail f.clone() }
+}
+
+/// What it costs a shard to get a name for vectors, and to lose one.
+pub const CREATE_COST: u64 = 2
+pub const DELETE_COST: u64 = 1
+
+/// Takes the cost of a change that isn't about points out of the budgets of all shards.
+pub fn State.spend_everywhere(s: State, cost: u64) needs { std.sys.Clock } fails { Failure } {
+    let most = s.budget(.Write) ?? { return }
+    let now = std.sys.Clock.now()
+    for i in 0..s.slots.len() { if s.slots[i].spend(.Write, cost, most, now) is .Some(f) { fail f.clone() } }
+}
+
+/// Gives all shards their full budgets back.
+pub fn State.refill(s: State) {
+    for i in 0..s.slots.len() {
+        std.sync.Shared.with<blooddb.shard.Shard, ()>(s.slots[i].shard, |x: blooddb.shard.Shard| -> () { x.reads.refill(); x.writes.refill() })
+    }
+}
+
+test "what can't be spent is told like Qdrant does" {
+    assert overspent(.Read, 3, .Done) is .None
+    assert overspent(.Write, 9, .Never) == .Some(Failure { kind: .RateLimit, why: "Write rate limit exceeded, request larger than rate limiter capacity, please try to split your request" })
+    let later = overspent(.Read, 3, .Later { left: 0.96, wait_ns: 19_999_999_999 })
+    assert later == .Some(Failure { kind: .RateLimit, why: "Read rate limit exceeded: Operation requires 3 tokens but only 1.0 were available. Retry after 20s", wait_ms: 20000 })
+    // A wait of 20 seconds and very little is still shown as more than 20 seconds.
+    let longer = overspent(.Read, 3, .Later { left: 12.34, wait_ns: 20_000_000_001 })
+    assert longer == .Some(Failure { kind: .RateLimit, why: "Read rate limit exceeded: Operation requires 3 tokens but only 12.3 were available. Retry after 21s", wait_ms: 20001 })
+}

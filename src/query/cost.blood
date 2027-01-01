@@ -1,0 +1,59 @@
+/// What reading costs, for the limits on how much clients may ask of a shard within a minute.
+namespace blooddb.query
+
+/// So many dimensions of a sparse vector cost as much as a whole dense one.
+priv const DIMS_PER_TOKEN: u64 = 64
+
+/// The price of looking through points that a filter lets through.
+pub fn look_cost(filter: Option<blooddb.api.Filter>) -> u64 { if filter is .Some(f) { 1 + f.count() } else { 1 } }
+
+priv fn vector_cost(v: blooddb.api.Vector) -> u64 {
+    match v {
+        .Sparse(x) => blooddb.math.steps(x.indices.len(), DIMS_PER_TOKEN),
+        .MultiDense(rows) => rows.len(),
+        .Dense(_) | .Document(_) | .Image(_) | .Object(_) => 1,
+    }
+}
+
+/// The price of comparing points with all vectors of a query.
+pub fn Likeness.cost(l: Likeness) -> u64 {
+    let sum = 0u64
+    for v in l.vectors { sum = sum + vector_cost(v) }
+    sum
+}
+
+/// The price of a search. Ranking points again that others found is free.
+pub fn Ask.cost(a: Ask) -> u64 {
+    if a.sources.len() > 0 {
+        let sum = 0u64
+        for x in a.sources { sum = sum + x.cost() }
+        return sum
+    }
+    let own = match a.what {
+        .Like(l) => l.cost(),
+        .Diverse { like, .. } => like.cost(),
+        .Ids | .Order(_) | .Random | .Text(_) => 1,
+        // These rank what others found, but there are no others.
+        .Places { .. } | .Scores { .. } | .Formula(_) => 0,
+    }
+    if a.filter is .Some(f) { own + f.count() } else { own }
+}
+
+priv fn cost_of_like(vectors: Vec<blooddb.api.Vector>) -> u64 { ask_for(.Like(Likeness { using: "", way: .Nearest, vectors: vectors.clone() }), []).cost() }
+
+test "what searches cost depends on their vectors" {
+    assert cost_of_like([.Dense([1.0, 2.0])]) == 1
+    assert cost_of_like([.MultiDense([[1.0], [2.0], [3.0]]), .Dense([1.0])]) == 4
+    assert cost_of_like([.Sparse(blooddb.api.SparseVector { indices: [x for x in 0u32..65], values: [] })]) == 2
+    assert cost_of_like([.Sparse(blooddb.api.SparseVector { indices: [], values: [] })]) == 0
+}
+
+test "only searches that look at all points cost something, with all conditions that count for them" {
+    let .Ok(f) = try blooddb.json.parse<blooddb.api.Filter>(r#"{"must":[{"has_id":[1]},{"must":[{"has_id":[2]},{"has_id":[3]}]}]}"#) else { assert false; return }
+    let leaf = Ask { filter: .Some(f.clone()), ..ask_for(.Random, []) }
+    assert leaf.cost() == 4
+    assert ask_for(.Places { k: 2, weights: .None }, [leaf.clone(), ask_for(.Ids, [])]).cost() == 5
+    assert Ask { filter: .Some(f.clone()), ..ask_for(.Places { k: 2, weights: .None }, [leaf]) }.cost() == 4
+    assert look_cost(.Some(f)) == 4
+    assert look_cost(.None) == 1
+}

@@ -20,8 +20,10 @@ priv const ROUND_NS: u64 = 1_000_000_000
 priv fn care(move j: Job) needs { std.sys.Net } {
     let Job { server, hub } = move j
     std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () {
+        let round = 0u64
         loop {
-            std.sync.Shared.with<blooddb.rest.Server, ()>(server, |s: blooddb.rest.Server| -> () { s.tend() })
+            std.sync.Shared.with<blooddb.rest.Server, ()>(server, |s: blooddb.rest.Server| -> () { s.tend(round) })
+            round = round + 1
             if h.rest(ROUND_NS) { break }
         }
     })

@@ -40,6 +40,9 @@ pub fn Quotas.resident(q: Quotas) -> Option<u64> {
     if n > 0 { .Some(n) } else { .None }
 }
 
+/// The share of the computer's memory that the server takes, in percent.
+pub fn Quotas.memory_percent(q: Quotas) -> Option<u64> needs { std.sys.Fs, Computer } { .Some(percent_of(q.resident()?, memory_size())?.to_u64()) }
+
 /// Other limits start with a clean slate.
 pub fn Quotas.set(q: Quotas, config: blooddb.api.QuotaConfig) {
     std.sync.Mutex.with<Gauges, ()>(q.now, |mut g: Gauges| -> () { g = Gauges { config, memory: Gauge { is_over: false, ..g.memory }, disk: Gauge { is_over: false, ..g.disk } } })

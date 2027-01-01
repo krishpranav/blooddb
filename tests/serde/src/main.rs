@@ -109,6 +109,8 @@ fn main() {
             "Any" => say::<serde_json::Value>(&text),
             "Bits64" => serde_json::to_string(&f64::from_bits(u64::from_str_radix(&text, 16).unwrap())).unwrap(),
             "Bits32" => serde_json::to_string(&f32::from_bits(u32::from_str_radix(&text, 16).unwrap())).unwrap(),
+            "Plain64" => f64::from_bits(u64::from_str_radix(&text, 16).unwrap()).to_string(),
+            "Plain32" => f32::from_bits(u32::from_str_radix(&text, 16).unwrap()).to_string(),
             "Quote" => format!("{text:?}"),
             _ => panic!("unknown kind {kind}"),
         };

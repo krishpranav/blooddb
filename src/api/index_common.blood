@@ -1,0 +1,57 @@
+/// What the parameters of all kinds of payload indexes have in common.
+namespace blooddb.api
+
+/// The path of the list whose objects an index is about, as the request has it.
+pub fn PayloadFieldSchema.nested(s: PayloadFieldSchema) -> Option<Path> {
+    let p = match s { .FieldType(_) => return .None, .FieldParams(p) => p }
+    match p {
+        .Keyword(x) => x.nested.clone(),
+        .Integer(x) => x.nested.clone(),
+        .Float(x) => x.nested.clone(),
+        .Geo(x) => x.nested.clone(),
+        .Text(x) => x.nested.clone(),
+        .Bool(x) => x.nested.clone(),
+        .Datetime(x) => x.nested.clone(),
+        .Uuid(x) => x.nested.clone(),
+    }
+}
+
+/// The same schema with the path of the list written as `list[]`, however the request has it.
+pub fn PayloadFieldSchema.normalized(s: PayloadFieldSchema) -> PayloadFieldSchema {
+    let nested: Option<Path> = match s.nested() { .Some(path) => .Some(path.array_key()), .None => return s.clone() }
+    let p = match s { .FieldType(_) => return s.clone(), .FieldParams(p) => p }
+    .FieldParams(match p {
+        .Keyword(x) => .Keyword(KeywordIndexParams { nested, ..x.clone() }),
+        .Integer(x) => .Integer(IntegerIndexParams { nested, ..x.clone() }),
+        .Float(x) => .Float(FloatIndexParams { nested, ..x.clone() }),
+        .Geo(x) => .Geo(GeoIndexParams { nested, ..x.clone() }),
+        .Text(x) => .Text(TextIndexParams { nested, ..x.clone() }),
+        .Bool(x) => .Bool(BoolIndexParams { nested, ..x.clone() }),
+        .Datetime(x) => .Datetime(DatetimeIndexParams { nested, ..x.clone() }),
+        .Uuid(x) => .Uuid(UuidIndexParams { nested, ..x.clone() }),
+    })
+}
+
+/// Whether an index is meant to keep points with the same value close to each other.
+pub fn PayloadFieldSchema.sorts_points(s: PayloadFieldSchema) -> bool {
+    let p = match s { .FieldType(_) => return false, .FieldParams(p) => p }
+    match p {
+        .Keyword(x) => x.is_tenant ?? false,
+        .Uuid(x) => x.is_tenant ?? false,
+        .Integer(x) => x.is_principal ?? false,
+        .Float(x) => x.is_principal ?? false,
+        .Datetime(x) => x.is_principal ?? false,
+        _ => false,
+    }
+}
+
+/// All parameters of an index, even if only its type is given.
+pub fn PayloadFieldSchema.expanded(s: PayloadFieldSchema) -> Option<PayloadSchemaParams> {
+    match s {
+        .FieldParams(p) => .Some(p.clone()),
+        .FieldType(kind) => {
+            let all: Option<PayloadSchemaParams> = try blooddb.json.parse<PayloadSchemaParams>("{\"type\":${blooddb.json.to_text(kind)}}")
+            all
+        }
+    }
+}

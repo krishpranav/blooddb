@@ -29,6 +29,11 @@ priv fn wanted_payload(w: Option<blooddb.api.WithPayloadInterface>, usual: bool)
 pub fn everything() -> Shown { Shown { payload: .Some(.Everything), vectors: .Some(.All), unknown: .None } }
 
 /// What a request wants to see. `usual`: whether that includes the payload if nothing is said.
+/// Whether more of the points is wanted than their ids and scores.
+pub fn shows_more(payload: Option<blooddb.api.WithPayloadInterface>, vector: blooddb.api.WithVector) -> bool {
+    !((payload is .None || payload is .Some(.Bool(false))) && vector is .Bool(false))
+}
+
 pub fn Shown.of(payload: Option<blooddb.api.WithPayloadInterface>, usual: bool, vector: blooddb.api.WithVector, schema: blooddb.segment.Schema) -> Shown {
     let shown = Shown { payload: wanted_payload(payload, usual), vectors: .None, unknown: .None }
     match vector {

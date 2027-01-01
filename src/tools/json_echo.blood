@@ -80,6 +80,8 @@ priv fn answer(kind: str, text: str) -> str {
         "Any" => echo_any(text),
         "Bits64" => blooddb.json.to_text(std.f64.from_bits(std.num.parse_u64_radix(text, 16) ?? 0)),
         "Bits32" => blooddb.json.to_text(std.f32.from_bits((std.num.parse_u64_radix(text, 16) ?? 0).to_u32())),
+        "Plain64" => blooddb.api.plain_number(std.f64.from_bits(std.num.parse_u64_radix(text, 16) ?? 0)),
+        "Plain32" => blooddb.api.plain_float(std.f32.from_bits((std.num.parse_u64_radix(text, 16) ?? 0).to_u32())),
         "Quote" => blooddb.json.in_quotes(text),
         _ => "unknown kind $kind",
     }

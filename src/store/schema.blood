@@ -28,53 +28,9 @@ priv fn first_schema(c: Config) -> blooddb.segment.Schema {
     blooddb.segment.Schema { vectors, fields: [] }
 }
 
-/// The path of the list whose objects an index is about, as the request has it.
-priv fn nested_of(s: blooddb.api.PayloadFieldSchema) -> Option<blooddb.api.Path> {
-    let p = match s { .FieldType(_) => return .None, .FieldParams(p) => p }
-    match p {
-        .Keyword(x) => x.nested.clone(),
-        .Integer(x) => x.nested.clone(),
-        .Float(x) => x.nested.clone(),
-        .Geo(x) => x.nested.clone(),
-        .Text(x) => x.nested.clone(),
-        .Bool(x) => x.nested.clone(),
-        .Datetime(x) => x.nested.clone(),
-        .Uuid(x) => x.nested.clone(),
-    }
-}
-
-/// The same schema with the path of the list written as `list[]`, however the request has it.
-pub fn normalized(s: blooddb.api.PayloadFieldSchema) -> blooddb.api.PayloadFieldSchema {
-    let nested: Option<blooddb.api.Path> = match nested_of(s) { .Some(path) => .Some(path.array_key()), .None => return s.clone() }
-    let p = match s { .FieldType(_) => return s.clone(), .FieldParams(p) => p }
-    .FieldParams(match p {
-        .Keyword(x) => .Keyword(blooddb.api.KeywordIndexParams { nested, ..x.clone() }),
-        .Integer(x) => .Integer(blooddb.api.IntegerIndexParams { nested, ..x.clone() }),
-        .Float(x) => .Float(blooddb.api.FloatIndexParams { nested, ..x.clone() }),
-        .Geo(x) => .Geo(blooddb.api.GeoIndexParams { nested, ..x.clone() }),
-        .Text(x) => .Text(blooddb.api.TextIndexParams { nested, ..x.clone() }),
-        .Bool(x) => .Bool(blooddb.api.BoolIndexParams { nested, ..x.clone() }),
-        .Datetime(x) => .Datetime(blooddb.api.DatetimeIndexParams { nested, ..x.clone() }),
-        .Uuid(x) => .Uuid(blooddb.api.UuidIndexParams { nested, ..x.clone() }),
-    })
-}
-
-/// Whether an index is meant to keep points with the same value close to each other.
-priv fn sorts_points(s: blooddb.api.PayloadFieldSchema) -> bool {
-    let p = match s { .FieldType(_) => return false, .FieldParams(p) => p }
-    match p {
-        .Keyword(x) => x.is_tenant ?? false,
-        .Uuid(x) => x.is_tenant ?? false,
-        .Integer(x) => x.is_principal ?? false,
-        .Float(x) => x.is_principal ?? false,
-        .Datetime(x) => x.is_principal ?? false,
-        _ => false,
-    }
-}
-
 /// Refuses an index for the objects of a list if the field isn't inside of them.
 priv fn check_nested(field: blooddb.api.Path, s: blooddb.api.PayloadFieldSchema) fails { Failure } {
-    let nested = nested_of(s) ?? { return }
+    let nested = s.nested() ?? { return }
     let list = nested.array_key()
     let levels = 0u64
     for step in list.rest { match step { .Index(_) | .All => { levels = levels + 1 }, .Key(_) => () } }
@@ -82,30 +38,29 @@ priv fn check_nested(field: blooddb.api.Path, s: blooddb.api.PayloadFieldSchema)
     if field.strip_prefix(list) is .None {
         fail bad_request("field `${field.text()}` must be inside the elements of nested `${nested.text()}`, like `${list.text()}.price`")
     }
-    if sorts_points(s) { fail bad_request("nested `${nested.text()}` can't be combined with `is_tenant` or `is_principal`") }
+    if s.sorts_points() { fail bad_request("nested `${nested.text()}` can't be combined with `is_tenant` or `is_principal`") }
+}
+
+/// Whether a field has an index already that is just as wanted.
+priv fn State.has_index(s: State, field: blooddb.api.Path, wanted: blooddb.api.PayloadFieldSchema) -> bool {
+    if s.schema.field(field) is .Some(i) { s.schema.fields[i].schema.expanded() == wanted.expanded() } else { false }
+}
+
+/// Whether a request for an index asks for nothing new.
+pub fn Collection.has_index(c: Collection, field: blooddb.api.Path, wanted: Option<blooddb.api.PayloadFieldSchema>) -> bool {
+    let schema = match wanted { .Some(x) => x.normalized(), .None => return false }
+    c.with<bool>(|s: State| -> bool { s.has_index(field, schema) })
 }
 
 /// Makes an index for a payload field. One that's there already in the same form stays.
-/// All parameters of an index, even if only its type is given.
-priv fn expanded(s: blooddb.api.PayloadFieldSchema) -> Option<blooddb.api.PayloadSchemaParams> {
-    match s {
-        .FieldParams(p) => .Some(p.clone()),
-        .FieldType(kind) => {
-            let all: Option<blooddb.api.PayloadSchemaParams> = try blooddb.json.parse<blooddb.api.PayloadSchemaParams>("{\"type\":${blooddb.json.to_text(kind)}}")
-            all
-        }
-    }
-}
-
 pub fn Collection.create_index(c: Collection, field: blooddb.api.Path, wanted: Option<blooddb.api.PayloadFieldSchema>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
-    let schema = match wanted { .Some(s) => normalized(s), .None => fail bad_request("Can't auto-detect field type, please specify `field_schema` in the request") }
+    let schema = match wanted { .Some(s) => s.normalized(), .None => fail bad_request("Can't auto-detect field type, please specify `field_schema` in the request") }
     check_nested(field, wanted ?? schema)?
     c.replace(|s: State| -> Result<Next, Failure> { try s.with_index(field, schema) })?
 }
 
 priv fn State.with_index(s: State, field: blooddb.api.Path, wanted: blooddb.api.PayloadFieldSchema) -> Next needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
-    let at = s.schema.field(field)
-    if at is .Some(i) && expanded(s.schema.fields[i].schema) == expanded(wanted) {
+    if s.has_index(field, wanted) {
         let outcome = s.apply_to_all(.Nothing)?
         return Next { state: s.with_config(s.config, s.schema, s.next_number), outcome }
     }

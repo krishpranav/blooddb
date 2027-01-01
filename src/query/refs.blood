@@ -84,10 +84,19 @@ priv fn vectors_of(o: blooddb.shard.Opened, spot: blooddb.shard.Spot, names: [st
     out
 }
 
+/// How many different ones there are.
+pub fn count_ids(ids: [blooddb.api.PointId]) -> u64 {
+    let seen: std.Set<blooddb.api.PointId> = std.Set.new<blooddb.api.PointId>()
+    for id in ids { let _ = seen.insert(id) }
+    seen.len()
+}
+
 /// Looks up the points in their collection.
-priv fn Origin.fill(mut g: Origin, s: blooddb.store.State) fails { blooddb.store.Failure } {
+priv fn Origin.fill(mut g: Origin, s: blooddb.store.State) needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let wrong: Option<blooddb.store.Failure> = .None
-    s.read(s.places(g.shard_key)?, |o: blooddb.shard.Opened| -> () {
+    let places = s.places(g.shard_key)?
+    s.spend_reads(places, || -> u64 { count_ids(g.ids) })?
+    s.read(places, |o: blooddb.shard.Opened| -> () {
         for id in g.ids {
             if wrong is .Some(_) || g.found.contains(id) { continue }
             let spot = o.find(id) ?? { continue }
@@ -100,8 +109,23 @@ priv fn Origin.fill(mut g: Origin, s: blooddb.store.State) fails { blooddb.store
     if wrong is .Some(f) { fail f.clone() }
 }
 
+/// Why nothing can be looked up in a collection that doesn't exist.
+priv fn no_origin(name: str) -> blooddb.store.Failure { blooddb.store.not_found("Collection $name not found") }
+
+/// Checks that the collection that examples come from exists, even if none are looked up in it.
+pub fn check_origin(store: blooddb.store.Store, from: Option<blooddb.api.LookupLocation>) fails { blooddb.store.Failure } {
+    if from is .Some(x) { if !store.has(x.collection) { fail no_origin(x.collection) } }
+}
+
+/// [[check_origin]] for a search and all those that it starts with, the last ones first.
+pub fn check_origins(store: blooddb.store.Store, p: blooddb.api.Prefetch) fails { blooddb.store.Failure } {
+    check_origin(store, p.lookup_from)?
+    let before = p.prefetch ?? []
+    for i in 0..before.len() { check_origins(store, before[before.len() - 1 - i])? }
+}
+
 /// Looks up all points that were noted. `s`: the collection that is searched.
-pub fn Refs.fetch(mut r: Refs, store: blooddb.store.Store, s: blooddb.store.State) fails { blooddb.store.Failure } {
+pub fn Refs.fetch(mut r: Refs, store: blooddb.store.Store, s: blooddb.store.State) needs { std.sys.Clock } fails { blooddb.store.Failure } {
     for i in 0..r.origins.len() {
         let name = r.origins[i].collection.clone() ?? { r.origins[i].fill(s)?; continue }
         let done = try store.with<Result<(), blooddb.store.Failure>>(name, |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> {
@@ -110,7 +134,7 @@ pub fn Refs.fetch(mut r: Refs, store: blooddb.store.Store, s: blooddb.store.Stat
         match done {
             .Ok(.Ok(_)) => (),
             .Ok(.Err(f)) => fail f.clone(),
-            .Err(_) => fail blooddb.store.not_found("Collection $name not found"),
+            .Err(_) => fail no_origin(name),
         }
     }
 }

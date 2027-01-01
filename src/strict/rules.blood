@@ -1,0 +1,130 @@
+/// What a collection in strict mode lets requests do. The texts, and the order of the checks, are
+/// those of Qdrant.
+namespace blooddb.strict
+
+/// The rules of one collection.
+pub struct Rules { s: view blooddb.store.State, config: view blooddb.api.StrictModeConfig }
+
+/// A request that has to keep to rules.
+pub trait Limited {
+    fn keep_to(x: Self, rules: Rules) fails { blooddb.store.Failure }
+    /// Whether the computer may need more memory for it. Deleting isn't such a request, so that it's
+    /// always possible.
+    fn needs_memory(x: Self) -> bool
+}
+
+fn refused(why: str, help: str) -> blooddb.store.Failure { blooddb.store.bad_request("$why. Help: $help") }
+
+priv fn too_much(name: str, value: str, most: str) -> blooddb.store.Failure {
+    refused("Limit exceeded $value > $most for \"$name\"", "Reduce the \"$name\" parameter to or below $most.")
+}
+
+fn keep_below(name: str, value: u64, most: Option<u64>) fails { blooddb.store.Failure } {
+    if most is .Some(n) && value > n { fail too_much(name, "$value", "$n") }
+}
+
+pub fn Rules.limit(r: Rules, n: u64) fails { blooddb.store.Failure } { keep_below("limit", n, r.config.max_query_limit)? }
+
+priv fn Rules.timeout(r: Rules, seconds: Option<u64>) fails { blooddb.store.Failure } {
+    if seconds is .Some(n) { keep_below("timeout", n, r.config.max_timeout)? }
+}
+
+pub fn Rules.exact(r: Rules, is_exact: bool) fails { blooddb.store.Failure } {
+    if is_exact && r.config.search_allow_exact is .Some(false) { fail refused("Exact search disabled!", "Set exact=false.") }
+}
+
+/// Limits for filters, whatever has an index.
+priv fn Rules.size(r: Rules, f: blooddb.api.Filter) fails { blooddb.store.Failure } {
+    if substring_field(f) is .Some(path) {
+        fail refused("Substring matching is not allowed, used for \"${path.text()}\": it scans every value of the field, with or without an index", "Use a prefix match or a full-text match instead.")
+    }
+    let (count, largest) = (f.count(), f.largest())
+    if r.config.filter_max_conditions is .Some(n) && count > n { fail refused("Filter condition limit reached ($count > $n)", "Reduce the amount of conditions of your filter.") }
+    if r.config.condition_max_size is .Some(n) && largest > n { fail refused("Condition size limit reached ($largest > $n)", "Reduce the size of your condition.") }
+}
+
+pub fn Gap.failure(g: Gap, what: str) -> blooddb.store.Failure {
+    refused("Index required but not found for \"${g.path.text()}\" of one of the following types: [${g.names()}]", "Create an index for this key or use a different $what.")
+}
+
+priv fn Rules.filter(r: Rules, filter: Option<blooddb.api.Filter>, may_lack_index: Option<bool>) fails { blooddb.store.Failure } {
+    let f = filter ?? { return }
+    r.size(f)?
+    if may_lack_index is .Some(false) && gap_of_filter(r.s.schema.fields, f) is .Some(gap) { fail gap.failure("filter") }
+}
+
+/// Checks the filter of a request that reads.
+pub fn Rules.read_filter(r: Rules, f: Option<blooddb.api.Filter>) fails { blooddb.store.Failure } { r.filter(f, r.config.unindexed_filtering_retrieve)? }
+
+/// Checks the filter of a request that changes points.
+pub fn Rules.write_filter(r: Rules, f: Option<blooddb.api.Filter>) fails { blooddb.store.Failure } { r.filter(f, r.config.unindexed_filtering_update)? }
+
+/// Whether only points that have one of some values for one of the fields are let through.
+priv fn is_bound(f: Option<blooddb.api.Filter>, fields: [str]) -> bool {
+    let must = (f ?? { return false }).must ?? { return false }
+    for c in must {
+        if c is .Field(x) && (x.r#match is .Some(.Value(_)) || x.r#match is .Some(.Any(_))) && fields.find_index(|name: str| -> bool { name == x.key.text() }) is .Some(_) { return true }
+    }
+    false
+}
+
+/// Checks that a request only reads the points of some tenants, if the collection has tenants.
+pub fn Rules.tenants(r: Rules, f: Option<blooddb.api.Filter>) fails { blooddb.store.Failure } {
+    if !(r.config.require_tenant_filter ?? false) { return }
+    let names: Vec<str> = []
+    for x in r.s.schema.fields { if x.schema.sorts_points() { names.push(x.path.text()) } }
+    if names.len() == 0 || is_bound(f, names) { return }
+    names.sort()
+    let shown = std.text.join(["\"$name\"" for name in names], ", ")
+    fail refused("Request is not restricted to tenants, tenant keys: [$shown]", "Add a `match` condition on a tenant key to the top-level `must` of the filter.")
+}
+
+pub fn Rules.params(r: Rules, params: Option<blooddb.api.SearchParams>) fails { blooddb.store.Failure } {
+    let p = params ?? { return }
+    if p.quantization is .Some(q) && q.oversampling is .Some(x) && r.config.search_max_oversampling is .Some(most) && x > most {
+        fail too_much("oversampling", blooddb.api.plain_number(x), blooddb.api.plain_number(most))
+    }
+    if p.hnsw_ef is .Some(ef) { keep_below("hnsw_ef", ef, r.config.search_max_hnsw_ef)? }
+    if p.idf is .Some(.Corpus(x)) { r.read_filter(.Some(x.corpus.clone()))? }
+    r.exact(p.exact)?
+}
+
+/// What the computer says about its memory, in percent. Nothing if nobody knows.
+priv fn Rules.memory(r: Rules, used: Option<u64>) fails { blooddb.store.Failure } {
+    let (.Some(most), .Some(n)) = (r.config.max_resident_memory_percent, used) else { return }
+    if n < most.to_u64() { return }
+    fail refused("Resident memory usage is at $n% of total memory, exceeding the configured limit of $most%", "Reduce memory usage (e.g. delete points or drop collections), or raise `max_resident_memory_percent` in the strict mode config of this collection.")
+}
+
+/// The rules for requests to a collection, none if it isn't in strict mode.
+priv fn with_rules(s: blooddb.store.State, f: |Rules| -> Result<(), blooddb.store.Failure>) fails { blooddb.store.Failure } {
+    if s.config.strict_mode_config is .Some(config) && (config.enabled ?? false) { f(Rules { s, config })? }
+}
+
+/// Fails if a request doesn't keep to the rules of a collection. `memory`: the share of the
+/// computer's memory that the server takes, in percent, if anybody knows.
+pub fn check<T: Limited>(s: blooddb.store.State, x: T, timeout: Option<u64>, memory: Option<u64>) fails { blooddb.store.Failure } {
+    with_rules(s, |r: Rules| -> Result<(), blooddb.store.Failure> {
+        try {
+            x.keep_to(r)?
+            if x.needs_memory() { r.memory(memory)? }
+            r.timeout(timeout)?
+        }
+    })?
+}
+
+/// The same for searches that come together. There may only be so many of them.
+pub fn check_batch<T: Limited>(s: blooddb.store.State, all: [T], timeout: Option<u64>) fails { blooddb.store.Failure } {
+    with_rules(s, |r: Rules| -> Result<(), blooddb.store.Failure> {
+        try {
+            keep_below("search batch size", all.len(), r.config.search_max_batchsize)?
+            for x in all { x.keep_to(r)? }
+            r.timeout(timeout)?
+        }
+    })?
+}
+
+/// The same for requests that only name points: all that counts is how long they may take.
+pub fn check_timeout(s: blooddb.store.State, timeout: Option<u64>) fails { blooddb.store.Failure } {
+    with_rules(s, |r: Rules| -> Result<(), blooddb.store.Failure> { try r.timeout(timeout) })?
+}

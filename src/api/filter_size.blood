@@ -1,0 +1,58 @@
+/// How big filters are.
+namespace blooddb.api
+
+/// Goes through the conditions of a filter itself, in the order in which Qdrant checks them.
+pub fn Filter.each(f: Filter, visit: |Condition| -> ()) {
+    if f.must is .Some(all) { for c in all { visit(c) } }
+    if f.must_not is .Some(all) { for c in all { visit(c) } }
+    if f.should is .Some(all) { for c in all { visit(c) } }
+    if f.min_should is .Some(m) { for c in m.conditions { visit(c) } }
+}
+
+priv fn Condition.count(c: Condition) -> u64 { match c { .Nested(x) => x.nested.filter.count(), .Filter(f) => f.count(), _ => 1 } }
+
+/// How many conditions there are. Those that only hold others count as many as they hold.
+pub fn Filter.count(f: Filter) -> u64 {
+    let n = 0u64
+    f.each(|c: Condition| -> () { n = n + c.count() })
+    n
+}
+
+priv fn AnyVariants.len(x: AnyVariants) -> u64 { match x { .Strings(all) => all.len(), .Integers(all) => all.len() } }
+
+priv fn Condition.size(c: Condition) -> u64 {
+    match c {
+        .Field(x) => match x.r#match {
+            .Some(.Any(m)) => m.any.len(),
+            .Some(.Except(m)) => m.except.len(),
+            _ => 0,
+        },
+        .HasId(x) => x.has_id.len(),
+        .Nested(x) => x.nested.filter.largest(),
+        .Filter(f) => f.largest(),
+        _ => 0,
+    }
+}
+
+/// How many values or ids the longest list has that a condition compares with.
+pub fn Filter.largest(f: Filter) -> u64 {
+    let most = 0u64
+    f.each(|c: Condition| -> () { most = std.num.max<u64>(most, c.size()) })
+    most
+}
+
+test "conditions are counted where they are" {
+    let .Ok(f) = try blooddb.json.parse<Filter>(r#"{
+        "must": [{"key": "a", "match": {"value": 1}}, {"must": [{"has_id": [1, 2]}, {"is_empty": {"key": "b"}}]}],
+        "must_not": [{"nested": {"key": "c", "filter": {"should": [{"key": "d", "match": {"any": ["x", "y", "z"]}}, {"key": "e", "match": {"except": [1]}}, {}]}}}],
+        "min_should": {"conditions": [{"has_vector": "v"}], "min_count": 1}
+    }"#) else { assert false; return }
+    assert f.count() == 6
+    assert f.largest() == 3
+}
+
+test "an empty filter has no conditions" {
+    let f = Filter.all_of([])
+    assert f.count() == 0
+    assert f.largest() == 0
+}

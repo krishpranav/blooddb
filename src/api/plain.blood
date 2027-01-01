@@ -1,32 +1,68 @@
 /// Numbers in messages, as Rust prints them.
 namespace blooddb.api
 
+/// A number as its digits and the place of the last one: 1.25 is 125 and -2.
+priv struct Decimal { is_negative: bool, digits: u64, place: i64 }
+
+/// Reads a number that the JSON writer wrote, which has at most 17 digits that count.
+priv fn Decimal.read(text: str) -> Decimal {
+    let is_negative = text.starts_with("-")
+    let from = if is_negative { 1u64 } else { 0 }
+    let e = std.bytes.find_byte(text, from, text.len(), 'e')
+    let point = std.bytes.find_byte(text, from, e, '.')
+    let exponent = if e == text.len() { 0 } else { std.num.parse_i64(text[e + 1..].clone().replace("+", "")) ?? 0 }
+    let digits = std.num.parse_u64(text[from..e].clone().replace(".", "")) ?? 0
+    if digits == 0 { return Decimal { is_negative, digits, place: 0 } }
+    let place = if point == e { exponent } else { exponent - (e - point - 1).to_i64() }
+    while digits % 10 == 0 { digits = digits / 10; place = place + 1 }
+    Decimal { is_negative, digits, place }
+}
+
+/// Whether `x` lies exactly in the middle between `d` and the number with a last digit one higher.
+priv fn Decimal.is_half_below(d: Decimal, x: f64) -> bool {
+    let bits = x.to_bits()
+    let (high, low) = (bits >> 52 & 2047, bits & (1 << 52) - 1)
+    if low == 0 && high == 0 { return false }
+    // x is an odd number times a power of two.
+    let odd = if high == 0 { low } else { low | 1 << 52 }
+    let power = std.num.max<u64>(high, 1).to_i64() - 1075
+    while odd % 2 == 0 { odd = odd / 2; power = power + 1 }
+    let middle = d.digits * 10 + 5
+    if power != d.place - 1 { return false }
+    // The middle is odd too, so it can only be the same number if the powers of five are as well.
+    let (small, big) = if power < 0 { (odd, middle) } else { (middle, odd) }
+    for _ in 0..power.abs() { if small > big { return false }; small = small * 5 }
+    small == big
+}
+
+priv fn Decimal.text(d: Decimal) -> str {
+    let sign = if d.is_negative { "-" } else { "" }
+    let digits = "${d.digits}"
+    if d.place >= 0 { return "$sign$digits${"0".repeat(d.place.to_u64())}" }
+    let after = (-d.place).to_u64()
+    if digits.len() <= after { return "${sign}0.${"0".repeat(after - digits.len())}$digits" }
+    "$sign${digits[..digits.len() - after]}.${digits[digits.len() - after..]}"
+}
+
+/// JSON prefers an even last digit if two numbers are equally close. Messages have the higher one.
+priv fn plain(json: str, x: f64) -> str {
+    let d = Decimal.read(json)
+    if d.is_half_below(x) { d.digits = d.digits + 1 }
+    d.text()
+}
+
 /// A number as Rust prints it: with the fewest digits that read back as the same number, never with
 /// an exponent, and without a fraction if it has none.
 pub fn plain_number(x: f64) -> str {
     if std.f64.is_nan(x) { return "NaN" }
     if !std.f64.is_finite(x) { return if x > 0.0 { "inf" } else { "-inf" } }
-    without_exponent(blooddb.json.to_text(x))
+    plain(blooddb.json.to_text(x), x)
 }
 
 /// [[plain_number]] for a shorter float, which needs fewer digits.
 pub fn plain_float(x: f32) -> str {
     if !std.f32.is_finite(x) { return plain_number(x.to_f64()) }
-    without_exponent(blooddb.json.to_text(x))
-}
-
-/// Rewrites a number like `-1.25e-7`, which has one digit before its point.
-priv fn without_exponent(text: str) -> str {
-    let e = std.bytes.find_byte(text, 0, text.len(), 'e')
-    let digits = if text[..e].ends_with(".0") { text[..e - 2].clone() } else { text[..e].clone() }
-    if e == text.len() { return digits }
-    let exponent = std.num.parse_i64(text[e + 1..].clone().replace("+", "")) ?? 0
-    let sign = if digits.starts_with("-") { "-" } else { "" }
-    let plain = digits[sign.len()..].clone().replace(".", "")
-    if exponent < 0 { return "${sign}0.${"0".repeat((-exponent - 1).to_u64())}$plain" }
-    let whole = exponent.to_u64() + 1
-    if plain.len() <= whole { return "$sign$plain${"0".repeat(whole - plain.len())}" }
-    "$sign${plain[..whole]}.${plain[whole..]}"
+    plain(blooddb.json.to_text(x), x.to_f64())
 }
 
 test "numbers in messages never have an exponent" {
@@ -40,5 +76,17 @@ test "numbers in messages never have an exponent" {
     assert plain_number(5e-324) == "0.${"0".repeat(323)}5"
     assert plain_number(std.f64.NEG_INFINITY) == "-inf"
     assert plain_float(std.f32.NAN) == "NaN"
+    assert plain_number(0.0) == "0"
     assert plain_number(-0.0) == "-0"
+    assert plain_number(1230.0) == "1230"
+    assert plain_number(12.034) == "12.034"
+}
+
+test "of two equally close numbers, messages have the higher one" {
+    assert plain_float(256.0 / 1048576.0) == "0.00024414063"
+    assert blooddb.json.to_text(256.0f32 / 1048576.0) == "0.00024414062"
+    assert plain_float(-256.0 / 1048576.0) == "-0.00024414063"
+    assert plain_float(128.0 / 1048576.0) == "0.00012207031"
+    assert plain_float(384.0 / 1048576.0) == "0.00036621094"
+    assert plain_number(256.0 / 1048576.0) == "0.000244140625"
 }

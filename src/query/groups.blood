@@ -98,7 +98,7 @@ priv fn Groups.conditions(g: Groups, places: [u64], is_any: bool) -> Vec<blooddb
 }
 
 priv fn Groups.condition(g: Groups, m: blooddb.api.Match) -> blooddb.api.Condition {
-    .Field(blooddb.api.FieldCondition { key: g.wanted.field.clone(), r#match: .Some(m.clone()), range: .None, geo_bounding_box: .None, geo_radius: .None, geo_polygon: .None, values_count: .None, is_empty: .None, is_null: .None })
+    .Field(blooddb.api.FieldCondition { r#match: .Some(m.clone()), ..blooddb.api.FieldCondition.about(g.wanted.field) })
 }
 
 /// The same search for points that `f` lets through as well, and with more of them from each of its
@@ -125,9 +125,11 @@ priv fn Groups.next(g: Groups, a: Ask, is_filling: bool) -> Ask {
 }
 
 /// Carries out up to [[MOST_SEARCHES]] searches. Returns whether all groups are full.
-priv fn Ground.gather_groups(w: Ground, mut g: Groups, a: Ask, is_filling: bool, mut random: std.rand.Rng) -> bool fails { blooddb.store.Failure } {
+priv fn Ground.gather_groups(w: Ground, mut g: Groups, a: Ask, is_filling: bool, mut random: std.rand.Rng) -> bool needs { std.sys.Clock } fails { blooddb.store.Failure } {
     for _ in 0..MOST_SEARCHES {
-        let hits = w.run(g.next(a, is_filling), false, mut random)?
+        let next = g.next(a, is_filling)
+        w.spend(|| -> u64 { next.cost() })?
+        let hits = w.run(next, false, mut random)?
         for h in hits { g.add(h, w.o) }
         if g.best().count(|at: u64| -> bool { g.is_full(at) }) >= g.wanted.limit { return true }
         if hits.len() == 0 { return false }
@@ -139,7 +141,7 @@ priv fn Ground.gather_groups(w: Ground, mut g: Groups, a: Ask, is_filling: bool,
 priv fn Ground.group_rank(w: Ground, a: Ask) -> Option<Rank> { if a.what is .Random { .None } else { .Some(rank_of(a.what, w.o.schema)) } }
 
 /// The best groups of the points that a search finds, each with its best points.
-pub fn Ground.group(w: Ground, a: Ask, wanted: Grouping, mut random: std.rand.Rng) -> Vec<Group> fails { blooddb.store.Failure } {
+pub fn Ground.group(w: Ground, a: Ask, wanted: Grouping, mut random: std.rand.Rng) -> Vec<Group> needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let g = Groups { wanted: wanted.clone(), route: blooddb.payload.Route.of(wanted.field), rank: w.group_rank(a), all: [], places: std.Map.new<GroupValue, u64>(), ids: std.Set.new<blooddb.api.PointId>() }
     if wanted.limit == 0 || wanted.size == 0 { return [] }
     if !w.gather_groups(mut g, a, false, mut random)? { let _ = w.gather_groups(mut g, a, true, mut random)? }

@@ -46,10 +46,10 @@ priv fn belonging(c: blooddb.store.State, name: str, shard: u32, wanted: Option<
     let w = wanted ?? { return filter.clone() }
     if c.slot(w.expected_shard_id) is .None { fail blooddb.store.bad_request("shard ${w.expected_shard_id} does not exist in collection $name") }
     if w.expected_shard_id == shard { return filter.clone() }
-    .Some(blooddb.api.Filter { should: .None, min_should: .None, must: .Some([blooddb.api.Condition.HasId(blooddb.api.HasIdCondition { has_id: [] })]), must_not: .None })
+    .Some(blooddb.api.Filter.all_of([.HasId(blooddb.api.HasIdCondition { has_id: [] })]))
 }
 
-pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply) fails { Refusal } {
+pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply) needs { std.sys.Clock } fails { Refusal } {
     let shard = plain_number(r.path[3], u32.MAX.to_u64(), "u32")?.to_u32()
     let name = r.path[1].clone()
     let o = Options.plainly(r.query)
@@ -60,12 +60,25 @@ pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply)
             s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_points(c, .Some(shard), wanted, mut reply.body) })?
         }
         .Scroll => {
-            let (_, x) = (o.of_read()?, r.read_plainly<ShardScroll>()?)
-            s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try scroll_shard(c, own, shard, x, mut reply) })?
+            let (timeout, x) = (o.of_read()?.timeout, r.read_plainly<ShardScroll>()?)
+            let body = blooddb.api.ScrollRequest { offset: x.offset, limit: x.limit, filter: x.filter.clone(), with_payload: x.with_payload.clone(), with_vector: x.with_vector.clone(), order_by: x.order_by.clone(), shard_key: .None }
+            let w = Wanted<blooddb.api.ScrollRequest> { name, body, timeout }
+            s.ask<blooddb.api.ScrollRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+                try {
+                    let filter = belonging(c, own, shard, x.hash_ring_filter, w.body.filter)?
+                    blooddb.query.write_scroll(c, .Some(shard), blooddb.api.ScrollRequest { filter, ..w.body.clone() }, mut reply.body)?
+                }
+            })?
         }
         .Count => {
-            let (_, x) = (o.of_read()?, r.read_plainly<ShardCount>()?)
-            s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try count_shard(c, own, shard, x, mut reply) })?
+            let (timeout, x) = (o.of_read()?.timeout, r.read_plainly<ShardCount>()?)
+            let w = Wanted<blooddb.api.CountRequest> { name, body: blooddb.api.CountRequest { filter: x.filter.clone(), exact: x.exact, shard_key: .None }, timeout }
+            s.ask<blooddb.api.CountRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+                try {
+                    let filter = belonging(c, own, shard, x.hash_ring_filter, w.body.filter)?
+                    reply.result(blooddb.api.CountResult { count: blooddb.query.count_points(c, .Some(shard), blooddb.api.CountRequest { filter, ..w.body.clone() })? })
+                }
+            })?
         }
         .CleanUp => {
             let is_waiting = o.flag("wait")? ?? false
@@ -75,17 +88,4 @@ pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply)
             reply.result(blooddb.api.UpdateResult { operation_id: .None, status: if is_waiting { .Completed } else { .Acknowledged } })
         }
     }
-}
-
-priv fn scroll_shard(c: blooddb.store.State, name: str, shard: u32, x: ShardScroll, mut reply: Reply) fails { blooddb.store.Failure } {
-    let wanted = blooddb.api.ScrollRequest {
-        offset: x.offset, limit: x.limit, filter: belonging(c, name, shard, x.hash_ring_filter, x.filter)?,
-        with_payload: x.with_payload.clone(), with_vector: x.with_vector.clone(), order_by: x.order_by.clone(), shard_key: .None,
-    }
-    blooddb.query.write_scroll(c, .Some(shard), wanted, mut reply.body)?
-}
-
-priv fn count_shard(c: blooddb.store.State, name: str, shard: u32, x: ShardCount, mut reply: Reply) fails { blooddb.store.Failure } {
-    let wanted = blooddb.api.CountRequest { filter: belonging(c, name, shard, x.hash_ring_filter, x.filter)?, exact: x.exact, shard_key: .None }
-    reply.result(blooddb.api.CountResult { count: blooddb.query.count_points(c, .Some(shard), wanted)? })
 }

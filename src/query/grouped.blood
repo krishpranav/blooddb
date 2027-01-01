@@ -36,7 +36,7 @@ priv fn GroupValue.id(v: GroupValue) -> Option<blooddb.api.PointId> {
 
 /// For each group the point of another collection whose id it has, ready to be written. Empty for
 /// groups without such a point.
-priv fn look_up(store: blooddb.store.Store, w: blooddb.api.WithLookupInterface, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> fails { blooddb.store.Failure } {
+priv fn look_up(store: blooddb.store.Store, w: blooddb.api.WithLookupInterface, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let wanted = match w {
         .Collection(name) => blooddb.api.WithLookup { collection_name: name.clone(), with_payload: .Some(.Bool(true)), with_vectors: .None },
         .WithLookup(x) => x.clone(),
@@ -51,12 +51,13 @@ priv fn look_up(store: blooddb.store.Store, w: blooddb.api.WithLookupInterface, 
     }
 }
 
-priv fn find_all(s: blooddb.store.State, w: blooddb.api.WithLookup, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> fails { blooddb.store.Failure } {
+priv fn find_all(s: blooddb.store.State, w: blooddb.api.WithLookup, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let out: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in groups]
     let ids = [g.value.id() for g in groups]
     if !ids.any(|id: Option<blooddb.api.PointId>| -> bool { id is .Some(_) }) { return out }
     let shown = Shown.of(w.with_payload, false, w.with_vectors.clone() ?? .Bool(false), s.schema)
     let (places, found) = (s.places(key)?, 0u64)
+    s.spend_reads(places, || -> u64 { ids.count(|id: Option<blooddb.api.PointId>| -> bool { id is .Some(_) }) })?
     s.read(places, |o: blooddb.shard.Opened| -> () {
         let site = site_of(o, s, places)
         for i in 0..ids.len() {
@@ -101,8 +102,16 @@ priv fn check_ranking(s: blooddb.store.State, a: Ask) fails { blooddb.store.Fail
     if s.schema.vector(using) is .None { fail s.no_such_vector(using) }
 }
 
+/// How many points are shown, those that are in several groups once for each.
+priv fn shown_in(groups: [Group]) -> u64 {
+    let sum = 0u64
+    for g in groups { sum = sum + g.hits.len() }
+    sum
+}
+
 /// Writes the groups that a question asks for. `name`: that of the collection.
-pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: str, q: GroupQuestion, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { blooddb.store.Failure } {
+pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: str, q: GroupQuestion, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {
+    check_origins(store, q.search.top)?
     q.search.check_texts(s.schema)?
     let refs = Refs.none()
     refs.add_all(q.search)
@@ -116,14 +125,15 @@ pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: s
     let random = numbers_for(ask.is_random())?
     let wrong: Option<blooddb.store.Failure> = .None
     s.read(places, |o: blooddb.shard.Opened| -> () {
-        let ground = Ground { o, config: s.config, count: places.len() }
+        let ground = Ground { o, s, places }
         if (try q.carry_out(store, ground, site_of(o, s, places), ask, is_idle, mut random, mut out)) is .Err(f) { wrong = .Some(f.clone()) }
     })
     if wrong is .Some(f) { fail f.clone() }
 }
 
-priv fn GroupQuestion.carry_out(q: GroupQuestion, store: blooddb.store.Store, g: Ground, w: Site, a: Ask, is_idle: bool, mut random: std.rand.Rng, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+priv fn GroupQuestion.carry_out(q: GroupQuestion, store: blooddb.store.Store, g: Ground, w: Site, a: Ask, is_idle: bool, mut random: std.rand.Rng, mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { blooddb.store.Failure } {
     let groups: Vec<Group> = if is_idle { [] } else { g.group(a, q.wanted, mut random)? }
+    if shows_more(q.search.payload, q.search.vector) { g.spend(|| -> u64 { shown_in(groups) })? }
     let lookups: Vec<std.bytes.Bytes> = if q.lookup is .Some(x) { look_up(store, x, q.search.shard_key, groups)? } else { [] }
     q.write(w, groups, lookups, mut out)?
 }

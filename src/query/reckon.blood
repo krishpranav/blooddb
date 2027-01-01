@@ -186,8 +186,7 @@ priv fn Sheet.work_out(s: Sheet, t: Term) -> f64 fails { blooddb.store.Failure }
 priv fn truths(o: blooddb.shard.Opened, conditions: [blooddb.api.Condition], spots: [blooddb.shard.Spot]) -> Vec<bool> {
     let out = std.Vec.filled<bool>(conditions.len() * spots.len(), false)
     for i in 0..conditions.len() {
-        let only: Vec<blooddb.api.Condition> = [conditions[i].clone()]
-        let rule = blooddb.filter.Rule.of(blooddb.api.Filter { should: .None, min_should: .None, must: .Some(only), must_not: .None }, o.schema)
+        let rule = blooddb.filter.Rule.of(blooddb.api.Filter.all_of([conditions[i].clone()]), o.schema)
         let k = 0u64
         while k < spots.len() {
             let part = spots[k].part

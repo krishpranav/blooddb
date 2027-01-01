@@ -12,6 +12,11 @@ priv struct Writer {
 pub struct Shard {
     priv now: std.sync.Mutex<std.sync.Shared<View>>,
     priv writer: std.sync.Mutex<Writer>,
+    /// The blocks that payloads took which are gone since [[Shard.settle]].
+    priv replaced: std.sync.Atomic<u64>,
+    /// What's left of the work that clients may ask for.
+    pub reads: Meter,
+    pub writes: Meter,
 }
 
 pub fn Shard.new(schema: blooddb.segment.Schema) -> Shard {
@@ -20,12 +25,15 @@ pub fn Shard.new(schema: blooddb.segment.Schema) -> Shard {
     Shard {
         now: std.sync.Mutex.new<std.sync.Shared<View>>(std.sync.Shared.new<View>(move view)),
         writer: std.sync.Mutex.new<Writer>(Writer { op: 0, next_piece: 0, busy: [] }),
+        replaced: std.sync.Atomic.new<u64>(0),
+        reads: Meter.new(),
+        writes: Meter.new(),
     }
 }
 
 /// Frees everything. Views that are still being read stay.
 pub fn Shard.close(move s: Shard) {
-    let Shard { now, writer } = move s
+    let Shard { now, writer, .. } = move s
     let _ = std.sync.Mutex.into_inner<Writer>(move writer)
     let_go(std.sync.Mutex.into_inner<std.sync.Shared<View>>(move now))
 }
@@ -99,15 +107,32 @@ priv fn Shard.carry_out(s: Shard, mut w: Writer, view: std.sync.Shared<View>, go
     let segment: Option<blooddb.segment.Segment> = if points.len() == 0 { .None } else { .Some(make<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, w.op), specs)?) }
     let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
     if move segment is .Some(x) { added.push_linear(w.new_piece(move x)) }
-    mark(view, gone, w.op)
+    let _ = std.sync.Atomic.fetch_add<u64>(s.replaced, mark(view, gone, w.op), .Relaxed)
     s.publish(next_view(view, w.op, move added, [], schema))
 }
 
-/// Marks rows of a view as gone.
-priv fn mark(view: std.sync.Shared<View>, gone: [Spot], op: u64) {
-    if gone.len() == 0 { return }
-    open(view, |o: Opened| -> () { for spot in gone { o.parts[spot.part.to_u64()].table.segment.mark_gone(spot.row, op) } })
+/// Marks rows of a view as gone. Returns how many blocks their payloads take.
+priv fn mark(view: std.sync.Shared<View>, gone: [Spot], op: u64) -> u64 {
+    let blocks = 0u64
+    if gone.len() > 0 { open(view, |o: Opened| -> () { for spot in gone { blocks = blocks + o.parts[spot.part.to_u64()].table.segment.mark_gone(spot.row, op) } }) }
+    blocks
 }
+
+/// How much the points take. In Qdrant, payloads that were replaced keep their place until the next
+/// flush, and limits for the size are made with that in mind. So they count here too.
+pub fn Shard.sizes(s: Shard) -> blooddb.segment.Sizes {
+    let sum = blooddb.segment.Sizes { points: 0, vectors: 0, payload_blocks: std.sync.Atomic.load<u64>(s.replaced, .Relaxed) }
+    s.read(|o: Opened| -> () {
+        for p in o.parts {
+            let x = p.table.segment.sizes()
+            sum = blooddb.segment.Sizes { points: sum.points + x.points, vectors: sum.vectors + x.vectors, payload_blocks: sum.payload_blocks + x.payload_blocks }
+        }
+    })
+    sum
+}
+
+/// Forgets how much the payloads took that are gone by now.
+pub fn Shard.settle(s: Shard) { std.sync.Atomic.store<u64>(s.replaced, 0, .Relaxed) }
 
 priv fn Writer.new_piece(mut w: Writer, move segment: blooddb.segment.Segment) -> std.sync.Shared<Piece> {
     w.next_piece = w.next_piece + 1

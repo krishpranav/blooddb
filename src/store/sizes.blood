@@ -1,0 +1,22 @@
+/// How much space a collection takes, for the limits that clients can set.
+namespace blooddb.store
+
+pub fn State.sizes(s: State) -> blooddb.segment.Sizes {
+    let sum = blooddb.segment.Sizes { points: 0, vectors: 0, payload_blocks: 0 }
+    for i in 0..s.slots.len() {
+        let x = std.sync.Shared.with<blooddb.shard.Shard, blooddb.segment.Sizes>(s.slots[i].shard, |x: blooddb.shard.Shard| -> blooddb.segment.Sizes { x.sizes() })
+        sum = blooddb.segment.Sizes { points: sum.points + x.points, vectors: sum.vectors + x.vectors, payload_blocks: sum.payload_blocks + x.payload_blocks }
+    }
+    sum
+}
+
+/// Forgets how much space payloads took that are gone by now, see [[blooddb.shard.Shard.sizes]].
+pub fn Store.settle(s: Store) {
+    for name in s.names() {
+        let _ = try s.with<()>(name, |c: Collection| -> () {
+            c.with<()>(|now: State| -> () {
+                for i in 0..now.slots.len() { std.sync.Shared.with<blooddb.shard.Shard, ()>(now.slots[i].shard, |x: blooddb.shard.Shard| -> () { x.settle() }) }
+            })
+        })
+    }
+}

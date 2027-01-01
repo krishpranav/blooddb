@@ -1,0 +1,69 @@
+/// How much work a shard does per minute.
+namespace blooddb.shard
+
+priv const MINUTE: u64 = 60_000_000_000
+
+/// A bucket of tokens. Work takes tokens out, and time brings them back evenly: within a minute as
+/// many as the bucket holds. All there is to know of it is when it will be full again.
+pub struct Meter { priv full_at: std.sync.Atomic<u64> }
+
+/// What came of trying to take tokens out.
+@derive(Eq, Show)
+pub enum Spent {
+    Done,
+    /// More than the bucket holds.
+    Never,
+    /// Not enough tokens now, only `left`. After `wait_ns` there are.
+    Later { left: f64, wait_ns: u64 },
+}
+
+/// A full bucket.
+pub fn Meter.new() -> Meter { Meter { full_at: std.sync.Atomic.new<u64>(0) } }
+
+/// Fills the bucket.
+pub fn Meter.refill(m: Meter) { std.sync.Atomic.store<u64>(m.full_at, 0, .Relaxed) }
+
+/// Takes out `cost` tokens of a bucket that holds `most`, if they are there at the time `now`.
+pub fn Meter.spend(m: Meter, cost: u64, most: u64, now: u64) -> Spent {
+    if cost > most { return .Never }
+    let token_ns = MINUTE.to_f64() / most.to_f64()
+    loop {
+        let full_at = std.sync.Atomic.load<u64>(m.full_at, .Relaxed)
+        let from = std.num.max<u64>(full_at, now)
+        let left = most.to_f64() - (from - now).to_f64() / token_ns
+        if left < cost.to_f64() { return .Later { left: std.f64.max(left, 0.0), wait_ns: std.f64.round((cost.to_f64() - left) * token_ns).to_u64() } }
+        let next = from + (cost.to_f64() * token_ns).to_u64()
+        let (_, is_taken) = std.sync.Atomic.compare_exchange<u64>(m.full_at, full_at, next, .Relaxed, .Relaxed)
+        if is_taken { return .Done }
+    }
+}
+
+priv const START: u64 = 1_000_000_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+test "a meter starts full and has nothing left once all is spent" {
+    let m = Meter.new()
+    assert m.spend(3, 3, START) == .Done
+    assert m.spend(1, 3, START) == .Later { left: 0.0, wait_ns: 20 * SECOND }
+    assert m.spend(0, 3, START) == .Done
+    // What can never be there doesn't have to be waited for.
+    assert m.spend(4, 3, START) == .Never
+}
+
+test "tokens come back evenly, but never more than the meter holds" {
+    let m = Meter.new()
+    assert m.spend(6, 6, START) == .Done
+    assert m.spend(2, 6, START + 10 * SECOND) == .Later { left: 1.0, wait_ns: 10 * SECOND }
+    assert m.spend(2, 6, START + 20 * SECOND) == .Done
+    assert m.spend(6, 6, START + 1000 * SECOND) == .Done
+    assert m.spend(1, 6, START + 1000 * SECOND) == .Later { left: 0.0, wait_ns: 10 * SECOND }
+    m.refill()
+    assert m.spend(6, 6, START + 1000 * SECOND) == .Done
+}
+
+test "a limit that doesn't divide a minute evenly gives out every token" (seed: u64) {
+    let all = seed % 5000 + 1
+    let m = Meter.new()
+    for _ in 0..all { assert m.spend(1, all, START) == .Done }
+    assert !(m.spend(1, all, START) == .Done)
+}

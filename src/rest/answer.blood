@@ -90,8 +90,8 @@ priv fn send_failure(mut tx: std.bytes.Bytes, f: blooddb.store.Failure, time: f6
     let status = f.kind.status()
     if status == 304 { send(mut tx, status, "", [], w); return }
     let body = mistake(f.text(), time)
-    // Clients are told after how many seconds it's worth another try.
-    let more = if f.kind == .RateLimit { "retry-after: ${(f.wait_ms + 999) / 1000}\r\n" } else { "" }
+    // Clients are told after how many seconds it's worth another try, if it ever is.
+    let more = if f.kind == .RateLimit && f.wait_ms > 0 { "retry-after: ${blooddb.math.steps(f.wait_ms, 1000)}\r\n" } else { "" }
     send_head(mut tx, status, JSON, body.len(), more, w)
     tx.push_bytes(body.view_of())
 }

@@ -117,7 +117,10 @@ pub fn Collection.change(c: Collection, r: blooddb.api.UpdateCollection) fails {
     let _ = c.replace(|s: State| -> Result<Next, Failure> {
         let config = try s.config.changed(r)
         match config {
-            .Ok(x) => .Ok(Next { state: s.with_config(x, s.schema, s.next_number), outcome: Outcome { op: .None, failure: .None } }),
+            .Ok(x) => {
+                if r.strict_mode_config is .Some(_) { s.refill() }
+                .Ok(Next { state: s.with_config(x, s.schema, s.next_number), outcome: Outcome { op: .None, failure: .None } })
+            }
             .Err(e) => .Err(e),
         }
     })?

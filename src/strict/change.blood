@@ -1,0 +1,142 @@
+/// What the rules of a collection say about requests that change points, or what points can have.
+namespace blooddb.strict
+
+/// A size in the unit in which limits are shown.
+priv fn in_megabytes(bytes: u64) -> str { blooddb.api.plain_float(bytes.to_f32() / 1048576.0) }
+
+/// Checks that there may be more points, with as much as belongs to them.
+priv fn Rules.growth(r: Rules) fails { blooddb.store.Failure } {
+    let (vectors, payloads, points) = (r.config.max_collection_vector_size_bytes, r.config.max_collection_payload_size_bytes, r.config.max_points_count)
+    if vectors is .None && payloads is .None && points is .None { return }
+    let now = r.s.sizes()
+    if vectors is .Some(n) && now.vectors >= n { fail blooddb.store.bad_request("Max vector storage size limit of ${in_megabytes(n)}MB reached!") }
+    check_payloads(now, payloads)?
+    if points is .Some(n) && now.points >= n { fail blooddb.store.bad_request("Max points count limit of $n reached!") }
+}
+
+priv fn check_payloads(now: blooddb.segment.Sizes, most: Option<u64>) fails { blooddb.store.Failure } {
+    let n = most ?? { return }
+    if now.payload_blocks * blooddb.segment.PAYLOAD_BLOCK >= n { fail blooddb.store.bad_request("Max payload storage size limit of ${in_megabytes(n)}MB reached!") }
+}
+
+/// The limits that the settings have for the vectors with a name.
+priv fn Rules.most_rows(r: Rules, name: str) -> Option<u64> { r.config.multivector_config?.get(name)?.max_vectors }
+priv fn Rules.most_dims(r: Rules, name: str) -> Option<u64> { r.config.sparse_config?.get(name)?.max_length }
+
+priv fn Rules.rows(r: Rules, name: str, n: u64) fails { blooddb.store.Failure } {
+    if r.most_rows(name) is .Some(most) && n > most { fail blooddb.store.bad_request("Multivector '$name' has a limit of $most vectors, but $n were provided!") }
+}
+
+priv fn Rules.named_rows(r: Rules, name: str, v: blooddb.api.Vector) fails { blooddb.store.Failure } { if v is .MultiDense(x) { r.rows(name, x.len())? } }
+
+priv fn Rules.named_dims(r: Rules, name: str, v: blooddb.api.Vector) fails { blooddb.store.Failure } {
+    let .Sparse(x) = v else { return }
+    if r.most_dims(name) is .Some(most) && (x.indices.len() > most || x.values.len() > most) {
+        fail blooddb.store.bad_request("Sparse vector '$name' has a limit of $most indices, but ${x.indices.len()} were provided!")
+    }
+}
+
+/// Checks how many rows the vectors of a point have.
+priv fn Rules.rows_of(r: Rules, v: blooddb.api.VectorStruct) fails { blooddb.store.Failure } {
+    match v {
+        .MultiDense(x) => r.rows("", x.len())?,
+        .Named(all) => for (name, one) in all.items { r.named_rows(name, one)? },
+        .Single(_) | .Document(_) | .Image(_) | .Object(_) => (),
+    }
+}
+
+/// Checks how many dimensions the sparse vectors of a point have that aren't zero.
+priv fn Rules.dims_of(r: Rules, v: blooddb.api.VectorStruct) fails { blooddb.store.Failure } {
+    if v is .Named(all) { for (name, one) in all.items { r.named_dims(name, one)? } }
+}
+
+/// The same for the vectors of many points that come name by name.
+priv fn Rules.columns(r: Rules, v: blooddb.api.BatchVectorStruct) fails { blooddb.store.Failure } {
+    if v is .MultiDense(all) { for x in all { r.rows("", x.len())? } }
+    let .Named(names) = v else { return }
+    for (name, all) in names.items { for one in all { r.named_rows(name, one)? } }
+    for (name, all) in names.items { for one in all { r.named_dims(name, one)? } }
+}
+
+impl Limited for blooddb.api.PointInsertOperations {
+    fn keep_to(x: blooddb.api.PointInsertOperations, rules: Rules) fails { blooddb.store.Failure } {
+        let n = match x { .PointsList(list) => list.points.len(), .PointsBatch(b) => b.batch.ids.len() }
+        keep_below("upsert limit", n, rules.config.upsert_max_batchsize)?
+        rules.growth()?
+        match x {
+            .PointsBatch(b) => rules.columns(b.batch.vectors)?,
+            .PointsList(list) => {
+                for p in list.points { rules.rows_of(p.vector)? }
+                for p in list.points { rules.dims_of(p.vector)? }
+            }
+        }
+    }
+    fn needs_memory(_x: blooddb.api.PointInsertOperations) -> bool { true }
+}
+
+impl Limited for blooddb.api.UpdateVectors {
+    fn keep_to(x: blooddb.api.UpdateVectors, rules: Rules) fails { blooddb.store.Failure } {
+        keep_below("update limit", x.points.len(), rules.config.upsert_max_batchsize)?
+        rules.growth()?
+        for p in x.points { rules.rows_of(p.vector)? }
+        for p in x.points { rules.dims_of(p.vector)? }
+    }
+    fn needs_memory(_x: blooddb.api.UpdateVectors) -> bool { true }
+}
+
+impl Limited for blooddb.api.PointsSelector {
+    fn keep_to(x: blooddb.api.PointsSelector, rules: Rules) fails { blooddb.store.Failure } {
+        if x is .FilterSelector(f) { rules.write_filter(.Some(f.filter.clone()))? }
+    }
+    fn needs_memory(_x: blooddb.api.PointsSelector) -> bool { false }
+}
+
+impl Limited for blooddb.api.SetPayload {
+    fn keep_to(x: blooddb.api.SetPayload, rules: Rules) fails { blooddb.store.Failure } {
+        if rules.config.max_collection_payload_size_bytes is .Some(_) { check_payloads(rules.s.sizes(), rules.config.max_collection_payload_size_bytes)? }
+        rules.write_filter(x.filter)?
+    }
+    fn needs_memory(_x: blooddb.api.SetPayload) -> bool { true }
+}
+
+impl Limited for blooddb.api.DeletePayload {
+    fn keep_to(x: blooddb.api.DeletePayload, rules: Rules) fails { blooddb.store.Failure } { rules.write_filter(x.filter)? }
+    fn needs_memory(_x: blooddb.api.DeletePayload) -> bool { false }
+}
+
+impl Limited for blooddb.api.DeleteVectors {
+    fn keep_to(x: blooddb.api.DeleteVectors, rules: Rules) fails { blooddb.store.Failure } { rules.write_filter(x.filter)? }
+    fn needs_memory(_x: blooddb.api.DeleteVectors) -> bool { false }
+}
+
+impl Limited for blooddb.api.UpdateOperation {
+    fn keep_to(x: blooddb.api.UpdateOperation, rules: Rules) fails { blooddb.store.Failure } {
+        match x {
+            .Upsert(o) => o.upsert.keep_to(rules)?,
+            .Delete(o) => o.delete.keep_to(rules)?,
+            .SetPayload(o) => o.set_payload.keep_to(rules)?,
+            .OverwritePayload(o) => o.overwrite_payload.keep_to(rules)?,
+            .DeletePayload(o) => o.delete_payload.keep_to(rules)?,
+            .ClearPayload(o) => o.clear_payload.keep_to(rules)?,
+            .UpdateVectors(o) => o.update_vectors.keep_to(rules)?,
+            .DeleteVectors(o) => o.delete_vectors.keep_to(rules)?,
+        }
+    }
+    fn needs_memory(x: blooddb.api.UpdateOperation) -> bool {
+        match x { .Upsert(_) | .SetPayload(_) | .OverwritePayload(_) | .UpdateVectors(_) => true, .Delete(_) | .DeletePayload(_) | .ClearPayload(_) | .DeleteVectors(_) => false }
+    }
+}
+
+impl Limited for blooddb.api.CreateFieldIndex {
+    fn keep_to(_x: blooddb.api.CreateFieldIndex, rules: Rules) fails { blooddb.store.Failure } {
+        if rules.config.max_payload_index_count is .Some(most) && rules.s.schema.fields.len() >= most {
+            fail refused("Collection already has the maximum number of payload indices ($most)", "Please delete an existing index before creating a new one.")
+        }
+    }
+    fn needs_memory(_x: blooddb.api.CreateFieldIndex) -> bool { true }
+}
+
+impl Limited for blooddb.api.VectorNameConfig {
+    fn keep_to(_x: blooddb.api.VectorNameConfig, _rules: Rules) fails { blooddb.store.Failure } { }
+    fn needs_memory(_x: blooddb.api.VectorNameConfig) -> bool { true }
+}
