@@ -23,8 +23,9 @@ priv struct Cut {
 priv struct Written {
     manifest: Manifest,
     segment: Option<blooddb.segment.Segment>,
-    /// Pieces with files all of whose rows are gone.
+    /// Pieces with files all of whose rows are gone, and the numbers of those files.
     dead: Vec<u64>,
+    useless: Vec<u64>,
 }
 
 /// Writes everything that is only in memory and in the log into files of its own. Does nothing if
@@ -59,9 +60,9 @@ fn Shard.save_while(s: Shard, h: Home, mut m: Manifest, meanwhile: () -> ()) nee
             match move written {
                 .Err(e) => { s.take_back(move cut); fail e }
                 .Ok(x) => {
-                    let Written { manifest, segment, dead } = move x
+                    let Written { manifest, segment, dead, useless } = move x
                     let old = std.mem.replace<Manifest>(mut m, manifest)
-                    let useless = s.finish_cut(move cut, move segment, dead)
+                    useless.append_cloned(s.finish_cut(move cut, move segment, dead))
                     s.sync.settle(op)
                     h.clean(old, m, useless)
                 }
@@ -98,30 +99,36 @@ priv fn write_cut(h: Home, cut: Cut) -> Written needs { std.sys.Fs, blooddb.disk
 
 /// Writes the files that the next manifest tells of.
 priv fn Home.write_files(h: Home, o: Opened, cut: Cut) -> Written needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let segment = h.write_rows(o, cut)?
-    let (pieces, dead): (Vec<u64>, Vec<u64>) = ([], [])
+    let segment = h.write_rows(o, cut.memory, cut.piece)?
+    let pieces: Vec<SavedPiece> = []
+    let (dead, useless): (Vec<u64>, Vec<u64>) = ([], [])
     let marks: Vec<(u32, Vec<u32>)> = []
     for p in o.parts {
         if !p.piece.is_saved { continue }
         if p.piece.segment.gone_count() > 0 {
             let rows: Vec<u32> = [row for row in 0..p.table.count().to_u32() if !p.table.is_visible(row)]
-            if rows.len() == p.table.count() { dead.push(p.piece.number); continue }
+            if rows.len() == p.table.count() {
+                dead.push(p.piece.number)
+                useless.append_cloned(p.piece.files())
+                continue
+            }
             if rows.len() > 0 { marks.push((pieces.len().to_u32(), rows)) }
         }
-        pieces.push(p.piece.number)
+        pieces.push(p.piece.saved())
     }
-    if segment is .Some(_) { pieces.push(cut.piece) }
+    if segment is .Some(_) { pieces.push(SavedPiece { number: cut.piece, graphs: [] }) }
     if marks.len() > 0 { h.write_gone(cut.gone, marks)? }
     let gone: Option<u64> = if marks.len() > 0 { .Some(cut.gone) } else { .None }
-    Written { manifest: Manifest { format: FORMAT, op: cut.op, log: cut.log, pieces, gone, schema: o.schema.saved() }, segment, dead }
+    Written { manifest: Manifest { format: FORMAT, op: cut.op, log: cut.log, pieces, gone, schema: o.schema.saved() }, segment, dead, useless }
 }
 
-/// The rows that are only in memory as one segment with a file. None if there are none.
-priv fn Home.write_rows(h: Home, o: Opened, cut: Cut) -> Option<blooddb.segment.Segment> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let tables = tables_of(o, cut.memory)
+/// The rows of the pieces with the numbers `old` as one segment with the file `number`. None if there
+/// are none.
+fn Home.write_rows(h: Home, o: Opened, old: [u64], number: u64) -> Option<blooddb.segment.Segment> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let tables = tables_of(o, old)
     let merged = Merged.of(tables, o.schema.vectors)
     if merged.order.len() == 0 { return .None }
-    .Some(h.write_segment(cut.piece, merged, o.schema.vectors)?)
+    .Some(h.write_segment(number, merged, o.schema.vectors)?)
 }
 
 /// Writes the file with the rows of a piece.
@@ -161,8 +168,8 @@ priv fn write_marks(path: str, marks: [(u32, Vec<u32>)]) needs { std.sys.Fs, blo
     let _ = w.finish(.Seldom)?
 }
 
-/// Puts the new piece in the place of those that were only in memory. Returns the numbers of the
-/// pieces whose files nobody needs any more.
+/// Puts the new piece in the place of those that were only in memory. Returns the numbers of files
+/// that nobody needs any more since somebody replaced their pieces.
 priv fn Shard.finish_cut(s: Shard, move cut: Cut, move segment: Option<blooddb.segment.Segment>, dead: [u64]) -> Vec<u64> {
     let Cut { view: old, op, piece, memory, dropped, .. } = move cut
     let held: Option<blooddb.segment.Segment> = move segment
@@ -170,8 +177,8 @@ priv fn Shard.finish_cut(s: Shard, move cut: Cut, move segment: Option<blooddb.s
         let view = s.view_now()
         let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
         if std.mem.replace<Option<blooddb.segment.Segment>>(mut held, .None) is .Some(x) {
-            carry_over(view, memory, x, op)
-            added.push_linear(std.sync.Shared.new<Piece>(Piece { number: piece, segment: move x, is_saved: true }))
+            carry_over(old, memory, x, op)
+            added.push_linear(std.sync.Shared.new<Piece>(Piece.plain(piece, move x, true)))
         }
         let without = memory.clone()
         without.append_cloned(dead.to_vec())
@@ -181,7 +188,6 @@ priv fn Shard.finish_cut(s: Shard, move cut: Cut, move segment: Option<blooddb.s
     })
     let_go(move old)
     s.note(.None)
-    dropped.append_cloned(dead.to_vec())
     dropped
 }
 
@@ -197,7 +203,7 @@ priv fn Shard.take_back(s: Shard, move cut: Cut) {
 }
 
 /// Removes what the manifest `new` doesn't need any more: older logs, the list of gone rows that
-/// `old` had, and all files of the pieces `useless`.
+/// `old` had, and the files with the numbers `useless`.
 priv fn Home.clean(h: Home, old: Manifest, new: Manifest, useless: [u64]) needs { std.sys.Fs } {
     let all: Option<Vec<Named>> = try h.files()
     h.remove([f.clone() for f in all ?? [] if (f.kind == "log" && f.number < new.log) || (f.kind == "gone" && old.gone == .Some(f.number)) || has_number(useless, f.number)])

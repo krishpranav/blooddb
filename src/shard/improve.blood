@@ -1,0 +1,226 @@
+/// Work in the background that makes searches faster: pieces are merged, and their vectors linked.
+///
+/// Nobody sees any of it, except that answers come sooner. Changes go on in the meantime. Only pieces
+/// with files are taken, so a job and a save never work on the same ones. If the program ends before
+/// the next save, the old files still count.
+namespace blooddb.shard
+
+/// Vectors that should be linked, and how carefully.
+@derive(Copy, Eq, Show)
+pub struct Wanted { pub of: u32, pub care: blooddb.index.Care }
+
+/// What the settings of a collection want its shards to be like.
+@derive(Eq, Show)
+pub struct Aims { pub graphs: Vec<Wanted>, pub rules: Rules }
+
+/// What matters about a piece, and its number. That of everything that's only in memory is None.
+@derive(Copy)
+priv struct Known { number: Option<u64>, facts: Facts }
+
+/// Whether vectors are linked just as they should be.
+fn Piece.has_links(p: Piece, w: Wanted) -> bool { if p.index_of(w.of) is .Some(at) { p.indexes[at].care == w.care } else { false } }
+
+priv fn facts_of(p: Part, a: Aims, schema: blooddb.segment.Schema) -> Facts {
+    let (count, gone, bytes) = (p.table.count(), p.piece.segment.gone_count(), p.piece.segment.parts().len())
+    let (bare, linked) = (0u64, 0u64)
+    for w in a.graphs {
+        let spec = schema.numbered(w.of) ?? { continue }
+        let v = p.table.vectors(spec) ?? { continue }
+        let size = v.rows.len() * v.rows.stride()
+        if p.piece.has_links(w) { linked = std.num.max<u64>(linked, size) } else { bare = std.num.max<u64>(bare, size) }
+    }
+    Facts { rows: count, gone, size: bytes - bytes / std.num.max<u64>(count, 1) * std.num.min<u64>(gone, count), bare, linked }
+}
+
+/// The pieces of a view that nobody is working on. Everything that's only in memory counts as one
+/// piece, since the next save makes one of it.
+priv fn known(o: Opened, a: Aims, busy: [u64]) -> Vec<Known> {
+    let out: Vec<Known> = []
+    let rest = Facts { rows: 0, gone: 0, size: 0, bare: 0, linked: 0 }
+    for p in o.parts {
+        if has_number(busy, p.piece.number) { continue }
+        let f = facts_of(p, a, o.schema)
+        if p.piece.is_saved {
+            // A piece without any rows goes at the next save.
+            if f.gone < f.rows { out.push(Known { number: .Some(p.piece.number), facts: f }) }
+            continue
+        }
+        rest = Facts { rows: rest.rows + f.rows, gone: rest.gone + f.gone, size: rest.size + f.size, bare: rest.bare + f.bare, linked: 0 }
+    }
+    if rest.rows > 0 { out.push(Known { number: .None, facts: rest }) }
+    out
+}
+
+/// Links that a new piece gets.
+priv struct Wish {
+    spec: blooddb.segment.VectorSpec,
+    care: blooddb.index.Care,
+    file: u64,
+    /// Whether the file is there already, for the same rows.
+    is_there: bool,
+}
+
+/// Some pieces that somebody is making one of.
+priv struct Work {
+    view: std.sync.Shared<View>,
+    op: u64,
+    pieces: Vec<u64>,
+    /// The number of the new piece. If it keeps the rows of an old one, it's the same.
+    number: u64,
+    keeps_rows: bool,
+    wishes: Vec<Wish>,
+    /// The files that nobody needs any more after that.
+    old_files: Vec<u64>,
+    why: Why,
+}
+
+/// What somebody who wants to help should do.
+priv enum Next { Nothing, Saving, Working(Work) }
+
+/// Chooses what to do, and keeps others from doing the same.
+priv fn Shard.next_work(s: Shard, a: Aims, pace: Pace, most: u64) -> Next {
+    std.sync.Mutex.with<Writer, Next>(s.writer, |mut w: Writer| -> Next {
+        let view = s.view_now()
+        let (is_saving, chosen): (bool, Option<Choice>) = (false, .None)
+        let pieces: Vec<u64> = []
+        let busy = w.busy.clone()
+        open(view, |o: Opened| -> () {
+            let all = known(o, a, busy)
+            // Links for what's only in memory are worth a save. Merging small pieces can wait for it.
+            if choose([k.facts for k in all], a.rules, pace) is .Some(c) && c.why == .Links { for i in c.places { if all[i].number is .None { is_saving = true } } }
+            let saved: Vec<Known> = [k for k in all if k.number is .Some(_)]
+            let c = choose([k.facts for k in saved], a.rules, pace) ?? { return }
+            if total([saved[i].facts.size for i in c.places]) > most { return }
+            pieces = [saved[i].number ?? 0 for i in c.places]
+            chosen = .Some(c)
+        })
+        if is_saving { let_go(move view); return .Saving }
+        let c = chosen ?? { let_go(move view); return .Nothing }
+        for n in pieces { w.busy.push(n) }
+        .Working(w.plan_work(move view, pieces, c, a))
+    })
+}
+
+priv fn Writer.plan_work(mut w: Writer, move view: std.sync.Shared<View>, pieces: [u64], c: Choice, a: Aims) -> Work {
+    let keeps_rows = pieces.len() == 1 && c.why == .Links
+    let number = if keeps_rows { pieces[0] } else { w.new_number() }
+    let (wishes, old_files): (Vec<Wish>, Vec<u64>) = ([], [])
+    open(view, |o: Opened| -> () {
+        for p in o.parts { if has_number(pieces, p.piece.number) { old_files.append_cloned(p.piece.files()) } }
+        if !c.is_linked { return }
+        for x in a.graphs {
+            let spec = o.schema.numbered(x.of) ?? { continue }
+            let there: Option<u64> = if keeps_rows { kept_file(o, number, x) } else { .None }
+            wishes.push(Wish { spec, care: x.care, file: there ?? w.new_number(), is_there: there is .Some(_) })
+        }
+    })
+    let kept: Vec<u64> = [x.file for x in wishes if x.is_there]
+    if keeps_rows { kept.push(number) }
+    Work { view, op: w.op, pieces: pieces.to_vec(), number, keeps_rows, wishes, old_files: [f for f in old_files if !has_number(kept, f)], why: c.why }
+}
+
+/// The file with the links that a piece has already as they are wanted.
+priv fn kept_file(o: Opened, number: u64, x: Wanted) -> Option<u64> {
+    for p in o.parts { if p.piece.number == number && p.piece.has_links(x) { if p.piece.index_of(x.of) is .Some(at) { let file = p.piece.indexes[at].file; return .Some(file) } } }
+    .None
+}
+
+/// Writes the rows of some pieces as one. None if all of them are gone.
+priv fn Home.join(h: Home, w: Work) -> Option<blooddb.segment.Segment> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    if w.keeps_rows { return .Some(h.open_rows(w.number)?) }
+    let made: Result<Option<blooddb.segment.Segment>, Trouble> = .Err(Trouble { why: "nothing was written" })
+    open(w.view, |o: Opened| -> () { made = try h.write_rows(o, w.pieces, w.number) })
+    made?
+}
+
+/// Makes the links of a new piece. Tells whether it came to the end.
+priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: blooddb.graph.Stopper, mut out: Vec<blooddb.index.VectorIndex>) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    for x in wishes {
+        let v = rows.table(0).vectors(x.spec) ?? { continue }
+        if v.rows.len() == 0 { continue }
+        if !x.is_there {
+            let path = h.path(x.file, "graph")
+            let made = try { blooddb.index.link(v, x.care, path, stop)? } catch {
+                std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+                blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+            }
+            if made is .None { return false }
+        }
+        out.push_linear(h.open_graph(x.file, x.spec, rows)?)
+    }
+    true
+}
+
+/// Does the next piece of work, unless it's about more than `most` bytes. Tells whether there was any.
+pub fn Shard.improve(s: Shard, a: Aims, pace: Pace, most: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } { s.improve_while(a, pace, most, || -> () { })? }
+
+/// [[Shard.improve]]. `meanwhile` is called whenever other threads can change the shard, so that tests
+/// can do that too.
+fn Shard.improve_while(s: Shard, a: Aims, pace: Pace, most: u64, meanwhile: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let h = s.home ?? { return false }
+    match s.next_work(a, pace, most) {
+        .Nothing => false,
+        .Saving => { s.save()?; true }
+        .Working(w) => {
+            meanwhile()
+            let indexes: Vec<blooddb.index.VectorIndex> = Vec.new_linear<blooddb.index.VectorIndex>()
+            let made = try h.make(w, s.stop, mut indexes)
+            meanwhile()
+            match move made {
+                .Ok(x) => {
+                    let Made { rows, is_whole } = move x
+                    if !is_whole { drop_indexes(move indexes); s.give_up(h, move w); return false }
+                    s.finish_work(move w, move rows, move indexes)
+                    s.save()?
+                    true
+                }
+                .Err(t) => { drop_indexes(move indexes); s.give_up(h, move w); fail t }
+            }
+        }
+    }
+}
+
+/// What came of some work: the rows, if there are any, and whether it came to the end.
+priv struct Made { rows: Option<blooddb.segment.Segment>, is_whole: bool }
+
+priv fn Home.make(h: Home, w: Work, stop: blooddb.graph.Stopper, mut indexes: Vec<blooddb.index.VectorIndex>) -> Made needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    match h.join(w)? {
+        .None => Made { rows: .None, is_whole: true },
+        .Some(rows) => { let is_whole = h.link(rows, w.wishes, stop, mut indexes)?; Made { rows: .Some(move rows), is_whole } }
+    }
+}
+
+/// Puts a new piece in the place of the old ones.
+priv fn Shard.finish_work(s: Shard, move work: Work, move rows: Option<blooddb.segment.Segment>, move indexes: Vec<blooddb.index.VectorIndex>) {
+    let Work { view: old, op, pieces, number, keeps_rows, old_files, .. } = move work
+    let fresh: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+    match move rows {
+        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes })),
+        .None => drop_indexes(move indexes),
+    }
+    std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
+        let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+        for i in 0..fresh.len() {
+            // Rows that are the same were written without knowing what was gone before.
+            std.sync.Shared.with<Piece, ()>(fresh[i], |p: Piece| -> () { carry_over(old, pieces, p.segment, if keeps_rows { 0 } else { op }) })
+            added.push_linear(fresh[i].share())
+        }
+        let view = s.view_now()
+        s.publish(next_view(view, w.op, move added, pieces, .None))
+        let_go(move view)
+        w.busy = [n for n in w.busy if !has_number(pieces, n)]
+        w.dropped.append_cloned(old_files)
+        w.is_changed = true
+    })
+    std.Vec.drain_with(move fresh) { move p => drop_piece(move p) }
+    let_go(move old)
+}
+
+/// Forgets some work. Everything stays as it was.
+priv fn Shard.give_up(s: Shard, h: Home, move work: Work) needs { std.sys.Fs } {
+    let Work { view, pieces, number, keeps_rows, wishes, .. } = move work
+    std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () { w.busy = [n for n in w.busy if !has_number(pieces, n)] })
+    let_go(move view)
+    h.remove([Named { number: x.file, kind: "graph" } for x in wishes if !x.is_there])
+    if !keeps_rows { h.remove([Named { number, kind: "rows" }]) }
+}

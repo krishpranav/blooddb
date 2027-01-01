@@ -10,64 +10,103 @@ priv fn rules() -> Rules { Rules { enough: .Some(10 * MB), most: .None, gone_sha
 priv fn calm() -> Pace { Pace { is_calm: true, is_late: false } }
 priv fn busy() -> Pace { Pace { is_calm: false, is_late: false } }
 
+priv fn places(all: [Facts], r: Rules, p: Pace) -> Vec<u64> { if choose(all, r, p) is .Some(c) { c.places.clone() } else { [] } }
+
 test "a single piece is linked once there's nothing else to do, if it's large enough" {
-    assert choose([bare(20)], rules(), calm()) == [0]
-    assert choose([bare(20)], rules(), busy()) == []
-    assert choose([bare(20)], rules(), Pace { is_calm: false, is_late: true }) == [0]
-    assert choose([bare(9)], rules(), calm()) == []
-    assert choose([linked(20)], rules(), calm()) == []
-    assert choose([bare(20)], Rules { enough: .None, ..rules() }, calm()) == []
-    assert choose([], rules(), calm()) == []
+    assert places([bare(20)], rules(), calm()) == [0]
+    assert places([bare(20)], rules(), busy()) == []
+    assert places([bare(20)], rules(), Pace { is_calm: false, is_late: true }) == [0]
+    assert places([bare(9)], rules(), calm()) == []
+    assert places([linked(20)], rules(), calm()) == []
+    assert places([bare(20)], Rules { enough: .None, ..rules() }, calm()) == []
+    assert places([], rules(), calm()) == []
 }
 
 test "in calm times the smaller pieces go into a larger one once they are a fair share of it" {
-    assert choose([linked(800), bare(9)], rules(), calm()) == []
-    assert choose([bare(5), linked(800), bare(3), bare(1)], rules(), calm()) == [0u64, 2, 3].to_vec()
-    assert choose([linked(800), linked(199)], rules(), calm()) == []
-    assert choose([linked(800), linked(200)], rules(), calm()) == [0u64, 1].to_vec()
-    assert choose([linked(800), linked(180), bare(20)], rules(), calm()) == [0u64, 1, 2].to_vec()
+    assert places([linked(800), bare(9)], rules(), calm()) == []
+    assert places([bare(5), linked(800), bare(3), bare(1)], rules(), calm()) == [0u64, 2, 3].to_vec()
+    assert places([linked(800), linked(199)], rules(), calm()) == []
+    assert places([linked(800), linked(200)], rules(), calm()) == [0u64, 1].to_vec()
+    assert places([linked(800), linked(180), bare(20)], rules(), calm()) == [0u64, 1, 2].to_vec()
 }
 
 test "vectors without links get some together with everything that's smaller" {
     // The largest piece stays as it is: it's more than four times as large as the others together.
-    assert choose([linked(800), bare(50), linked(20), bare(1)], rules(), calm()) == [1u64, 2, 3].to_vec()
+    assert places([linked(800), bare(50), linked(20), bare(1)], rules(), calm()) == [1u64, 2, 3].to_vec()
     // Of two that are each too small, both together are enough.
-    assert choose([linked(800), bare(6), bare(6)], rules(), calm()) == [1u64, 2].to_vec()
+    assert places([linked(800), bare(6), bare(6)], rules(), calm()) == [1u64, 2].to_vec()
 }
 
 test "while points keep coming, links wait until there are many points without" {
     let some: Vec<Facts> = [bare(64) for _ in 0u64..3]
-    assert choose(some, rules(), busy()) == []
+    assert places(some, rules(), busy()) == []
     some.push(bare(64))
-    assert choose(some, rules(), busy()).len() == 4
-    assert choose([linked(300), bare(256)], rules(), busy()) == []
-    assert choose([linked(300), bare(301)], rules(), busy()) == [1u64, 0].to_vec()
+    assert places(some, rules(), busy()).len() == 4
+    assert places([linked(300), bare(256)], rules(), busy()) == []
+    assert places([linked(300), bare(301)], rules(), busy()) == [1u64, 0].to_vec()
 }
 
 test "many small pieces are merged also while points keep coming" {
     let few: Vec<Facts> = [bare(1) for _ in 0u64..7]
-    assert choose(few, rules(), busy()) == []
+    assert places(few, rules(), busy()) == []
     few.push(bare(1))
-    assert choose(few, rules(), busy()).len() == 8
+    assert places(few, rules(), busy()).len() == 8
 }
 
 test "a piece with many gone rows is written again" {
     let littered = Facts { gone: 1300, ..linked(20) }
-    assert choose([littered], rules(), busy()) == [0]
-    assert choose([Facts { gone: 1200, ..linked(20) }], rules(), calm()) == []
-    assert choose([Facts { rows: 999, gone: 900, ..linked(20) }], rules(), calm()) == []
+    assert places([littered], rules(), busy()) == [0]
+    assert places([Facts { gone: 1200, ..linked(20) }], rules(), calm()) == []
+    assert places([Facts { rows: 999, gone: 900, ..linked(20) }], rules(), calm()) == []
     // What's smaller comes with it, as that hardly costs anything.
-    assert choose([linked(3000), littered, bare(1)], rules(), busy()) == [1u64, 2].to_vec()
+    assert places([linked(3000), littered, bare(1)], rules(), busy()) == [1u64, 2].to_vec()
 }
 
 test "no piece gets larger than the settings allow" {
     let r = Rules { most: .Some(100 * MB), ..rules() }
-    assert choose([linked(90), bare(60), bare(30)], r, calm()) == [1u64, 2].to_vec()
-    assert choose([linked(90), linked(80)], r, calm()) == []
+    assert places([linked(90), bare(60), bare(30)], r, calm()) == [1u64, 2].to_vec()
+    assert places([linked(90), linked(80)], r, calm()) == []
     // One that's too large already is linked alone.
-    assert choose([bare(200), bare(30)], r, calm()) == [0]
-    assert choose([linked(200), bare(30), bare(5)], r, calm()) == [1u64, 2].to_vec()
-    assert choose([linked(60), linked(60), linked(60)], r, calm()) == []
+    assert places([bare(200), bare(30)], r, calm()) == [0]
+    assert places([linked(200), bare(30), bare(5)], r, calm()) == [1u64, 2].to_vec()
+    assert places([linked(60), linked(60), linked(60)], r, calm()) == []
+    // Without the largest one, the smallest isn't worth writing the other one again.
+    assert places([linked(90), linked(40), linked(5)], r, calm()) == []
+}
+
+test "nothing is written again and again without getting better" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for _ in 0u64..300 {
+        let r = Rules {
+            enough: if random.below(4) == 0 { .None } else { .Some(random.below(40) * MB) },
+            most: if random.below(2) == 0 { .None } else { .Some(random.below(60) * MB) },
+            gone_share: 0.2,
+            gone_least: 1000,
+        }
+        let pace = Pace { is_calm: random.below(2) == 0, is_late: random.below(2) == 0 }
+        let all: Vec<Facts> = [Facts { gone: random.below(2) * random.below(500), ..if random.below(2) == 0 { bare(random.below(50)) } else { linked(random.below(50)) } } for _ in 0..random.below(12)]
+        let rounds = 0u64
+        loop {
+            let c = choose(all, r, pace) ?? { break }
+            let size = total([all[i].size for i in c.places])
+            assert r.most is .None || c.places.len() == 1 || size <= (r.most ?? 0)
+            let vectors = total([all[i].bare + all[i].linked for i in c.places])
+            let fresh = Facts { rows: size / MB * 300, gone: 0, size, bare: if c.is_linked { 0 } else { vectors }, linked: if c.is_linked { vectors } else { 0 } }
+            all = [all[i] for i in 0..all.len() if !c.places.contains(i)]
+            all.push(fresh)
+            rounds = rounds + 1
+            assert rounds < 40
+        }
+    }
+}
+
+test "a merged piece has links if that's worth it, or one of the old ones had some" {
+    assert choose([bare(20)], rules(), calm()) == .Some(Choice { places: [0], why: .Links, is_linked: true })
+    assert choose([bare(2), bare(2)], rules(), calm()) == .Some(Choice { places: [0u64, 1].to_vec(), why: .Many, is_linked: false })
+    assert choose([linked(20), bare(5)], rules(), calm()) == .Some(Choice { places: [0u64, 1].to_vec(), why: .Many, is_linked: true })
+    assert choose([bare(30) for _ in 0u64..8], rules(), busy()) is .Some(c) && c.why == .Many && !c.is_linked
+    assert choose([Facts { gone: 3000, ..linked(20) }], rules(), busy()) == .Some(Choice { places: [0], why: .Gone, is_linked: true })
+    assert choose([linked(20), linked(20)], Rules { enough: .None, ..rules() }, calm()) is .Some(c) && !c.is_linked
 }
 
 test "a collection that grows step by step has few pieces, and rows are seldom written again" (seed: u64) {
@@ -79,7 +118,7 @@ test "a collection that grows step by step has few pieces, and rows are seldom w
         all.push(fresh)
         added = added + fresh.size
         loop {
-            let chosen = choose(all, rules(), calm())
+            let chosen = places(all, rules(), calm())
             if chosen.len() == 0 { break }
             let size = 0u64
             for i in chosen { size = size + all[i].size }

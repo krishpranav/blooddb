@@ -17,7 +17,7 @@ fn Shard.tidy(s: Shard, mut w: Writer) needs { std.sys.Fs, blooddb.disk.Files } 
             .Err(e) => { let_go(move view); s.note(.Some(e)); return }
             .Ok(segment) => {
                 let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
-                added.push_linear(std.sync.Shared.new<Piece>(Piece { number: w.new_number(), segment: move segment, is_saved: false }))
+                added.push_linear(std.sync.Shared.new<Piece>(Piece.plain(w.new_number(), move segment, false)))
                 s.publish(next_view(view, w.op, move added, group, .None))
                 let_go(move view)
             }
@@ -57,6 +57,9 @@ priv fn merge(view: std.sync.Shared<View>, numbers: [u64]) -> blooddb.segment.Se
 
 /// What is gone since the change `op` from the pieces `old` of a view, is gone from `new` too. It was
 /// made of them as they were after that change.
+///
+/// It has to be the view that they were taken from. One of them may be missing in a later one, if all
+/// of its rows were gone when the shard was saved.
 priv fn carry_over(view: std.sync.Shared<View>, old: [u64], new: blooddb.segment.Segment, op: u64) {
     open(view, |o: Opened| -> () {
         for p in o.parts {

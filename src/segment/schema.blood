@@ -106,6 +106,12 @@ pub fn Schema.vector(s: Schema, name: str) -> Option<u64> {
     .None
 }
 
+/// The vectors with a number.
+pub fn Schema.numbered(s: Schema, number: u32) -> Option<VectorSpec> {
+    for v in s.vectors { if v.number == number { return .Some(v.clone()) } }
+    .None
+}
+
 /// The place of the index of a field.
 pub fn Schema.field(s: Schema, path: blooddb.api.Path) -> Option<u64> {
     for i in 0..s.fields.len() { if s.fields[i].path == path { return .Some(i) } }

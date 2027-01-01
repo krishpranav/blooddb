@@ -77,7 +77,10 @@ priv fn Home.keep_only(h: Home, s: Shard) needs { std.sys.Fs } fails { Trouble }
     let log = std.sync.Mutex.with<Writer, Option<str>>(s.writer, |mut w: Writer| -> Option<str> { if w.log is .Some(l) { .Some(l.path.clone()) } else { .None } })
     let entries = try { std.sys.Fs.list(h.folder)? } catch { e => fail no_disk(e) }
     let kept: Vec<str> = ["manifest.json"]
-    for n in m.pieces { kept.push("$n.rows") }
+    for p in m.pieces {
+        kept.push("${p.number}.rows")
+        for g in p.graphs { kept.push("${g.file}.graph") }
+    }
     if m.gone is .Some(n) { kept.push("$n.gone") }
     for e in entries {
         let path = "${h.folder}/${e.name}"
