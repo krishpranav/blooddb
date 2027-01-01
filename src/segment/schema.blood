@@ -1,0 +1,99 @@
+/// Segments: a number of points, sorted by id, that never change. A point that is replaced or
+/// deleted is only marked as gone, and what it became is in a newer segment.
+namespace blooddb.segment
+
+/// How the vectors of one name are kept.
+@derive(Eq, Show)
+pub enum Form {
+    Dense { dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number, is_multi: bool },
+    /// Pairs of a dimension and a value, sorted by dimension.
+    Sparse { number: blooddb.math.Number },
+}
+
+@derive(Eq, Show)
+pub struct VectorSpec {
+    pub name: str,
+    /// Tells the vectors of this name from all others that the collection ever had, also from
+    /// deleted ones of the same name.
+    pub number: u32,
+    pub form: Form,
+}
+
+/// A vector of a new point, ready to be stored.
+@derive(Eq, Show)
+pub struct NewVector {
+    /// See [[VectorSpec.number]].
+    pub number: u32,
+    /// The numbers of a dense vector, or of several one after another. The values of a sparse one.
+    pub values: Vec<u8>,
+    /// The dimensions of a sparse vector, 4 bytes each.
+    pub dims: Vec<u8>,
+}
+
+/// A point on its way into a segment.
+@derive(Eq, Show)
+pub struct NewPoint {
+    pub id: blooddb.api.PointId,
+    /// Nothing, or JSON as [[blooddb.payload]] wants it.
+    pub payload: Vec<u8>,
+    pub vectors: Vec<NewVector>,
+}
+
+/// Rows that are going to be a segment, sorted by id and without repeated ids.
+pub trait Origin {
+    fn count(o: Self) -> u64
+    fn id(o: Self, row: u64) -> blooddb.api.PointId
+    fn version(o: Self, row: u64) -> u64
+    fn payload(o: Self, row: u64) -> [u8]
+    /// Whether the row has a vector with this number.
+    fn has(o: Self, vector: u32, row: u64) -> bool
+    fn values(o: Self, vector: u32, row: u64) -> [u8]
+    fn dims(o: Self, vector: u32, row: u64) -> [u8]
+}
+
+/// New points in the order of their ids. Of points with the same id only the last one counts.
+pub struct NewPoints { priv points: Vec<NewPoint>, priv order: Vec<u32>, pub version: u64 }
+
+pub fn NewPoints.new(move points: Vec<NewPoint>, version: u64) -> NewPoints {
+    let is_sorted = true
+    for i in 1..points.len() { if points[i - 1].id >= points[i].id { is_sorted = false; break } }
+    let order: Vec<u32> = [i.to_u32() for i in 0..points.len()]
+    if !is_sorted {
+        order.sort_by(|a: u32, b: u32| -> std.Ordering {
+            match points[a.to_u64()].id.cmp(points[b.to_u64()].id) { .Equal => a.cmp(b), other => other }
+        })
+        let kept: Vec<u32> = Vec.with_capacity<u32>(order.len())
+        for i in 0..order.len() {
+            if i + 1 < order.len() && points[order[i].to_u64()].id == points[order[i + 1].to_u64()].id { continue }
+            kept.push(order[i])
+        }
+        order = kept
+    }
+    NewPoints { points, order, version }
+}
+
+pub fn NewPoints.len(x: NewPoints) -> u64 { x.order.len() }
+pub fn NewPoints.point(x: NewPoints, row: u64) -> view NewPoint from { x } { x.points[x.order[row].to_u64()] }
+
+priv fn vector_of(p: NewPoint, number: u32) -> Option<u64> {
+    for i in 0..p.vectors.len() { if p.vectors[i].number == number { return .Some(i) } }
+    .None
+}
+
+impl Origin for NewPoints {
+    fn count(o: NewPoints) -> u64 { o.order.len() }
+    fn id(o: NewPoints, row: u64) -> blooddb.api.PointId { o.points[o.order[row].to_u64()].id }
+    fn version(o: NewPoints, _row: u64) -> u64 { o.version }
+    fn payload(o: NewPoints, row: u64) -> [u8] { o.points[o.order[row].to_u64()].payload.view_of() }
+    fn has(o: NewPoints, vector: u32, row: u64) -> bool { vector_of(o.points[o.order[row].to_u64()], vector) is .Some(_) }
+    fn values(o: NewPoints, vector: u32, row: u64) -> [u8] {
+        let p = o.order[row].to_u64()
+        let v = vector_of(o.points[p], vector) ?? { return o.points[p].payload[0..0] }
+        o.points[p].vectors[v].values.view_of()
+    }
+    fn dims(o: NewPoints, vector: u32, row: u64) -> [u8] {
+        let p = o.order[row].to_u64()
+        let v = vector_of(o.points[p], vector) ?? { return o.points[p].payload[0..0] }
+        o.points[p].vectors[v].dims.view_of()
+    }
+}

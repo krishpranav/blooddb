@@ -1,0 +1,219 @@
+/// Changing payloads. Every change writes a new text.
+namespace blooddb.payload
+
+/// The key and the value of a member of an object. The key has its quotes and the colon.
+@derive(Copy)
+priv struct Member { from: u32, colon: u32, to: u32 }
+
+priv fn Member.key(m: Member, src: [u8]) -> [u8] { src[m.from.to_u64()..m.colon.to_u64()] }
+priv fn Member.whole(m: Member, src: [u8]) -> [u8] { src[m.from.to_u64()..m.to.to_u64()] }
+
+/// The members of the object that `src` is. None if it is something else.
+priv fn members(src: [u8]) -> Vec<Member> {
+    let out: Vec<Member> = []
+    if src.len() == 0 || src[0] != '{' { return out }
+    let i = 1u64
+    while i < src.len() && src[i] == '"' {
+        let colon = text_end(src, i) + 1
+        let to = value_end(src, colon)
+        out.push(Member { from: i.to_u32(), colon: colon.to_u32(), to: to.to_u32() })
+        i = if src[to] == ',' { to + 1 } else { to }
+    }
+    out
+}
+
+/// `payload` with the values of `with`, an object, at `route` or at the root. Values that are
+/// `null` remove their key. What is missing on the way is created, except for items of lists.
+pub fn set(payload: [u8], route: Option<Route>, with: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + with.len() + 32)
+    let old: [u8] = if payload.len() == 0 { "{}" } else { payload }
+    if route is .Some(r) { set_at(old, r.stops, with, mut out) } else { merge(old, with, mut out) }
+    out.into_vec()
+}
+
+priv fn set_at(old: [u8], stops: [Stop], with: [u8], mut out: std.bytes.Bytes) {
+    if stops.len() == 0 { merge(old, with, mut out); return }
+    match stops[0] {
+        .Key(key) => {
+            out.push_byte('{')
+            let is_found = false
+            let is_first = true
+            for m in members(old) {
+                if !is_first { out.push_byte(',') }
+                is_first = false
+                if m.key(old) == key {
+                    is_found = true
+                    out.push_bytes(key)
+                    set_at(old[m.colon.to_u64()..m.to.to_u64()], stops[1..], with, mut out)
+                } else { out.push_bytes(m.whole(old)) }
+            }
+            if !is_found {
+                if !is_first { out.push_byte(',') }
+                out.push_bytes(key)
+                set_at("null", stops[1..], with, mut out)
+            }
+            out.push_byte('}')
+        }
+        .Index(n) => change_items(old, mut out, |i: u64, item: [u8], mut out: std.bytes.Bytes| -> bool {
+            if i == n { set_at(item, stops[1..], with, mut out) } else { out.push_bytes(item) }
+            true
+        }),
+        .All => change_items(old, mut out, |_: u64, item: [u8], mut out: std.bytes.Bytes| -> bool {
+            set_at(item, stops[1..], with, mut out)
+            true
+        }),
+    }
+}
+
+/// Writes a list with what `change` makes of each item of the list `old`; it returns whether it
+/// kept the item. An empty list if `old` isn't one.
+priv fn change_items(old: [u8], mut out: std.bytes.Bytes, change: |u64, [u8], mut std.bytes.Bytes| -> bool) {
+    out.push_byte('[')
+    let items = Items.of(old, Span { from: 0, to: old.len().to_u32() })
+    let (n, is_first) = (0u64, true)
+    while items.next(old) is .Some(s) {
+        let start = out.len()
+        if !is_first { out.push_byte(',') }
+        if change(n, s.of(old), mut out) { is_first = false } else { out.truncate(start) }
+        n = n + 1
+    }
+    out.push_byte(']')
+}
+
+/// The object `old` with the members of `with`. If `old` is no object, it is replaced.
+priv fn merge(old: [u8], with: [u8], mut out: std.bytes.Bytes) {
+    let kept = members(old)
+    // Whether each of `kept` is from `with`.
+    let is_new = Vec.filled<bool>(kept.len(), false)
+    for m in members(with) {
+        let at = kept.len()
+        for i in 0..kept.len() {
+            if kept[i].key(if is_new[i] { with } else { old }) == m.key(with) { at = i; break }
+        }
+        if with[m.colon.to_u64()] == 'n' {
+            if at == kept.len() { continue }
+            // The last one moves to the empty place, as it does in Qdrant.
+            kept[at] = kept[kept.len() - 1]
+            is_new[at] = is_new[kept.len() - 1]
+            kept.truncate(kept.len() - 1)
+            is_new.truncate(kept.len())
+        } else if at == kept.len() {
+            kept.push(m)
+            is_new.push(true)
+        } else {
+            kept[at] = m
+            is_new[at] = true
+        }
+    }
+    out.push_byte('{')
+    for i in 0..kept.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(kept[i].whole(if is_new[i] { with } else { old }))
+    }
+    out.push_byte('}')
+}
+
+/// `payload` without the values at `route`. Of lists, only all items can be removed at once.
+pub fn remove(payload: [u8], route: Route) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(payload.len())
+    if payload.len() > 0 { remove_at(payload, route.stops, mut out) }
+    out.into_vec()
+}
+
+priv fn remove_at(old: [u8], stops: [Stop], mut out: std.bytes.Bytes) {
+    let is_last = stops.len() == 1
+    match stops[0] {
+        .Key(key) => {
+            let all = members(old)
+            let at = 0u64
+            while at < all.len() && all[at].key(old) != key { at = at + 1 }
+            if old[0] != '{' || at == all.len() { out.push_bytes(old); return }
+            let (last, count) = (all[all.len() - 1], if is_last { all.len() - 1 } else { all.len() })
+            if is_last { all[at] = last }
+            out.push_byte('{')
+            for i in 0..count {
+                if i > 0 { out.push_byte(',') }
+                if i == at && !is_last {
+                    out.push_bytes(key)
+                    remove_at(old[all[i].colon.to_u64()..all[i].to.to_u64()], stops[1..], mut out)
+                } else { out.push_bytes(all[i].whole(old)) }
+            }
+            out.push_byte('}')
+        }
+        .Index(n) => {
+            if old[0] != '[' || is_last { out.push_bytes(old); return }
+            change_items(old, mut out, |i: u64, item: [u8], mut out: std.bytes.Bytes| -> bool {
+                if i == n { remove_at(item, stops[1..], mut out) } else { out.push_bytes(item) }
+                true
+            })
+        }
+        .All => {
+            if old[0] != '[' { out.push_bytes(old); return }
+            if is_last { out.push_str("[]"); return }
+            change_items(old, mut out, |_: u64, item: [u8], mut out: std.bytes.Bytes| -> bool {
+                remove_at(item, stops[1..], mut out)
+                true
+            })
+        }
+    }
+}
+
+/// Which parts of payloads are wanted.
+pub enum Wanted {
+    Everything,
+    /// Only what one of the routes leads to, with all that is on the way.
+    Only(Vec<Route>),
+    /// Everything but what the routes lead to.
+    AllBut(Vec<Route>),
+}
+
+/// Writes the wanted parts of `payload`.
+pub fn write_wanted(payload: [u8], wanted: Wanted, mut out: std.bytes.Bytes) {
+    if payload.len() == 0 { out.push_str("{}"); return }
+    match wanted {
+        .Everything => out.push_bytes(payload),
+        .Only(routes) => write_some(payload, routes, [i for i in 0..routes.len()], 0, true, mut out),
+        .AllBut(routes) => write_some(payload, routes, [i for i in 0..routes.len()], 0, false, mut out),
+    }
+}
+
+/// Writes `value`, which is `depth` steps into the payload, without its unwanted parts. `near` are
+/// the routes that led here and go on.
+priv fn write_some(value: [u8], routes: [Route], near: [u64], depth: u64, is_only: bool, mut out: std.bytes.Bytes) {
+    if value[0] == '{' {
+        out.push_byte('{')
+        let is_first = true
+        for m in members(value) {
+            let key = m.key(value)
+            let start = out.len()
+            if !is_first { out.push_byte(',') }
+            out.push_bytes(key)
+            let is_kept = write_part(value[m.colon.to_u64()..m.to.to_u64()], routes, near, depth, is_only, mut out, |s: Stop| -> bool { if s is .Key(k) { k.view_of() == key } else { false } })
+            if is_kept { is_first = false } else { out.truncate(start) }
+        }
+        out.push_byte('}')
+    } else if value[0] == '[' {
+        change_items(value, mut out, |_: u64, item: [u8], mut out: std.bytes.Bytes| -> bool {
+            write_part(item, routes, near, depth, is_only, mut out, |s: Stop| -> bool { s is .All })
+        })
+    } else { out.push_bytes(value) }
+}
+
+/// Writes a member or an item of the value that [[write_some]] is at, if any of it is wanted.
+priv fn write_part(part: [u8], routes: [Route], near: [u64], depth: u64, is_only: bool, mut out: std.bytes.Bytes, leads_here: |Stop| -> bool) -> bool {
+    let still: Vec<u64> = []
+    for r in near {
+        if !leads_here(routes[r].stops[depth]) { continue }
+        if routes[r].stops.len() == depth + 1 {
+            if is_only { out.push_bytes(part) }
+            return is_only
+        }
+        still.push(r)
+    }
+    if still.len() == 0 {
+        if !is_only { out.push_bytes(part) }
+        return !is_only
+    }
+    write_some(part, routes, still, depth + 1, is_only, mut out)
+    true
+}

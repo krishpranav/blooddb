@@ -1,0 +1,166 @@
+/// Looking things up in payloads and changing them.
+///
+/// A payload is kept as the JSON text that answers show: an object in its shortest form, as
+/// [[blooddb.json.Reader.copy_to]] writes it. So it can be sent as it is, and there is nothing to
+/// check when it's read: no spaces, no needless escapes, and every key only once.
+namespace blooddb.payload
+
+/// One step into a value, with keys written as they are in payloads.
+@derive(Eq, Show)
+pub enum Stop {
+    /// A key, with its quotes and the colon: `"a":`.
+    Key(Vec<u8>),
+    Index(u64),
+    All,
+}
+
+/// A [[blooddb.api.Path]], ready to be followed.
+@derive(Eq, Show)
+pub struct Route { pub stops: Vec<Stop> }
+
+pub fn Route.of(p: blooddb.api.Path) -> Route {
+    let stops: Vec<Stop> = [key_stop(p.first)]
+    for step in p.rest {
+        stops.push(match step { .Key(name) => key_stop(name), .Index(i) => .Index(i), .All => .All })
+    }
+    Route { stops }
+}
+
+pub fn key_stop(name: str) -> Stop {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 3)
+    std.json.push_str(mut out, name)
+    out.push_byte(':')
+    .Key(out.into_vec())
+}
+
+/// Where a value is in a text.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u32, pub to: u32 }
+
+@inline
+pub fn Span.of(s: Span, text: [u8]) -> [u8] { text[s.from.to_u64()..s.to.to_u64()] }
+
+/// Where the text that starts at `at` with a quote ends.
+@inline
+pub fn text_end(src: [u8], at: u64) -> u64 {
+    let i = at + 1
+    loop {
+        i = std.json.find_escape(src, i)
+        if i >= src.len() { return src.len() }
+        if src[i] == '"' { return i + 1 }
+        i = i + 2
+    }
+}
+
+/// Where the value that starts at `at` ends.
+pub fn value_end(src: [u8], at: u64) -> u64 {
+    let b = src[at]
+    if b == '"' { return text_end(src, at) }
+    if b == '{' || b == '[' { return nested_end(src, at) }
+    let i = at + 1
+    while i < src.len() && src[i] != ',' && src[i] != '}' && src[i] != ']' { i = i + 1 }
+    i
+}
+
+priv fn nested_end(src: [u8], at: u64) -> u64 {
+    let depth = 0u64
+    let i = at
+    while i < src.len() {
+        let b = src[i]
+        if b == '"' { i = text_end(src, i); continue }
+        i = i + 1
+        // `[` and `]` differ from `{` and `}` in one bit only.
+        if (b | 0x20) == '{' { depth = depth + 1 }
+        else if (b | 0x20) == '}' {
+            depth = depth - 1
+            if depth == 0 { return i }
+        }
+    }
+    i
+}
+
+/// The place of the value of `key` in the object that starts at `at`.
+priv fn member(src: [u8], at: u64, key: [u8]) -> Option<u64> {
+    let i = at + 1
+    while i < src.len() && src[i] == '"' {
+        if src.len() - i > key.len() && src[i..i + key.len()] == key { return .Some(i + key.len()) }
+        i = value_end(src, text_end(src, i) + 1)
+        if i < src.len() && src[i] == ',' { i = i + 1 }
+    }
+    .None
+}
+
+/// Finds all values that `route` leads to. Clears `found` first.
+pub fn find(src: [u8], route: Route, mut found: Vec<Span>) {
+    found.clear()
+    if src.len() > 2 { find_from(src, 0, route.stops, mut found) }
+}
+
+/// Finds all values that `stops` lead to from the value at `at`.
+pub fn find_from(src: [u8], at: u64, stops: [Stop], mut found: Vec<Span>) {
+    let i = at
+    for s in 0..stops.len() {
+        match stops[s] {
+            .Key(key) => {
+                if src[i] != '{' { return }
+                i = member(src, i, key) ?? { return }
+            }
+            .Index(n) => {
+                if src[i] != '[' { return }
+                i = item(src, i, n) ?? { return }
+            }
+            .All => {
+                if src[i] != '[' { return }
+                i = i + 1
+                while i < src.len() && src[i] != ']' {
+                    find_from(src, i, stops[s + 1..], mut found)
+                    i = value_end(src, i)
+                    if i < src.len() && src[i] == ',' { i = i + 1 }
+                }
+                return
+            }
+        }
+    }
+    found.push(Span { from: i.to_u32(), to: value_end(src, i).to_u32() })
+}
+
+/// The place of item `n` of the list that starts at `at`.
+priv fn item(src: [u8], at: u64, n: u64) -> Option<u64> {
+    let i = at + 1
+    let left = n
+    while i < src.len() && src[i] != ']' {
+        if left == 0 { return .Some(i) }
+        left = left - 1
+        i = value_end(src, i)
+        if i < src.len() && src[i] == ',' { i = i + 1 }
+    }
+    .None
+}
+
+/// Goes through the values of a list one by one: `next` gives the place of each.
+@derive(Copy)
+pub struct Items { priv at: u64 }
+
+/// The items of the list at `s`. None if it is something else.
+pub fn Items.of(src: [u8], s: Span) -> Items { Items { at: if src[s.from.to_u64()] == '[' { s.from.to_u64() + 1 } else { src.len() } } }
+
+pub fn Items.next(mut x: Items, src: [u8]) -> Option<Span> {
+    if x.at >= src.len() || src[x.at] == ']' { return .None }
+    let from = x.at
+    let to = value_end(src, from)
+    x.at = if to < src.len() && src[to] == ',' { to + 1 } else { to }
+    .Some(Span { from: from.to_u32(), to: to.to_u32() })
+}
+
+/// How many levels of objects and lists a value has.
+pub fn depth_of(src: [u8]) -> u64 {
+    let (depth, most, i) = (0u64, 0u64, 0u64)
+    while i < src.len() {
+        let b = src[i]
+        if b == '"' { i = text_end(src, i); continue }
+        i = i + 1
+        if (b | 0x20) == '{' { depth = depth + 1; if depth > most { most = depth } }
+        else if (b | 0x20) == '}' { depth = depth - 1 }
+    }
+    most
+}
