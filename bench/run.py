@@ -10,8 +10,10 @@ setup and search effort is added to results/SERVER-DATASET.jsonl.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -122,6 +124,17 @@ def fill(server, dataset, metric, setup):
     return uploaded, ready, info["segments_count"]
 
 
+def memory_of(pid):
+    """What is in memory for a process, and how much of that is its own: what is left without the parts
+    of files, which the system can drop at any time."""
+    resident = psutil.Process(pid).memory_info().rss
+    if sys.platform == "darwin":
+        out = subprocess.run(["footprint", "-f", "bytes", "-p", str(pid)], capture_output=True, text=True, check=True).stdout
+        return resident, int(re.search(r"Footprint: (\d+) B", out).group(1))
+    status = Path(f"/proc/{pid}/status").read_text()
+    return resident, int(re.search(r"RssAnon:\s+(\d+) kB", status).group(1)) * 1024
+
+
 def measure(server, dataset, params, seconds, clients=16):
     requests = load.build_requests("127.0.0.1", server.port, COLLECTION, dataset.queries, LIMIT, params)
     return load.measure(requests, dataset.truth, LIMIT, server.process.pid, port=server.port, clients=clients, seconds=seconds)
@@ -143,8 +156,11 @@ def main():
         try:
             setup = SETUPS[setup_name]
             uploaded, ready, segments = fill(server, dataset, metric, setup)
-            memory = psutil.Process(server.process.pid).memory_info().rss
-            print(f"{options.server} {name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {segments} segments, {memory / 1e9:.2f} GB", flush=True)
+            memory, own = memory_of(server.process.pid)
+            used = psutil.Process(server.process.pid).cpu_times()
+            work = used.user + used.system
+            print(f"{options.server} {name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {work:.1f} s of processor time, {segments} segments, "
+                  f"{memory / 1e9:.2f} GB in memory, {own / 1e9:.2f} GB of them its own", flush=True)
             for ef in options.ef:
                 params = {"hnsw_ef": ef, **({"quantization": setup["search"]} if "search" in setup else {})}
                 # A short run first, so that caches are warm.
@@ -154,6 +170,7 @@ def main():
                 row = {
                     **load.as_row(setup_name, result), "ef": ef, "alone_p50_ms": round(alone.p50_ms, 4), "alone_p99_ms": round(alone.p99_ms, 4),
                     "uploaded_s": round(uploaded, 1), "ready_s": round(ready, 1), "segments": segments, "memory_bytes": memory,
+                    "own_memory_bytes": own, "processor_s": round(work, 1),
                 }
                 with open(out, "a") as f:
                     f.write(json.dumps(row) + "\n")
