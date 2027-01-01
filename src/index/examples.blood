@@ -1,0 +1,130 @@
+/// Comparing vectors with several examples: which of them are on the right side of some pairs, and which are
+/// the best for a query that makes one score of all likenesses.
+///
+/// Most queries with examples want the vectors nearest to one of them that are on the right side of others.
+/// So they're searches for near vectors that take only some, see [[Sides]] and `near.blood`. Where hardly any
+/// vector is on the right side, the score of the query itself is guessed, see [[Mixed]].
+namespace blooddb.index
+
+/// An example, stored like the rows, and ready to be compared with sketches if there are some.
+pub struct Example {
+    priv bytes: Vec<u8>,
+    priv sketched: Option<blooddb.sketch.SketchQuery>,
+    /// By how much its estimates are off, all in the same direction.
+    priv shared: f32,
+}
+
+/// Gets examples ready that are stored like the vectors `rows`.
+pub fn VectorIndex.examples(x: VectorIndex, rows: blooddb.math.Rows, all: [Vec<u8>]) -> Vec<Example> {
+    let g = x.ground(rows) ?? { return [] }
+    let out: Vec<Example> = []
+    for bytes in all {
+        let aim = g.aim(bytes, 0.0)
+        out.push(Example { bytes: bytes.clone(), sketched: aim.sketched.clone(), shared: aim.doubt.shared })
+    }
+    out
+}
+
+/// Two of some examples. Only vectors count that are nearer to the first one.
+@derive(Copy, Eq, Show)
+pub struct Pair { pub good: u64, pub bad: u64 }
+
+/// Which vectors count: those on the right side of every pair. The examples are stored like the rows.
+pub struct Sides { pub examples: [Vec<u8>], pub pairs: Vec<Pair> }
+
+/// Estimates may be off by so many times their standard error before they decide on which side a vector is.
+const SURE_OF_SIDES: f32 = 2.0
+/// The same if all vectors are looked at. With many pairs, one of them would be wrong too often otherwise.
+priv const SURER_OF_SIDES: f32 = 3.0
+
+/// The numbers of a vector that is stored like the rows.
+priv fn Ground.floats(g: Ground, bytes: [u8]) -> Vec<f32> {
+    let out = std.Vec.filled<f32>(g.rows.dim, 0.0)
+    blooddb.math.decode(bytes, g.rows.number, mut out)
+    if g.rows.is_scaled { blooddb.math.normalize(mut out) }
+    out
+}
+
+/// How much the difference of a vector's likenesses to two examples may be off if sketches are compared.
+/// What's off depends on how far the examples are apart, not on how far away the vector is.
+priv fn Ground.slack(g: Ground, a: Example, b: Example) -> f32 {
+    let (x, y) = (g.floats(a.bytes), g.floats(b.bytes))
+    for i in 0..x.len() { x[i] = x[i] - y[i] }
+    SURE_OF_SIDES * g.error * blooddb.math.dot(x, x).sqrt() + a.shared + b.shared
+}
+
+/// [[Ground.slack]] in the units of likenesses.
+pub fn VectorIndex.slack(x: VectorIndex, rows: blooddb.math.Rows, a: Example, b: Example) -> f32 {
+    let g = x.ground(rows) ?? { return 0.0 }
+    if x.metric == .Euclid { 2.0f32 * g.slack(a, b) } else { g.slack(a, b) }
+}
+
+/// What tells by a sketch on which side of each pair a vector is, `sure` times the standard error off. Nothing if
+/// sketches can't.
+fn Ground.between(g: Ground, s: Sides, sure: f32) -> Vec<blooddb.sketch.Between> {
+    // They know nothing about sums of differences.
+    if g.metric == .Manhattan { return [] }
+    match g.graph.guide {
+        .Sketched(x) => [x.frame.between(g.floats(s.examples[p.good]), g.floats(s.examples[p.bad]), sure) for p in s.pairs],
+        .Exact(_) => [],
+    }
+}
+
+/// The vectors that `accept` accepts and that are on the right side of every pair. If there are sketches to tell
+/// that, they only may be.
+struct Chosen<A> { accept: view A, g: view Ground, sides: view Sides, between: view Vec<blooddb.sketch.Between> }
+
+impl<A: blooddb.graph.Accept> blooddb.graph.Accept for Chosen<A> {
+    fn accepts(c: Chosen<A>, id: u32) -> bool {
+        if c.between.len() > 0 && c.g.graph.guide is .Sketched(s) {
+            for b in c.between { if !(s.difference(b, id) > 0.0f32) { return false } }
+            return c.accept.accepts(id)
+        }
+        c.accept.accepts(id) && c.sides.fits(c.g.rows, c.g.metric, id)
+    }
+}
+
+/// How many nanoseconds it takes, more or less, to find out how near a vector is to an example.
+pub fn VectorIndex.time_to_look(x: VectorIndex, rows: blooddb.math.Rows) -> u64 {
+    if x.frame is .Some(_) && x.metric != .Manhattan { SKETCH_TIME } else { time_to_compare(rows) }
+}
+/// The same if they are compared exactly.
+pub fn time_to_compare(rows: blooddb.math.Rows) -> u64 { rows.stride() / BYTES_COMPARED + 1 }
+priv const SKETCH_TIME: u64 = 8
+priv const BYTES_COMPARED: u64 = 16
+
+/// So many vectors are looked at together.
+const TOGETHER: u64 = 1024
+
+/// Those of `ids` that are on the right side of every pair. If sketches tell that, a few others are there too.
+pub fn VectorIndex.on_sides(x: VectorIndex, rows: blooddb.math.Rows, ids: [u32], sides: Sides) -> Vec<u32> {
+    let g = x.ground(rows) ?? { return [] }
+    let between = g.between(sides, SURER_OF_SIDES)
+    let .Sketched(s) = g.graph.guide else { return [id for id in ids if sides.fits(rows, x.metric, id)] }
+    if between.len() == 0 { return [id for id in ids if sides.fits(rows, x.metric, id)] }
+    let (out, some, at): (Vec<u32>, Vec<u32>, u64) = ([], std.Vec.filled<u32>(TOGETHER, 0), 0)
+    while at < ids.len() {
+        let count = std.num.min<u64>(TOGETHER, ids.len() - at)
+        for i in 0..count { some[i] = ids[at + i] }
+        at = at + count
+        for b in between { count = s.keep_nearer(b, mut some[0..count]) }
+        for i in 0..count { out.push(some[i]) }
+    }
+    out
+}
+
+/// About how many of all vectors are on the right side of every pair, judging by `tries` of them.
+pub fn VectorIndex.about_on_sides(x: VectorIndex, rows: blooddb.math.Rows, sides: Sides, tries: u64) -> u64 {
+    let (count, n) = (std.num.min<u64>(tries, rows.len()), 0u64)
+    for i in 0..count { if sides.fits(rows, x.metric, (rows.len() * i / count).to_u32()) { n = n + 1 } }
+    if count == 0 { 0 } else { n * rows.len() / count }
+}
+
+/// Whether a vector is on the right side of every pair.
+fn Sides.fits(s: Sides, rows: blooddb.math.Rows, metric: blooddb.math.Metric, id: u32) -> bool {
+    for p in s.pairs {
+        let row = rows.row(id)
+        if !(blooddb.math.score(metric, rows.number, s.examples[p.good], row) > blooddb.math.score(metric, rows.number, s.examples[p.bad], row)) { return false }
+    }
+    true
+}

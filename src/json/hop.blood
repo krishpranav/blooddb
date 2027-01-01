@@ -1,0 +1,51 @@
+/// Going past a value without looking at what's in it.
+namespace blooddb.json
+
+/// Goes past a value without checking much, which is a lot faster than [[Reader.skip]]. See [[attempt]].
+fn Reader.hop(mut r: Reader, src: [u8]) fails { Bad } {
+    let kind = r.kind(src)?
+    if !(kind is .Object || kind is .List) { return r.skip(src)? }
+    r.has_hopped = true
+    if r.at != r.skipped_from {
+        let from = r.at
+        r.hop_brackets(src)?
+        r.skipped_from = from
+        r.skipped_to = r.at
+        r.was_checked = false
+    }
+    r.at = r.skipped_to
+    r.is_fresh = false
+}
+
+/// Goes past the bracket that closes the one at the reader.
+priv fn Reader.hop_brackets(mut r: Reader, src: [u8]) fails { Bad } {
+    let open = 0u64
+    loop {
+        r.at = next_mark(src, r.at)
+        if r.at >= src.len() { fail r.bad("EOF while parsing a value") }
+        if src[r.at] == '"' { let _ = r.skip_text(src)?; continue }
+        open = if src[r.at] | BIT_OF_BRACES == '{' { open + 1 } else { open - 1 }
+        r.at = r.at + 1
+        if open == 0 { return }
+    }
+}
+
+/// The only bit that's different in `[` and `{`, and in `]` and `}`.
+priv const BIT_OF_BRACES: u8 = 0x20
+
+@inline
+priv fn is_mark(b: u8) -> bool { b == '"' || b | BIT_OF_BRACES == '{' || b | BIT_OF_BRACES == '}' }
+
+/// The place of the next bracket, brace or quote.
+priv fn next_mark(src: [u8], from: u64) -> u64 {
+    let at = from
+    let (bit, opens, closes, quotes) = (std.simd.u8x16.splat(BIT_OF_BRACES), std.simd.u8x16.splat('{'), std.simd.u8x16.splat('}'), std.simd.u8x16.splat('"'))
+    while at + 16 <= src.len() {
+        let x = std.simd.u8x16.load_slice(src, at)
+        let braces = x | bit
+        if std.simd.boolx16.any((braces == opens) | (braces == closes) | (x == quotes)) { break }
+        at = at + 16
+    }
+    while at < src.len() && !is_mark(src[at]) { at = at + 1 }
+    at
+}

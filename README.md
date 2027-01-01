@@ -182,6 +182,26 @@ Its turbo4 setup, which is about as fast as int8 without filters, wasn't measure
 "Near" and "far" are about the subject. With a text about cats as the query, a filter for texts about animals is near, and
 one for texts about cars is far.
 
+Searches by examples: points like some good ones and unlike some bad ones, on the same data. Here, too, each setup runs with
+the fastest `hnsw_ef` that finds at least 99%, and Qdrant was tried with up to 512. For every row, several points can be equally
+good, so what counts is how many of the results are as good as the true best ten:
+
+| Examples | BloodDB per second | Qdrant, int8 | Qdrant, default | BloodDB, one client | Faster Qdrant, one client |
+|---|--:|--:|--:|--:|--:|
+| 3 good ones, `best_score` | **13,254** | finds at most 98.9% | 648 | **0.54 ms** | 4.13 ms |
+| 3 good and 2 bad ones, `best_score` | **8,580** | finds at most 98.6% | 544 | **0.81 ms** | 4.93 ms |
+| The same, about 5 different subjects | **8,534** | finds at most 87.5% | finds at most 95.6% | **0.80 ms** | – |
+| 2 bad ones, `best_score` | **1,986** | finds at most 37.9% | finds at most 42.3% | **3.68 ms** | – |
+| 3 good and 2 bad ones, `sum_scores` | **9,695** | 3,416 | 904 | **0.70 ms** | 2.16 ms |
+| Discovery with 2 pairs | **4,647** | finds at most 89.2% | finds at most 97.3% | **1.02 ms** | – |
+| The same, about 4 different subjects | **3,868** | finds at most 78.7% | finds at most 89.8% | **1.20 ms** | – |
+| Discovery with 8 pairs | **329** | finds at most 52.5% | finds at most 81.2% | **14.17 ms** | – |
+| Context with 2 pairs | **7,404** | 6,930 | 2,598 | **0.58 ms** | 0.95 ms |
+| Context with 8 pairs | **455** | finds at most 86.1% | finds at most 90.5% | **12.79 ms** | – |
+
+A discovery looks for points near a target that are more like the good example of each pair than like its bad one, and a
+context search only asks for the latter.
+
 Searches with sparse vectors, which are mostly made from the words of texts. These are texts from MS MARCO as SPLADE
 vectors, with about 126 numbers each, and queries with about 49. BloodDB finds exactly the best ones. Qdrant does so too
 with its default setup. The faster one of its two setups is shown here, mostly the one with 8 bits per number and
@@ -232,6 +252,7 @@ uv run --project bench bench/prepare.py .data/cohere100k
 BLOOD_CPU=native blood build blooddb.tools.send.main -o build/send
 uv run --project bench bench/compare.py cohere100k
 uv run --project bench bench/filtered.py cohere100k
+uv run --project bench bench/examples.py cohere100k
 uv run --project bench bench/fields.py cohere100k
 ```
 
@@ -279,6 +300,9 @@ Every single result is in `bench/results`.
 - **Two ways with a filter.** If few points fit, their sketches are compared one after the other. If many do, the search
   follows the links and is led by the nearest points that fit, not only by the nearest of all. A quick look at 128 points
   tells which way is better.
+- **Examples become near searches.** Recommendations and discoveries have several examples instead of one query. BloodDB turns
+  them into searches for the nearest points to one vector, among those that are on the right side of every pair of a good
+  and a bad example. One sketch comparison per pair tells which side that is.
 - **Bounds for sparse vectors.** For every four sparse vectors, BloodDB knows the largest value in each dimension. Added
   up, that tells how good they can be at most. Only the most promising ones are compared, and the result is still exact.
 - **A log for the worst case.** With `wait=true`, a change is in the log on the disk before it's confirmed. After
@@ -295,7 +319,7 @@ More about it is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
 | **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
 | **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
-| **Unit tests** | 299 of them run with `blood test`, many with random data. |
+| **Unit tests** | 312 of them run with `blood test`, many with random data. |
 
 ## Phases
 
@@ -325,6 +349,7 @@ Each phase builds on the one before it, and each has a pull request. What comes 
 | [19](https://github.com/krishpranav/blooddb/pull/19) | **Payload indexes:** counts, orders, facets and text search without reading payloads |
 | [20](https://github.com/krishpranav/blooddb/pull/20) | **Filtered search:** fast with any filter, whatever share of the points fits |
 | [21](https://github.com/krishpranav/blooddb/pull/21) | **Sparse vectors:** an index that finds exactly the best ones, and compares few |
+| [22](https://github.com/krishpranav/blooddb/pull/22) | **Searches by examples:** recommendations, discoveries, contexts and feedback along the links |
 
 ## Where it differs from Qdrant
 

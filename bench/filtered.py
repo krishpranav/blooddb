@@ -163,17 +163,17 @@ def cell(ways: dict[str, dict], least: float) -> str:
     return f"{r['qps']:,.0f}/s, p99 {r['p99_ms']:.1f} ms, alone {r['alone_p50_ms']:.2f} ms ({way}, {r['recall']:.1%})"
 
 
-def show(rows: list[dict], least: float) -> None:
-    """One line per kind of filter, with the fastest way of each setup that finds enough."""
+def show(rows: list[dict], least: float, kind: str = "filter") -> None:
+    """One line per kind of filter, or of whatever `kind` says, with the fastest way of each setup that finds enough."""
     groups = defaultdict(list)
     for row in rows:
-        groups[row["filter"], row["server"], row["setup"], row["way"]].append(row)
+        groups[row[kind], row["server"], row["setup"], row["way"]].append(row)
     found = defaultdict(dict)
     for (title, server, setup, way), group in groups.items():
         found[title, server, setup][way] = {f: median(r[f] for r in group) for f in ("recall", "qps", "p99_ms", "alone_p50_ms")}
     setups = list(dict.fromkeys((r["server"], r["setup"]) for r in rows))
-    print("| filter | " + " | ".join(f"{a}, {b}" for a, b in setups) + " |\n|---|" + "---|" * len(setups))
-    for title in dict.fromkeys(row["filter"] for row in rows):
+    print(f"| {kind} | " + " | ".join(f"{a}, {b}" for a, b in setups) + " |\n|---|" + "---|" * len(setups))
+    for title in dict.fromkeys(row[kind] for row in rows):
         print(f"| {title} | " + " | ".join(cell(found[title, *s], least) for s in setups) + " |")
 
 

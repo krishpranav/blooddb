@@ -100,7 +100,19 @@ priv fn replied(store: blooddb.store.Store, s: blooddb.store.State, q: Asked) ->
     let out = std.bytes.Bytes.new()
     match try reply(store, s, q, mut out) { .Ok(_) => (), .Err(r) => return "refused: ${r.why}" }
     // Which of two zeros a point shows is up to the order of its payload, or of the index.
-    (std.bytes.to_str(out.view_of()) ?? "?").replace("-0.0", "0.0")
+    one_zero(std.bytes.to_str(out.view_of()) ?? "?")
+}
+
+/// The text with every -0.0 as 0.0, but not with other numbers changed that start like that.
+priv fn one_zero(text: str) -> str {
+    let out = text.clone()
+    for end in [",", "}", "]"] { out = out.replace("-0.0$end", "0.0$end") }
+    out
+}
+
+test "a small number below 0 isn't taken for a zero" {
+    assert one_zero("[-0.0,-0.083,-0.0]") == "[0.0,-0.083,0.0]"
+    assert one_zero("{\"score\":-0.0}") == "{\"score\":0.0}"
 }
 
 priv struct Refusal { why: str }

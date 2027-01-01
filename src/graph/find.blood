@@ -52,13 +52,14 @@ priv fn score_by(guide: Guide, aim: Aim, ids: [u32], mut scores: [f32]) {
 }
 
 /// Where the walk of the bottom layer should start. In a graph without other layers, that's everywhere.
-priv fn Index.descend(x: Index, mut walker: Walker, aim: Aim, above: u64) -> Vec<u32> {
+/// `score` tells how good nodes are by the guide of their layer.
+pub fn Index.descend(x: Index, mut walker: Walker, above: u64, score: |Guide, [u32], mut [f32]| -> ()) -> Vec<u32> {
     let from: Vec<u32> = if x.upper.len() == 0 { [id.to_u32() for id in 0..x.bottom.len()] } else { [] }
     for (layer, guide) in x.upper {
         if from.len() == 0 {
-            walker.scan(layer.len(), above, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+            walker.scan(layer.len(), above, |ids: [u32], mut scores: [f32]| -> () { score(guide, ids, mut scores) })
         } else {
-            walker.walk(layer, from, above, ALL, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+            walker.walk(layer, from, above, ALL, |ids: [u32], mut scores: [f32]| -> () { score(guide, ids, mut scores) })
         }
         from = walker.starts(layer)
     }
@@ -76,16 +77,16 @@ impl<A: Accept> Accept for Above<A> {
 }
 
 /// [[Index.descend]] that leads to the nearest nodes as well as to the nearest of those that `accept` accepts.
-priv fn Index.descend_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, above: u64, accept: A) -> Vec<u32> {
+pub fn Index.descend_among<A: Accept>(x: Index, mut walker: Walker, above: u64, accept: A, score: |Guide, [u32], mut [f32]| -> ()) -> Vec<u32> {
     let from: Vec<u32> = if x.upper.len() == 0 { [id.to_u32() for id in 0..x.bottom.len()] } else { [] }
     for level in 0..x.upper.len() {
         let (layer, guide) = (x.upper[level].0, x.upper[level].1)
         let fits = Above<A> { accept, x, level }
         if from.len() == 0 {
-            walker.scan_among<Above<A>>(layer.len(), above, above, fits, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+            walker.scan_among<Above<A>>(layer.len(), above, above, fits, |ids: [u32], mut scores: [f32]| -> () { score(guide, ids, mut scores) })
         } else {
             let most = Among { walk: above, keep: above, most: u64.MAX }
-            let _ = walker.walk_among<Above<A>>(layer, from, most, ALL, fits, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+            let _ = walker.walk_among<Above<A>>(layer, from, most, ALL, fits, |ids: [u32], mut scores: [f32]| -> () { score(guide, ids, mut scores) })
         }
         from = walker.starts(layer)
     }
@@ -95,7 +96,7 @@ priv fn Index.descend_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, a
 /// The nodes nearest to a query by the guide, best first. `limit` of them are wanted in the end.
 pub fn Index.find(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort) -> Vec<Hit> {
     if x.bottom.len() == 0 || limit == 0 { return [] }
-    let from = x.descend(mut walker, aim, effort.above)
+    let from = x.descend(mut walker, effort.above, |guide: Guide, ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
     x.find_from(mut walker, x.guide, from, aim, limit, effort)
 }
 
@@ -132,7 +133,7 @@ pub fn Index.find_those(x: Index, mut walker: Walker, ids: [u32], aim: Aim, limi
 /// then it is quicker to look at every acceptable node.
 pub fn Index.find_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort, most: u64, accept: A) -> Option<Vec<Hit>> {
     if x.bottom.len() == 0 || limit == 0 { return .Some([]) }
-    let from = x.descend_among<A>(mut walker, aim, effort.above, accept)
+    let from = x.descend_among<A>(mut walker, effort.above, accept, |guide: Guide, ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
     x.find_among_from<A>(mut walker, x.guide, from, aim, limit, effort, most, accept)
 }
 

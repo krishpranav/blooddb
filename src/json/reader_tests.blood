@@ -139,3 +139,44 @@ test "any bytes at all are either read or refused" (seed: u64) {
         assert mine == theirs
     }
 }
+
+/// What happens if a value is copied, or skipped `times` times from the same place: where the reader is then, or the mistake.
+priv fn outcome(text: [u8], times: u64) -> str {
+    let r = Reader.new()
+    let out = std.bytes.Bytes.new()
+    try {
+        if times == 0 { r.copy_to(text, mut out)? }
+        for i in 0..times {
+            if i > 0 { r.go_back(0, 0) }
+            r.skip(text)?
+        }
+        "${r.at} ${r.depth} ${r.is_fresh}"
+    } catch { e => e.describe(text) }
+}
+
+/// A random value. Now and then, something is wrong with it.
+priv fn some_json(mut random: std.rand.Rng, depth: u64) -> str {
+    let pieces = [some_json(mut random, depth + 1) for _ in 0..(if depth < 4 { random.below(4) } else { 0 })]
+    let scalars = ["1", "-0.25", "1e400", "1e-400", "123456789012345678901234567890", "0.1234567890123456789", "01", "-", "true", "nul", "\"a\\n\"", "\"\\x\"", "\"b\"", "null"]
+    match random.below(40) {
+        x if x < 14 => "[${std.text.join(pieces, ", ")}]",
+        x if x < 28 => "{${std.text.join(["\"k${random.below(3)}\": $p" for p in pieces], ",")}}",
+        28 => "[${std.text.join(pieces, ",")},]",
+        29 => "{\"a\" 1}",
+        30 => "{\"a\":1",
+        _ => scalars[if random.below(4) == 0 { random.below(scalars.len()) } else { 0 }].clone(),
+    }
+}
+
+test "skipping a value ends at the same place as copying it, and finds the same mistakes" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let good = 0u64
+    for _ in 0u64..3000 {
+        let text = " ${some_json(mut random, 0)} ,"
+        let copied = outcome(text, 0)
+        if !copied.contains("column") { good = good + 1 }
+        assert outcome(text, 1) == copied
+        assert outcome(text, 2) == copied
+    }
+    assert good > 1000 && good < 2900
+}

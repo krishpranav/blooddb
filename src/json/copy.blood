@@ -101,10 +101,42 @@ priv fn move_pair_back(mut out: std.bytes.Bytes, mut pairs: Vec<Pair>, earlier: 
     }
 }
 
-/// Reads one value of any kind without keeping it.
+/// Reads one value of any kind without keeping it. It finds the same mistakes as [[Reader.copy_to]].
+///
+/// If a value may have one of several forms, each of them skips the parts it doesn't know. So the
+/// last object or list that was skipped is remembered, and isn't read again.
 pub fn Reader.skip(mut r: Reader, src: [u8]) fails { Bad } {
-    let unused = std.bytes.Bytes.new()
-    r.copy_to(src, mut unused)?
+    let kind = r.kind(src)?
+    if !(kind is .Object || kind is .List) { return r.skip_kind(src, kind)? }
+    let from = r.at
+    if from == r.skipped_from && r.was_checked {
+        r.at = r.skipped_to
+        r.is_fresh = false
+        return
+    }
+    r.skip_kind(src, kind)?
+    r.skipped_from = from
+    r.skipped_to = r.at
+    r.was_checked = true
+}
+
+priv fn Reader.skip_kind(mut r: Reader, src: [u8], kind: Kind) fails { Bad } {
+    match kind {
+        .Text => { let _ = r.raw_text(src)? }
+        .Number => r.skip_number(src)?,
+        .True => r.word(src, "true")?,
+        .False => r.word(src, "false")?,
+        .Null => r.word(src, "null")?,
+        .Object => {
+            r.go_deeper(src)?
+            while r.next_key(src)? is .Some(_) { let next = r.kind(src)?; r.skip_kind(src, next)? }
+            r.close_object(src)?
+        }
+        .List => {
+            r.go_deeper(src)?
+            while r.has_next(src)? { let next = r.kind(src)?; r.skip_kind(src, next)? }
+        }
+    }
 }
 
 /// Skips the value of an unknown field. Like serde_json, it checks no more than is needed to find

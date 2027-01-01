@@ -198,7 +198,7 @@ pub fn Doubt.times(d: Doubt, n: f32) -> Doubt { Doubt { root: d.root * n, flat: 
 pub struct Stop { pub after: u64, pub top: f32, pub reach: f32, pub doubt: Doubt = Doubt { }, pub least: u64 = 0 }
 
 /// Ignores no candidate because of its distance.
-priv const ALL: Stop = Stop { after: 0, top: 0.0, reach: 0.0 }
+pub const ALL: Stop = Stop { after: 0, top: 0.0, reach: 0.0 }
 
 /// Scores the queued nodes and adds them to the pool, then takes the next node to look at.
 @inline
@@ -209,14 +209,14 @@ priv fn Walker.step(mut w: Walker, stop: Stop, score: |[u32], mut [f32]| -> ()) 
         for i in 0..count { offer(mut w.pool, w.nodes[first + i], w.scores[i]) }
         w.scored = w.met
     }
-    if stop.reach > 0.0f32 { drop_far(mut w.pool, stop) }
+    drop_far(mut w.pool, stop)
     w.pool.take_next()
 }
 
 /// Forgets the candidates that are too far away to be worth looking at.
 @inline
 priv fn drop_far(mut p: Pool, stop: Stop) {
-    if p.len > stop.after { leave_far(mut p, far_from(p.items[stop.after], stop), stop.least) }
+    if stop.reach > 0.0f32 && p.len > stop.after { leave_far(mut p, far_from(p.items[stop.after], stop), stop.least) }
 }
 
 /// Scores the nodes before `count`, and leaves the best `room` of them in the walker, best first.
@@ -340,7 +340,10 @@ pub fn Walker.walk_among<A: Accept>(mut w: Walker, l: Layer, from: [u32], effort
 
 /// Whether a candidate with this score would get a place.
 @inline
-priv fn would_take(p: Pool, score: f32) -> bool { p.len < p.room || blooddb.math.rank_of(score).to_u64() << 32 >= p.items[p.len - 1] & 0xFFFF_FFFF_0000_0000 }
+priv fn would_take(p: Pool, score: f32) -> bool {
+    let most = blooddb.math.rank_of(score).to_u64() << 32 | 0xFFFF_FFFF
+    most >= p.floor && (p.len < p.room || most >= p.items[p.len - 1])
+}
 
 /// Candidates below this are too far away to matter if `item` is the last one that's wanted.
 @inline
