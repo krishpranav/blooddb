@@ -59,8 +59,7 @@ pub fn Server.about_collection(s: Server, t: CollectionTask, r: Request, mut rep
 
 priv fn Server.create_collection(s: Server, r: Request, mut reply: Reply) needs { blooddb.disk.Files, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let name = r.path[1].clone()
-    let troubles = blooddb.store.new_name_troubles(name)
-    if troubles.len() > 0 { fail bad_path("collection_name: ${troubles[0]}") }
+    check_address(["collection_name: $why" for why in blooddb.store.new_name_troubles(name)])?
     let _ = Options.of(r.query).at_least_one("timeout")?
     let wanted = r.read<blooddb.api.CreateCollection>()?
     // Times are kept to the millisecond.
@@ -155,15 +154,19 @@ priv fn Server.drop_index(s: Server, r: Request, mut reply: Reply) needs { std.s
     reply.outcome(outcome, options.is_waiting)?
 }
 
-/// The name of the vector that an address is about.
-priv fn Request.vector_name(r: Request) -> str fails { Refusal } {
-    let name = r.path[3].clone()
-    if blooddb.store.vector_name_trouble(name) is .Some(why) { fail bad_path("vector_name: $why") }
-    name
+/// The names of the collection and of the vector that an address is about. Here it's only the length of the
+/// collection's name that counts.
+priv fn Request.vector_names(r: Request) -> (str, str) fails { Refusal } {
+    let (name, vector) = (r.path[1].clone(), r.path[3].clone())
+    let problems: Vec<str> = []
+    if blooddb.store.length_trouble(name) is .Some(why) { problems.push("collection_name: $why") }
+    if blooddb.store.vector_name_trouble(vector) is .Some(why) { problems.push("vector_name: $why") }
+    check_address(problems)?
+    (name, vector)
 }
 
 priv fn Server.create_vector(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer } fails { Refusal } {
-    let (name, vector) = (r.collection_name()?, r.vector_name()?)
+    let (name, vector) = r.vector_names()?
     let options = Options.of(r.query).of_change()?
     let wanted = r.read<blooddb.api.VectorNameConfig>()?
     let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
@@ -176,7 +179,7 @@ priv fn Server.create_vector(s: Server, r: Request, mut reply: Reply) needs { st
 }
 
 priv fn Server.drop_vector(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Refusal } {
-    let (name, vector) = (r.collection_name()?, r.vector_name()?)
+    let (name, vector) = r.vector_names()?
     let options = Options.of(r.query).of_change()?
     let outcome = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.delete_vector(vector) })?
     reply.outcome(outcome, options.is_waiting)?

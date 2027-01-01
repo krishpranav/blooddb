@@ -56,5 +56,9 @@ test "wrong names and too large graphs are refused" {
     assert refusal(r#"{"shard_number": 1001}"#)? == "Bad request: Shard number 1001 exceeds the limit of 1000, set by `storage.limits.max_shard_number` in the configuration"
     assert new_name_troubles("a<") == ["collection name cannot contain \"<\" char"].to_vec()
     assert new_name_troubles("") == ["value \"\" invalid, must be from 1 to 255 characters", "collection name cannot be \"\", it is used as a directory name on disk"].to_vec()
-    assert name_trouble("a<") is .None
+    assert name_troubles("a<") == []
+    assert name_troubles("a/") == ["collection name cannot contain \"/\" char"].to_vec()
+    let long = "é".repeat(255)
+    assert name_troubles(long) == []
+    assert name_troubles("$long/") == ["value \"$long/\" invalid, must be from 1 to 255 characters", "collection name cannot contain \"/\" char"].to_vec()
 }

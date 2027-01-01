@@ -64,8 +64,13 @@ pub fn Request.read_plainly<T: blooddb.json.Read>(r: Request) -> T fails { Refus
 /// The collection of a request.
 pub fn Request.collection_name(r: Request) -> str fails { Refusal } {
     let name = r.path[1].clone()
-    if blooddb.store.name_trouble(name) is .Some(why) { fail bad_path("collection_name: $why") }
+    check_address(["collection_name: $why" for why in blooddb.store.name_troubles(name)])?
     name
+}
+
+/// Refuses an address with problems. Each of them starts with the name of the part that it's about.
+fn check_address(problems: Vec<str>) fails { Refusal } {
+    if problems.len() > 0 { fail Refusal.Unreadable { status: 422, why: "Validation error in path parameters: [${std.text.join(problems, "; ")}]" } }
 }
 
 /// A number in an address where it has no checks of its own. `kind` is what Rust calls it.
@@ -74,7 +79,6 @@ pub fn plain_number(text: str, most: u64, kind: str) -> u64 fails { Refusal } {
     fail Refusal.Plain { status: 404, why: "can not parse ${blooddb.json.in_quotes(text)} to a $kind" }
 }
 
-priv fn bad_path(why: str) -> Refusal { Refusal.Unreadable { status: 422, why: "Validation error in path parameters: [$why]" } }
 priv fn unread_path(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in path parameters: $why" } }
 priv fn unread_query(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in query parameters: $why" } }
 
