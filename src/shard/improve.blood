@@ -140,7 +140,7 @@ priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: 
         if v.rows.len() == 0 { continue }
         if !x.is_there {
             let path = h.path(x.file, "graph")
-            let made = try { blooddb.index.link(v, x.care, path, stop)? } catch {
+            let made = try { blooddb.index.link(v.rows, v.metric, x.care, path, stop)? } catch {
                 std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
                 blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
             }

@@ -1,0 +1,163 @@
+"""Load a dataset into BloodDB or Qdrant and measure searches over the network.
+
+    uv run --project bench bench/run.py blooddb|qdrant DATASET [--setup NAME ...] [--ef N ...] [--seconds N]
+
+DATASET is a folder in .data with base.f32, query.f32 and truth.u32. A file `metric` in it names the
+distance, or else it's Cosine. Both servers get the same requests from the same client. One line per
+setup and search effort is added to results/SERVER-DATASET.jsonl.
+"""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+import psutil
+from qdrant_client import QdrantClient
+
+import data
+import load
+from qdrant_baseline import SETUPS
+
+BINARIES = {"qdrant": data.DATA / "qdrant-bin" / "x" / "qdrant", "blooddb": data.ROOT / "build" / "blooddb"}
+PORTS = {"qdrant": 6433, "blooddb": 6443}
+COLLECTION = "bench"
+LIMIT = 10
+
+
+def read_dataset(name):
+    folder = data.DATA / name
+    queries_by = np.fromfile(folder / "truth.u32", dtype="<u4").reshape(-1, 100)
+    queries = np.fromfile(folder / "query.f32", dtype="<f4").reshape(len(queries_by), -1)
+    base = np.memmap(folder / "base.f32", dtype="<f4", mode="r").reshape(-1, queries.shape[1])
+    metric = folder / "metric"
+    return data.Dataset(name, folder, base, queries, queries_by), metric.read_text().strip() if metric.exists() else "Cosine"
+
+
+class Server:
+    """A server that was started for this run, with an empty folder of its own."""
+
+    def __init__(self, kind, folder):
+        self.kind, self.port = kind, PORTS[kind]
+        if folder.exists():
+            shutil.rmtree(folder)
+        folder.mkdir(parents=True)
+        env = {
+            **os.environ,
+            "QDRANT__STORAGE__STORAGE_PATH": str(folder / "storage"),
+            "QDRANT__STORAGE__SNAPSHOTS_PATH": str(folder / "snapshots"),
+            "QDRANT__SERVICE__HOST": "127.0.0.1",
+            "QDRANT__SERVICE__HTTP_PORT": str(self.port),
+            "QDRANT__SERVICE__GRPC_PORT": str(self.port + 1),
+            "QDRANT__TELEMETRY_DISABLED": "true",
+            "QDRANT__LOG_LEVEL": "WARN",
+        }
+        log = open(folder / "server.log", "w")
+        self.process = subprocess.Popen([str(BINARIES[kind])], cwd=folder, env=env, stdout=log, stderr=log)
+        for _ in range(300):
+            if self.process.poll() is not None:
+                raise RuntimeError(f"{kind} stopped at start, see {folder / 'server.log'}")
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}/readyz", timeout=1).read()
+                return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError(f"{kind} did not start within 30 seconds")
+
+    def ask(self, method, path, body=None):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.load(response)["result"]
+
+    def stop(self):
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+def fill(server, dataset, metric, setup):
+    """Create the collection, upload every vector, and wait until the server has nothing left to do."""
+    body = {"vectors": {"size": dataset.base.shape[1], "distance": metric}}
+    if "optimizers" in setup:
+        body["optimizers_config"] = setup["optimizers"].model_dump(exclude_none=True)
+    if "quantization" in setup:
+        config = setup["quantization"]
+        body["quantization_config"] = config if isinstance(config, dict) else config.model_dump(exclude_none=True, mode="json")
+    server.ask("PUT", f"/collections/{COLLECTION}", body)
+    client = QdrantClient(
+        host="127.0.0.1", port=server.port, grpc_port=server.port + 1,
+        prefer_grpc=server.kind == "qdrant", timeout=300, check_compatibility=False,
+    )
+    began = time.perf_counter()
+    client.upload_collection(
+        COLLECTION, vectors=dataset.base, ids=range(len(dataset.base)), batch_size=256, parallel=4, wait=True
+    )
+    uploaded = time.perf_counter() - began
+    calm = 0
+    while calm < 3:
+        info = server.ask("GET", f"/collections/{COLLECTION}")
+        is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] >= len(dataset.base) * 0.98
+        calm = calm + 1 if is_done else 0
+        time.sleep(0.5)
+    ready = time.perf_counter() - began - 1.0
+    count = server.ask("POST", f"/collections/{COLLECTION}/points/count", {"exact": True})["count"]
+    if count != len(dataset.base):
+        raise RuntimeError(f"{server.kind} holds {count} points, expected {len(dataset.base)}")
+    return uploaded, ready, info["segments_count"]
+
+
+def measure(server, dataset, params, seconds, clients=16):
+    requests = load.build_requests("127.0.0.1", server.port, COLLECTION, dataset.queries, LIMIT, params)
+    return load.measure(requests, dataset.truth, LIMIT, server.process.pid, port=server.port, clients=clients, seconds=seconds)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("server", choices=BINARIES)
+    parser.add_argument("dataset")
+    parser.add_argument("--setup", nargs="+", default=["default"], choices=SETUPS)
+    parser.add_argument("--ef", nargs="+", type=int, default=[32, 64, 128, 256, 512])
+    parser.add_argument("--seconds", type=float, default=5.0)
+    options = parser.parse_args()
+    dataset, metric = read_dataset(options.dataset)
+    name = dataset.folder.name
+    out = Path(__file__).resolve().parent / "results" / f"{options.server}-{name}.jsonl"
+    for setup_name in options.setup:
+        server = Server(options.server, data.DATA / "run" / f"{options.server}-{name}-{setup_name}")
+        try:
+            setup = SETUPS[setup_name]
+            uploaded, ready, segments = fill(server, dataset, metric, setup)
+            memory = psutil.Process(server.process.pid).memory_info().rss
+            print(f"{options.server} {name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {segments} segments, {memory / 1e9:.2f} GB", flush=True)
+            for ef in options.ef:
+                params = {"hnsw_ef": ef, **({"quantization": setup["search"]} if "search" in setup else {})}
+                # A short run first, so that caches are warm.
+                measure(server, dataset, params, 1.0)
+                result = measure(server, dataset, params, options.seconds)
+                alone = measure(server, dataset, params, 2.0, clients=1)
+                row = {
+                    **load.as_row(setup_name, result), "ef": ef, "alone_p50_ms": round(alone.p50_ms, 4), "alone_p99_ms": round(alone.p99_ms, 4),
+                    "uploaded_s": round(uploaded, 1), "ready_s": round(ready, 1), "segments": segments, "memory_bytes": memory,
+                }
+                with open(out, "a") as f:
+                    f.write(json.dumps(row) + "\n")
+                print(f"  ef {ef:4}: recall {result.recall:.4f}  {result.qps:8.0f}/s  p50 {result.p50_ms:.3f}  p99 {result.p99_ms:.3f} ms   alone p50 {alone.p50_ms:.3f}  p99 {alone.p99_ms:.3f} ms", flush=True)
+        finally:
+            server.stop()
+
+
+if __name__ == "__main__":
+    main()

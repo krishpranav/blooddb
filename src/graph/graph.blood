@@ -6,41 +6,62 @@ namespace blooddb.graph
 pub const NO_LINK: u32 = 0xFFFF_FFFF
 /// The largest number of vectors in one graph: ids share 32 bits with a flag while searching.
 pub const MAX_NODES: u64 = 0x7FFF_FFFF
+/// For so few nodes, scoring every one of them is the surest way to find the best, and it takes no
+/// longer than following links.
+pub const SCANNED: u64 = 512
 
-/// Links between some of the vectors, which this layer knows by their place in it.
+/// Links between some of the vectors, which this layer knows by their place in it. All numbers have 4
+/// bytes, as in files.
 pub struct BuiltLayer {
     /// The most links a node has.
     pub degree: u64,
     /// `degree` links per node, one node after another. A node's used links come first.
-    pub links: Vec<u32>,
+    pub links: Vec<u8>,
     /// The place of each node in the next lower layer. Empty for the bottom layer.
-    pub below: Vec<u32>,
+    pub below: Vec<u8>,
 }
 
+pub fn BuiltLayer.view_of(b: BuiltLayer) -> Layer { Layer { degree: b.degree, links: b.links, below: b.below } }
+
+/// Whole numbers as bytes.
+priv fn bytes_of(numbers: [u32]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.zeroed_u8(numbers.len() * 4)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), BYTES_PER_TASK, |task: u64, mut part: [u8]| -> () {
+        let first = task * BYTES_PER_TASK / 4
+        for i in 0..part.len() / 4 { std.bytes.store_u32_le_slice(mut part, i * 4, numbers[first + i]) }
+    })
+    out
+}
+priv const BYTES_PER_TASK: u64 = 1 << 18
+
 /// Layers of links. The bottom one holds every vector, and a node's place in it is its id. Each
-/// layer above holds a random part of the one below: fewer nodes means longer links, so a search
-/// crosses the data in a few steps before it looks closely.
+/// layer above holds a small part of the one below: fewer nodes means longer links, so a search
+/// crosses the data in a few steps before it looks closely. The smallest layer has at most
+/// [[SCANNED]] nodes. A search looks at all of them, so they have no links.
 pub struct Built {
     pub bottom: BuiltLayer,
     /// The layers above the bottom one, the smallest first.
     pub upper: Vec<BuiltLayer>,
-    /// Where searches start: a place in the smallest layer.
-    pub entry: u32,
-    /// The score of the vectors with themselves. For `Dot`, of the longest one.
-    pub top: f32,
+    /// The length of the longest vector for `Dot`, or else 0.
+    pub longest: f32,
+    /// See [[blooddb.codes.Codes.is_uneven]].
+    pub is_uneven: bool = false,
 }
 
 /// The ids of the nodes of upper layer `level`.
 pub fn Built.ids_of(g: Built, level: u64) -> Vec<u32> {
-    let ids = g.upper[level].below.clone()
-    for l in level + 1..g.upper.len() { ids = [g.upper[l].below[id.to_u64()] for id in ids] }
+    let ids: Vec<u32> = [id.to_u32() for id in 0..g.upper[level].view_of().len()]
+    for l in level..g.upper.len() { ids = [g.upper[l].view_of().place_below(id) for id in ids] }
     ids
 }
 
-/// A finished layer in memory or in a file: the numbers of [[BuiltLayer]], 4 bytes each.
+/// A [[BuiltLayer]] in memory or in a file.
 pub struct Layer { pub degree: u64, pub links: [u8], pub below: [u8] }
 
-pub fn Layer.len(l: Layer) -> u64 { if l.degree == 0 { 0u64 } else { l.links.len() / (l.degree * 4) } }
+pub fn Layer.len(l: Layer) -> u64 {
+    if l.below.len() > 0 { return l.below.len() / 4 }
+    if l.degree == 0 { 0u64 } else { l.links.len() / (l.degree * 4) }
+}
 
 /// The bytes of the links of the node in place `id`, used ones first.
 @inline

@@ -4,23 +4,38 @@ namespace blooddb.graph
 /// Backlinks are added to this many ranges of vectors at once.
 priv const BACKLINK_TASKS: u64 = 24
 
-/// Picks at most `degree` of the sorted `candidates` as links of one vector and writes them to the
-/// front of `out`. A candidate is passed over if a link already chosen leads towards it: that link
-/// is nearer to the candidate, by a factor of `slack`, than the vector itself is.
-priv fn choose(codes: blooddb.codes.Codes, ids: [u32], candidates: [u64], slack: f32, top: f32, mut out: [u32]) -> u64 {
+/// What choosing links needs to know. `ids` are the rows that the places stand for.
+priv struct Choice { codes: view blooddb.codes.Codes, rows: blooddb.math.Rows, ids: [u32], slack: f32 }
+
+/// Picks some of the sorted `candidates` as links of the vector in place `own` and writes them to `out`,
+/// which has room for so many links at most and `used` of them already. Returns how many links there are
+/// in the end.
+priv fn choose(c: Choice, own: u32, candidates: [u64], used: u64, mut out: [u32]) -> u64 {
+    let (codes, rows, id) = (c.codes, c.rows, c.ids[own.to_u64()])
+    if candidates.len() == 0 || !is_blurred(codes, id, candidates[0]) {
+        return choose_by(c.ids, candidates, c.slack, used, mut out, |id: u32, others: [u32], mut scores: [f32]| -> () { codes.score_eight(id, others, mut scores) })
+    }
+    let exact = with_exact_scores(codes, rows, id, c.ids, candidates)
+    choose_by(c.ids, exact, c.slack, used, mut out, |id: u32, others: [u32], mut scores: [f32]| -> () { score_exactly(codes, rows, id, others, mut scores) })
+}
+
+/// [[choose]] by certain scores. A candidate is passed over if one of the links leads towards it: that
+/// link is nearer to the candidate, by a factor of `slack`, than the vector itself is.
+priv fn choose_by(ids: [u32], candidates: [u64], slack: f32, used: u64, mut out: [u32], score: |u32, [u32], mut [f32]| -> ()) -> u64 {
     let chosen: Vec<u32> = Vec.with_capacity<u32>(out.len())
+    for i in 0..used { chosen.push(ids[out[i].to_u64()]) }
     let scores = Vec.filled<f32>(8, 0.0f32)
     for item in candidates {
         if chosen.len() == out.len() { break }
         let place = blooddb.math.packed_id(item)
         let id = ids[place.to_u64()]
-        let limit = top - blooddb.math.packed_score(item)
+        let limit = -blooddb.math.packed_score(item)
         let is_covered = false
         let at = 0u64
         while at < chosen.len() && !is_covered {
             let end = std.num.min<u64>(at + 8, chosen.len())
-            codes.score_eight(id, chosen[at..end], mut scores)
-            for i in 0..end - at { if slack * (top - scores[i]) < limit { is_covered = true } }
+            score(id, chosen[at..end], mut scores)
+            for i in 0..end - at { if slack * -scores[i] < limit { is_covered = true } }
             at = end
         }
         if is_covered { continue }
@@ -31,13 +46,13 @@ priv fn choose(codes: blooddb.codes.Codes, ids: [u32], candidates: [u64], slack:
 }
 
 /// The links of every place, `degree` each.
-priv fn choose_all(codes: blooddb.codes.Codes, ids: [u32], shelves: [Shelf], degree: u64, slack: f32, top: f32) -> Vec<u32> needs { std.tasks.Tasks } {
-    let links = Vec.filled<u32>(ids.len() * degree, NO_LINK)
+priv fn choose_all(c: Choice, shelves: [Shelf], degree: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let links = Vec.filled<u32>(c.ids.len() * degree, NO_LINK)
     std.tasks.par_for_chunks_mut(mut links.view_of_mut(), PRUNED_PER_TASK * degree, |task: u64, mut part: [u32]| -> () {
         for i in 0..part.len() / degree {
             let place = task * PRUNED_PER_TASK + i
             let candidates = best_first(shelves[place / SHELF], place % SHELF)
-            let _ = choose(codes, ids, candidates, slack, top, mut part[i * degree..(i + 1) * degree])
+            let _ = choose(c, place.to_u32(), candidates, 0, mut part[i * degree..(i + 1) * degree])
         }
     })
     links
@@ -45,6 +60,33 @@ priv fn choose_all(codes: blooddb.codes.Codes, ids: [u32], shelves: [Shelf], deg
 
 /// Vectors whose links one task chooses.
 priv const PRUNED_PER_TASK: u64 = 256
+
+/// A vector with fewer links than this share of its room has few.
+priv const FEW_SHARE: u64 = 3
+
+priv fn links_used(links: [u32]) -> u64 {
+    let n = 0u64
+    while n < links.len() && links[n] != NO_LINK { n = n + 1 }
+    n
+}
+
+/// Which places have few links.
+priv fn with_few(links: [u32], degree: u64) -> Vec<bool> {
+    [links[place * degree + degree / FEW_SHARE] == NO_LINK for place in 0..links.len() / degree]
+}
+
+/// Gives the places with few links more of them, up to the same share.
+priv fn add_far(c: Choice, shelves: [Shelf], degree: u64, mut links: Vec<u32>) needs { std.tasks.Tasks } {
+    let enough = degree / FEW_SHARE + 1
+    std.tasks.par_for_chunks_mut(mut links.view_of_mut(), PRUNED_PER_TASK * degree, |task: u64, mut part: [u32]| -> () {
+        for i in 0..part.len() / degree {
+            let place = task * PRUNED_PER_TASK + i
+            let used = links_used(part[i * degree..i * degree + enough])
+            if used == enough { continue }
+            let _ = choose(c, place.to_u32(), best_first(shelves[place / SHELF], place % SHELF), used, mut part[i * degree..i * degree + enough])
+        }
+    })
+}
 
 @inline
 priv fn has(list: [u32], wanted: u32) -> bool {

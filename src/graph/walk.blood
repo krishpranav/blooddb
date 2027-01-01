@@ -19,6 +19,8 @@ priv struct Pool {
 }
 
 priv const SEEN_BIT: u64 = 1
+/// Nodes that a scan scores at once.
+priv const SCANNED_AT_ONCE: u64 = 64
 
 priv fn Pool.empty(mut p: Pool, room: u64) {
     if p.items.len() < room { p.items = Vec.filled<u64>(room, 0u64) }
@@ -90,6 +92,11 @@ pub fn Walker.new() -> Walker {
     }
 }
 
+/// Where a walk of the next lower layer should start after one of layer `l`.
+pub fn Walker.starts(w: Walker, l: Layer) -> Vec<u32> {
+    [l.place_below(w.hit(i).id) for i in 0..w.found()]
+}
+
 /// How many nodes the last walk scored.
 pub fn Walker.scored(w: Walker) -> u64 { w.touched.len() }
 
@@ -127,12 +134,25 @@ priv fn Walker.meet_neighbours(mut w: Walker, l: Layer, id: u32) {
     }
 }
 
+/// How far off a guide's scores usually are. For a vector whose true score is `gap` below the best
+/// score there can be, the standard error is about `root * sqrt(gap) + flat`. On top of that, all scores
+/// for one query may be off by about `shared`, in the same direction.
+@derive(Copy, Eq, Show)
+pub struct Doubt { pub root: f32 = 0.0, pub flat: f32 = 0.0, pub shared: f32 = 0.0 }
+
+pub fn Doubt.at(d: Doubt, gap: f32) -> f32 { d.root * std.f32.max(gap, 0.0f32).sqrt() + d.flat }
+pub fn Doubt.times(d: Doubt, n: f32) -> Doubt { Doubt { root: d.root * n, flat: d.flat * n, ..d } }
+
 /// Which candidates a walk ignores: those more than `reach` times as far away as the best candidate
-/// number `after`. A walk then ends early when the query is easy, and goes on when many vectors are
-/// about as near as the best ones. Distances are measured from the score `top`. A `reach` of 0
-/// ignores none.
+/// number `after`, and by more than `doubt` allows for. A walk then ends early when the query is easy,
+/// and goes on when many vectors are about as near as the best ones. Distances are measured from the
+/// score `top`. A `reach` of 0 ignores none. The best `least` candidates always count, however far away
+/// they are: otherwise a walk could end in a place from where all links first lead away from the query.
 @derive(Copy)
-pub struct Stop { pub after: u64, pub reach: f32, pub top: f32 }
+pub struct Stop { pub after: u64, pub top: f32, pub reach: f32, pub doubt: Doubt = Doubt { }, pub least: u64 = 0 }
+
+/// Ignores no candidate because of its distance.
+priv const ALL: Stop = Stop { after: 0, top: 0.0, reach: 0.0 }
 
 /// Scores the queued nodes and adds them to the pool, then takes the next node to look at.
 @inline
@@ -151,6 +171,22 @@ priv fn Walker.step(mut w: Walker, stop: Stop, score: |[u32], mut [f32]| -> ()) 
 @inline
 priv fn drop_far(mut p: Pool, stop: Stop) {
     if p.len > stop.after { leave_far(mut p, p.items[stop.after], stop) }
+}
+
+/// Scores the nodes before `count`, and leaves the best `room` of them in the walker, best first.
+/// Nothing leads from one to another, so that's not a walk.
+pub fn Walker.scan(mut w: Walker, count: u64, room: u64, score: |[u32], mut [f32]| -> ()) requires room > 0 {
+    w.reset(0, room, SCANNED_AT_ONCE)
+    let at = 0u64
+    while at < count {
+        let to = std.num.min<u64>(at + SCANNED_AT_ONCE, count)
+        w.batch.clear()
+        for id in at..to { w.batch.push(id.to_u32()) }
+        score(w.batch, mut w.scores[0..to - at])
+        for i in 0..to - at { offer(mut w.pool, w.batch[i], w.scores[i]) }
+        at = to
+    }
+    w.batch.clear()
 }
 
 /// Walks layer `l` from the nodes `from` and leaves the best `effort` nodes in the walker, best
@@ -215,16 +251,24 @@ pub fn Walker.walk_among<A: Accept>(mut w: Walker, l: Layer, from: [u32], effort
 @inline
 priv fn would_take(p: Pool, score: f32) -> bool { p.len < p.room || blooddb.math.rank_of(score).to_u64() << 32 >= p.items[p.len - 1] & 0xFFFF_FFFF_0000_0000 }
 
-/// Forgets the candidates more than `stop.reach` times as far away as `item`.
+/// Forgets the candidates that are too far away if `item` is the last one that's wanted.
 @inline
 priv fn leave_far(mut p: Pool, item: u64, stop: Stop) {
-    let best = stop.top - blooddb.math.score_of((item >> 32).to_u32())
-    p.floor = blooddb.math.rank_of(stop.top - best * stop.reach).to_u64() << 32
+    if p.len < stop.least { return }
+    let score = blooddb.math.score_of((item >> 32).to_u32())
+    // What it could be in truth, if the guide is off.
+    let gap = std.f32.max(stop.top - score, 0.0f32) + 2.0f32 * stop.doubt.shared
+    let far = blooddb.math.rank_of(score - gap * (stop.reach - 1.0f32) - stop.doubt.at(gap)).to_u64() << 32
+    p.floor = if stop.least > 0 { std.num.min<u64>(far, p.items[stop.least - 1]) } else { far }
     while p.len > 0 && p.items[p.len - 1] < p.floor { p.len = p.len - 1 }
     if p.next > p.len { p.next = p.len }
 }
 
 pub fn Walker.found(w: Walker) -> u64 { w.pool.len }
+
+/// Whether the last walk was left with as many candidates as it could hold: there may be more that are
+/// just as near.
+pub fn Walker.is_full(w: Walker) -> bool { w.pool.len == w.pool.room }
 
 /// The candidate in place `i`, best first.
 @inline

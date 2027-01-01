@@ -5,18 +5,16 @@ namespace blooddb.graph
 /// How much work a search does.
 @derive(Eq, Show, Copy)
 pub struct Effort {
-    /// Candidates that lead the walk.
+    /// Candidates that lead the walk, at most.
     pub walk: u64,
-    /// Candidates to return, for an exact comparison afterwards.
-    pub check: u64,
-    /// Candidates kept in each upper layer.
-    pub above: u64 = 8,
     /// See [[Stop]].
     pub reach: f32 = 0.0,
+    pub least: u64 = 0,
+    /// How many times its standard error a score may be off.
+    pub sure: f32 = 0.0,
+    /// So many candidates lead the walk of each upper layer, and that of the next one starts from them.
+    pub above: u64 = 8,
 }
-
-/// How many of the best nodes of one layer the walk of the next layer starts from.
-priv const START_COUNT: u64 = 4
 
 /// What tells how near the nodes of a layer are.
 pub enum Guide { Sketched(blooddb.sketch.Sketches), Exact(blooddb.math.Rows) }
@@ -28,8 +26,6 @@ pub struct Index {
     /// The layers above, the smallest first, with their nodes' own guides side by side, so that walks
     /// stay in the processor's cache.
     pub upper: Vec<(Layer, Guide)>,
-    /// Where searches start: a place in the smallest layer.
-    pub entry: u32,
 }
 
 /// A query, prepared for walks.
@@ -41,6 +37,11 @@ pub struct Aim {
     pub metric: blooddb.math.Metric,
     /// The best score there can be, from which distances are measured.
     pub top: f32,
+    pub doubt: Doubt = Doubt { },
+}
+
+priv fn Aim.stop(a: Aim, limit: u64, effort: Effort, room: u64) -> Stop {
+    Stop { after: limit - 1, top: a.top, reach: effort.reach, doubt: a.doubt.times(effort.sure), least: std.num.min<u64>(effort.least, room) }
 }
 
 priv fn score_by(guide: Guide, aim: Aim, ids: [u32], mut scores: [f32]) {
@@ -50,25 +51,34 @@ priv fn score_by(guide: Guide, aim: Aim, ids: [u32], mut scores: [f32]) {
     }
 }
 
-/// Where the walk of the bottom layer should start.
+/// Where the walk of the bottom layer should start. In a graph without other layers, that's everywhere.
 priv fn Index.descend(x: Index, mut walker: Walker, aim: Aim, above: u64) -> Vec<u32> {
-    let from: Vec<u32> = [x.entry]
+    let from: Vec<u32> = if x.upper.len() == 0 { [id.to_u32() for id in 0..x.bottom.len()] } else { [] }
     for (layer, guide) in x.upper {
-        walker.walk(layer, from, above, Stop { after: 0, reach: 0.0, top: 0.0 }, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
-        from = [layer.place_below(walker.hit(i).id) for i in 0..std.num.min<u64>(START_COUNT, walker.found())]
+        if from.len() == 0 {
+            walker.scan(layer.len(), above, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+        } else {
+            walker.walk(layer, from, above, ALL, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+        }
+        from = walker.starts(layer)
     }
     from
 }
 
-/// The best `effort.check` nodes for a query by the guide, best first. `limit` of them are wanted in the
-/// end.
+/// The nodes nearest to a query by the guide, best first. `limit` of them are wanted in the end.
 pub fn Index.find(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort) -> Vec<Hit> {
     if x.bottom.len() == 0 || limit == 0 { return [] }
     let from = x.descend(mut walker, aim, effort.above)
-    let room = std.num.max<u64>(std.num.max<u64>(effort.walk, effort.check), limit)
-    let stop = Stop { after: limit - 1, reach: effort.reach, top: aim.top }
+    x.find_from(mut walker, x.guide, from, aim, limit, effort)
+}
+
+/// [[Index.find]] by another guide, from some nodes that are near already.
+pub fn Index.find_from(x: Index, mut walker: Walker, guide: Guide, from: [u32], aim: Aim, limit: u64, effort: Effort) -> Vec<Hit> {
+    if from.len() == 0 || limit == 0 { return [] }
+    let room = std.num.max<u64>(effort.walk, limit)
+    let stop = aim.stop(limit, effort, room)
     // One loop for each kind of guide: this is where the time goes.
-    match x.guide {
+    match guide {
         .Sketched(s) => if aim.sketched is .Some(q) {
             walker.walk(x.bottom, from, room, stop, |ids: [u32], mut scores: [f32]| -> () { s.estimate_each(q, ids, mut scores) })
         },
@@ -76,7 +86,7 @@ pub fn Index.find(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Ef
             blooddb.math.score_each(aim.metric, aim.bytes, rows, ids, mut scores)
         })
     }
-    [walker.hit(i) for i in 0..std.num.min<u64>(std.num.max<u64>(effort.check, limit), walker.found())]
+    [walker.hit(i) for i in 0..walker.found()]
 }
 
 /// [[Index.find]] among the nodes `accept` accepts. None if that takes scoring more than `most` nodes:
@@ -84,8 +94,14 @@ pub fn Index.find(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Ef
 pub fn Index.find_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort, most: u64, accept: A) -> Option<Vec<Hit>> {
     if x.bottom.len() == 0 || limit == 0 { return .Some([]) }
     let from = x.descend(mut walker, aim, effort.above)
-    let among = Among { walk: std.num.max<u64>(effort.walk, limit), keep: std.num.max<u64>(effort.check, limit), most }
-    let stop = Stop { after: limit - 1, reach: effort.reach, top: aim.top }
-    if !walker.walk_among<A>(x.bottom, from, among, stop, accept, |ids: [u32], mut scores: [f32]| -> () { score_by(x.guide, aim, ids, mut scores) }) { return .None }
+    x.find_among_from<A>(mut walker, x.guide, from, aim, limit, effort, most, accept)
+}
+
+/// [[Index.find_among]] by another guide, from some nodes that are near already.
+pub fn Index.find_among_from<A: Accept>(x: Index, mut walker: Walker, guide: Guide, from: [u32], aim: Aim, limit: u64, effort: Effort, most: u64, accept: A) -> Option<Vec<Hit>> {
+    if from.len() == 0 || limit == 0 { return .Some([]) }
+    let room = std.num.max<u64>(effort.walk, limit)
+    let stop = aim.stop(limit, effort, room)
+    if !walker.walk_among<A>(x.bottom, from, Among { walk: room, keep: room, most }, stop, accept, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) }) { return .None }
     .Some(walker.kept())
 }

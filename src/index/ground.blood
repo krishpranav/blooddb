@@ -1,0 +1,62 @@
+/// What searches need to know about vectors, and about a query.
+namespace blooddb.index
+
+/// Vectors with the links between them.
+pub struct Ground {
+    pub graph: blooddb.graph.Index,
+    /// The vectors that are linked.
+    pub rows: blooddb.math.Rows,
+    pub metric: blooddb.math.Metric,
+    /// The length of the longest vector, for `Dot`.
+    pub longest: f32,
+    /// Whether the lengths of the vectors matter, see [[blooddb.codes.Codes.is_uneven]].
+    pub is_uneven: bool,
+    /// See [[blooddb.sketch.Sketches.usual_error]].
+    pub error: f32,
+}
+
+/// What a sketch's `scale` usually is, in terms of its `error`: the signs of a rotated vector follow its
+/// numbers as well as those of any other.
+priv const SCALE_BY_ERROR: f32 = 1.66
+
+/// How far off a sketch's estimate usually is for the vectors near a query. It's the distance from the
+/// query to the line through the centre and the vector that counts, and that's at most the distance from
+/// the query to the vector.
+priv fn Ground.doubt(g: Ground, frame: blooddb.sketch.Frame, q: blooddb.sketch.SketchQuery, length: f32) -> blooddb.graph.Doubt {
+    let shared = g.error * SCALE_BY_ERROR * q.rounding
+    if g.metric != .Dot { return blooddb.graph.Doubt { root: g.error * std.f32.sqrt(2.0f32), shared } }
+    // Here it's the distance to the point where the line is as far along as the query. The best vectors
+    // are `longest` long, and the query may be much shorter.
+    let share = if g.longest > 0.0f32 { length / g.longest } else { 0.0f32 }
+    let centre = blooddb.math.dot(frame.centre(), frame.centre()).sqrt()
+    blooddb.graph.Doubt { root: g.error * (2.0f32 * share).sqrt(), flat: g.error * (1.0f32 - share).abs() * centre, shared }
+}
+
+/// How many times its standard error each estimate should be raised, if it may be off by `sure` times
+/// that. Where all estimates are about equally exact, this would change nothing.
+fn Ground.raised_by(g: Ground, sure: f32) -> f32 { if g.is_uneven { sure } else { 0.0f32 } }
+
+/// A vector that near ones are wanted for. `query` is stored like the rows. Every estimate is raised by
+/// `raised` times its standard error.
+fn Ground.aim(g: Ground, query: [u8], raised: f32) -> blooddb.graph.Aim {
+    let floats = std.Vec.filled<f32>(g.rows.dim, 0.0f32)
+    blooddb.math.decode(query, g.rows.number, mut floats)
+    if g.rows.is_scaled { blooddb.math.normalize(mut floats) }
+    let length = blooddb.math.dot(floats, floats).sqrt()
+    // The best score there can be. That's what the guide measures distances from.
+    let top = match g.metric {
+        .Cosine => if g.graph.guide is .Sketched(_) { 0.0f32 } else { 1.0f32 },
+        .Dot => g.longest * length,
+        .Euclid | .Manhattan => 0.0f32,
+    }
+    let plain = blooddb.graph.Aim { sketched: .None, bytes: query.to_vec(), metric: g.metric, top }
+    if g.graph.guide is .Sketched(s) {
+        let q = s.frame.prepare(floats)
+        blooddb.graph.Aim { doubt: g.doubt(s.frame, q, length), sketched: .Some(q.raised(raised)), ..plain }
+    } else { plain }
+}
+
+/// The same query for exact comparisons.
+fn Ground.exact_aim(g: Ground, a: blooddb.graph.Aim) -> blooddb.graph.Aim {
+    blooddb.graph.Aim { sketched: .None, bytes: a.bytes.clone(), metric: a.metric, top: if g.metric == .Cosine { 1.0f32 } else { a.top } }
+}

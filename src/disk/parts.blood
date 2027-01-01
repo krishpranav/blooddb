@@ -1,12 +1,13 @@
 /// Files made of numbered parts, and the same thing in memory.
 ///
-/// The parts come one after another, each at a multiple of 64 bytes. A table at the end tells where
+/// The parts come one after another, each at a multiple of 128 bytes. A table at the end tells where
 /// they are, and the last 32 bytes tell where the table is:
 ///
 ///     parts | table: count x (key u64, from u64, length u64) | table from u64, count u64, checksum u64, magic
 namespace blooddb.disk
 
-priv const ALIGN: u64 = 64
+/// What processors read from memory at once, at most: then a record of this size is read in one go.
+priv const ALIGN: u64 = 128
 priv const ENTRY: u64 = 24
 priv const TAIL: u64 = 32
 priv const MAGIC: u64 = 0x3162_6464_6F6F_6C62

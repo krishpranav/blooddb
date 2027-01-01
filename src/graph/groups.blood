@@ -44,15 +44,41 @@ priv fn followed(spread: [u64], depth: u64, leaders: u64) -> u64 {
     std.num.clamp<u64>(wanted, 1, leaders)
 }
 
-/// The leaders of a part: one from each of as many equal runs of its vectors.
-priv fn pick_leaders(places: [u32], mut random: std.rand.Rng) -> Vec<u32> {
-    let count = std.num.clamp<u64>((places.len() + LEADER_SHARE - 1) / LEADER_SHARE, 2, LEADERS_MOST)
+/// The leaders of a part with so many vectors: one from each of as many equal runs of them.
+priv fn pick_leaders(size: u64, mut random: std.rand.Rng) -> Vec<u32> {
+    let count = std.num.clamp<u64>((size + LEADER_SHARE - 1) / LEADER_SHARE, 2, LEADERS_MOST)
     let out: Vec<u32> = Vec.with_capacity<u32>(count)
     for i in 0..count {
-        let (from, to) = (places.len() * i / count, places.len() * (i + 1) / count)
-        out.push(places[from + random.below(to - from)])
+        let (from, to) = (size * i / count, size * (i + 1) / count)
+        out.push((from + random.below(to - from)).to_u32())
     }
     out
+}
+
+/// The leaders of a part, and finer codes for its vectors if they need some.
+priv struct Led { leaders: blooddb.codes.Group, own: Option<blooddb.codes.Codes> }
+
+/// Whether the vectors of a part, the rows `ids`, are so close together that the codes of all vectors
+/// can't tell which leaders are near.
+priv fn is_tight(codes: blooddb.codes.Codes, ids: [u32]) -> bool {
+    let sample: Vec<u32> = [ids[i * ids.len() / 9] for i in 0u64..9]
+    let scores = Vec.filled<f32>(8, 0.0f32)
+    codes.score_eight(sample[8], sample[0..8], mut scores)
+    scores.count(|s: f32| -> bool { is_within(codes, sample[8], s, CLEAR_STEPS_TO_LEADERS) }) >= 4
+}
+
+priv fn lead(codes: blooddb.codes.Codes, rows: blooddb.math.Rows, ids: [u32], p: Part) -> Led {
+    let random = std.rand.seeded(p.seed)
+    let chosen = pick_leaders(p.places.len(), mut random)
+    let mine: Vec<u32> = [ids[place.to_u64()] for place in p.places]
+    let g = blooddb.codes.Group.new(codes.stride())
+    if p.depth == 0 || !is_tight(codes, mine) {
+        g.fill(codes, [mine[i.to_u64()] for i in chosen])
+        return Led { leaders: g, own: .None }
+    }
+    let own = codes.finer(rows, mine)
+    g.fill(own, chosen)
+    Led { leaders: g, own: .Some(own) }
 }
 
 /// Cuts `places` at random into as few groups of at most `GROUP_MOST` as possible.
@@ -132,10 +158,10 @@ priv fn follow_leaders(codes: blooddb.codes.Codes, ids: [u32], leaders: blooddb.
     ]
 }
 
-/// Splits the places of `ids`, which are rows of `codes`, into overlapping groups of at most
+/// Splits the places of `ids`, which are rows of `codes` and `rows`, into overlapping groups of at most
 /// `GROUP_MOST` places, each in rising order. Every place is in at least one. `spread` is how many
 /// leaders a vector follows in the first split, the second and so on, and 1 after that.
-priv fn split_into_groups(codes: blooddb.codes.Codes, ids: [u32], spread: [u64], seed: u64) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+priv fn split_into_groups(codes: blooddb.codes.Codes, rows: blooddb.math.Rows, ids: [u32], spread: [u64], seed: u64) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
     let all: Vec<u32> = [i.to_u32() for i in 0..ids.len()]
     if ids.len() <= GROUP_MOST { return [all] }
     let groups: Vec<Vec<u32>> = []
@@ -143,33 +169,29 @@ priv fn split_into_groups(codes: blooddb.codes.Codes, ids: [u32], spread: [u64],
     while parts.len() > 0 {
         let now: view Vec<Part> = parts
         let numbers: Vec<u64> = [i for i in 0..now.len()]
-        let leaders = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> blooddb.codes.Group {
-            let random = std.rand.seeded(now[i].seed)
-            let chosen: Vec<u32> = [ids[place.to_u64()] for place in pick_leaders(now[i].places, mut random)]
-            let g = blooddb.codes.Group.new(codes.stride())
-            g.fill(codes, chosen)
-            g
-        })
+        let led = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> Led { lead(codes, rows, ids, now[i]) })
         let jobs: Vec<Job> = []
         for i in 0..now.len() {
             for r in ranges(now[i].places.len(), ROWS_PER_TASK) { jobs.push(Job { part: i, from: r.0, to: r.1 }) }
         }
         let nearest = std.tasks.par_map_dynamic(jobs, 1, |job: Job| -> Vec<u16> {
             let p: view Part = now[job.part]
-            let rows: Vec<u32> = [ids[place.to_u64()] for place in p.places[job.from..job.to]]
-            follow_leaders(codes, rows, leaders[job.part], followed(spread, p.depth, leaders[job.part].len()))
+            let l: view Led = led[job.part]
+            let follow = followed(spread, p.depth, l.leaders.len())
+            if l.own is .Some(own) { return follow_leaders(own, [i.to_u32() for i in job.from..job.to], l.leaders, follow) }
+            follow_leaders(codes, [ids[place.to_u64()] for place in p.places[job.from..job.to]], l.leaders, follow)
         })
         let first_job: Vec<u64> = [0]
         for i in 0..now.len() { first_job.push(first_job[i] + (now[i].places.len() + ROWS_PER_TASK - 1) / ROWS_PER_TASK) }
         let splits = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> Split {
             let p: view Part = now[i]
-            let follow = followed(spread, p.depth, leaders[i].len())
+            let follow = followed(spread, p.depth, led[i].leaders.len())
             let slots: Vec<u16> = Vec.with_capacity<u16>(p.places.len() * follow)
             for j in first_job[i]..first_job[i + 1] { for l in nearest[j] { slots.push(l) } }
             let random = std.rand.seeded(p.seed)
             // The leaders used the first draws.
-            let _ = pick_leaders(p.places, mut random)
-            split(p, slots, follow, leaders[i].len(), mut random)
+            let _ = pick_leaders(p.places.len(), mut random)
+            split(p, slots, follow, led[i].leaders.len(), mut random)
         })
         let next: Vec<Part> = []
         for s in move splits {

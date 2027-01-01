@@ -1,0 +1,60 @@
+/// Exact scores, for vectors so close together that the rounded ones look the same.
+namespace blooddb.graph
+
+/// The score of two rounded vectors is off by about as much as if one of them had moved by a step of its
+/// numbers. So to compare distances, those should be many steps long.
+priv const CLEAR_STEPS: f32 = 32.0
+/// The same for finding out which of some leaders, far from each other, are near.
+priv const CLEAR_STEPS_TO_LEADERS: f32 = 128.0
+
+/// Whether `steps` steps of row `id` are more than its distance to a row that scored `score`.
+priv fn is_within(codes: blooddb.codes.Codes, id: u32, score: f32, steps: f32) -> bool {
+    let length = steps * codes.unit(id)
+    -2.0f32 * score < length * length
+}
+
+/// Whether rounded vectors can't tell which ones are nearest to row `id`. `best`: the best candidate by
+/// them, or 0 if there is none.
+priv fn is_blurred(codes: blooddb.codes.Codes, id: u32, best: u64) -> bool {
+    best != 0 && is_within(codes, id, blooddb.math.packed_score(best), CLEAR_STEPS)
+}
+
+/// The scores of row `id` with others, on the same scale as those of the rounded vectors.
+priv fn score_exactly(codes: blooddb.codes.Codes, rows: blooddb.math.Rows, id: u32, others: [u32], mut out: [f32]) {
+    if rows.is_scaled {
+        blooddb.math.score_each(.Cosine, rows.row(id), rows, others, mut out)
+        for i in 0..others.len() { out[i] = out[i] - 1.0f32 }
+        return
+    }
+    blooddb.math.score_each(.Euclid, rows.row(id), rows, others, mut out)
+    for i in 0..others.len() {
+        let gap = codes.extra(others[i]) - codes.extra(id)
+        out[i] = 0.5f32 * (out[i] - gap * gap)
+    }
+}
+
+/// Puts the rows of `ids` nearest to the one in place `place` into `best`, as packed places.
+priv fn nearest_exactly(codes: blooddb.codes.Codes, rows: blooddb.math.Rows, ids: [u32], place: u64, mut scores: [f32], mut best: [u64]) {
+    score_exactly(codes, rows, ids[place], ids, mut scores)
+    for i in 0..best.len() { best[i] = 0 }
+    let last = best.len() - 1
+    for i in 0..ids.len() {
+        if i == place || !(scores[i] > blooddb.math.LOWEST_SCORE) { continue }
+        let item = blooddb.math.pack(i.to_u32(), scores[i])
+        if item <= best[last] { continue }
+        let at = last
+        while at > 0 && best[at - 1] < item { best[at] = best[at - 1]; at = at - 1 }
+        best[at] = item
+    }
+}
+
+/// The same candidates of row `id` with exact scores, best first. They are packed places in `ids`.
+priv fn with_exact_scores(codes: blooddb.codes.Codes, rows: blooddb.math.Rows, id: u32, ids: [u32], candidates: [u64]) -> Vec<u64> {
+    let places: Vec<u32> = [blooddb.math.packed_id(item) for item in candidates]
+    let scores = Vec.filled<f32>(places.len(), 0.0f32)
+    score_exactly(codes, rows, id, [ids[place.to_u64()] for place in places], mut scores)
+    let out: Vec<u64> = [blooddb.math.pack(places[i], scores[i]) for i in 0..places.len()]
+    out.sort_u64()
+    out.reverse()
+    out
+}

@@ -20,14 +20,14 @@ priv fn InMemory.rows(b: InMemory) -> blooddb.math.Rows { blooddb.math.Rows { by
 priv fn InMemory.guide(b: InMemory) -> Guide {
     match b.frame { .Some(frame) => .Sketched(blooddb.sketch.Sketches { frame, records: b.records }), .None => .Exact(b.rows()) }
 }
-priv fn InMemory.open(b: InMemory) -> Index { open(b.parts, 0, b.guide()) ?? Index { bottom: Layer { degree: 0, links: [], below: [] }, guide: b.guide(), upper: [], entry: 0 } }
+priv fn InMemory.open(b: InMemory) -> Index { open(b.parts, 0, b.guide()) ?? Index { bottom: Layer { degree: 0, links: [], below: [] }, guide: b.guide(), upper: [] } }
 
 priv fn index_of(floats: [f32], dim: u64, metric: blooddb.math.Metric, has_sketches: bool, options: BuildOptions) -> InMemory needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
     let bytes: Vec<u8> = []
     blooddb.math.encode(floats, .F32, mut bytes)
     let rows = blooddb.math.Rows { bytes, dim, number: .F32 }
     let centre = blooddb.sketch.centre_of(rows)
-    let g = build(rows, metric, centre, options, Stopper.new()) ?? Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0, top: 0.0 }
+    let g = build(rows, metric, centre, options, Stopper.new()) ?? Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], longest: 0.0 }
     let frame = blooddb.sketch.Frame.new(centre, metric != .Dot)
     let records = frame.encode_all(rows)
     let guide: Guide = if has_sketches { .Sketched(blooddb.sketch.Sketches { frame, records }) } else { .Exact(rows) }
@@ -43,7 +43,7 @@ priv fn answer(b: InMemory, mut walker: Walker, query: [f32], limit: u64, effort
     blooddb.math.encode(query, .F32, mut bytes)
     let aim = Aim {
         sketched: if b.frame is .Some(f) { .Some(f.prepare(query)) } else { .None },
-        bytes, metric: b.metric, top: if b.metric == .Dot { 1.0f32 } else if b.frame is .Some(_) { 0.5f32 * blooddb.math.dot(query, query) } else { 0.0f32 },
+        bytes, metric: b.metric, top: if b.metric == .Dot { 1.0f32 } else { 0.0f32 },
     }
     let ids: Vec<u32> = [h.id for h in b.open().find(mut walker, aim, limit, effort)]
     let scores = Vec.filled<f32>(ids.len(), 0.0f32)
@@ -125,10 +125,11 @@ test "every vector is in a group, and no group is too large or repeats one" (see
     provide { std.tasks.PoolTasks } {
         let bytes: Vec<u8> = []
         blooddb.math.encode(rows, .F32, mut bytes)
-        let codes = blooddb.codes.Codes.from_rows(blooddb.math.Rows { bytes, dim: 16, number: .F32 }, .Dot)
+        let rows = blooddb.math.Rows { bytes, dim: 16, number: .F32 }
+        let codes = blooddb.codes.Codes.from_rows(rows, .Dot, blooddb.sketch.centre_of(rows))
         let ids: Vec<u32> = [i for i in 0u32..9000]
         let seen = Vec.filled<u64>(9000, 0u64)
-        for group in split_into_groups(codes, ids, [10u64, 3u64], seed) {
+        for group in split_into_groups(codes, rows, ids, [10u64, 3u64], seed) {
             assert group.len() > 0 && group.len() <= GROUP_MOST
             for i in 0..group.len() {
                 if i > 0 { assert group[i - 1] < group[i] }
@@ -144,9 +145,10 @@ test "identical vectors that can't be separated still end up in small groups" {
     provide { std.tasks.PoolTasks } {
         let bytes: Vec<u8> = []
         blooddb.math.encode(rows, .F32, mut bytes)
-        let codes = blooddb.codes.Codes.from_rows(blooddb.math.Rows { bytes, dim: 8, number: .F32 }, .Dot)
+        let rows = blooddb.math.Rows { bytes, dim: 8, number: .F32 }
+        let codes = blooddb.codes.Codes.from_rows(rows, .Dot, blooddb.sketch.centre_of(rows))
         let ids: Vec<u32> = [i for i in 0u32..5000]
-        for group in split_into_groups(codes, ids, [10u64, 3u64], 1) { assert group.len() <= GROUP_MOST }
+        for group in split_into_groups(codes, rows, ids, [10u64, 3u64], 1) { assert group.len() <= GROUP_MOST }
     }
 }
 
@@ -158,7 +160,8 @@ test "links are valid, never repeat and never point back at their own node" (see
         assert x.bottom.len() == 5000
         assert x.upper.len() == 1
         check_links(x.bottom)
-        for (layer, _) in x.upper { check_links(layer) }
+        // The layer above is scanned.
+        assert x.upper[0].0.links.len() == 0 && x.upper[0].0.len() >= 5000 / 16 && x.upper[0].0.len() < 5000 / 8
     }
 }
 
@@ -168,7 +171,7 @@ test "searches find nearly all of the true neighbours, at every size and by ever
             let rows = embeddings(seed, count + 40, 32)
             for (metric, has_sketches) in [(blooddb.math.Metric.Dot, true), (blooddb.math.Metric.Euclid, true), (blooddb.math.Metric.Manhattan, false), (blooddb.math.Metric.Dot, false)] {
                 let b = index_of(rows[0..count * 32], 32, metric, has_sketches, BuildOptions {})?
-                assert recall(b, rows[count * 32..(count + 40) * 32], Effort { walk: 128, check: 128 }) >= 970
+                assert recall(b, rows[count * 32..(count + 40) * 32], Effort { walk: 128 }) >= 970
             }
         }
     }
@@ -179,7 +182,7 @@ test "walks can stop early by distance" (seed: u64) {
         let rows = embeddings(seed, 6040, 32)
         for (metric, has_sketches) in [(blooddb.math.Metric.Dot, true), (blooddb.math.Metric.Euclid, true), (blooddb.math.Metric.Euclid, false)] {
             let b = index_of(rows[0..6000 * 32], 32, metric, has_sketches, BuildOptions {})?
-            assert recall(b, rows[6000 * 32..6040 * 32], Effort { walk: 1000, check: 100, reach: 1.3 }) >= 970
+            assert recall(b, rows[6000 * 32..6040 * 32], Effort { walk: 1000, reach: 1.3 }) >= 970
         }
     }
 }
@@ -200,7 +203,8 @@ test "a walk can be limited to some of the nodes" (seed: u64) {
                 let bytes: Vec<u8> = []
                 blooddb.math.encode(query, .F32, mut bytes)
                 let aim = Aim { sketched: .None, bytes, metric: .Dot, top: 1.0 }
-                let hits = x.find_among<Every>(mut walker, aim, 10, Effort { walk: 2000, check: 10, reach: 1.2 }, 100000, Every { nth }) ?? []
+                let hits = x.find_among<Every>(mut walker, aim, 10, Effort { walk: 2000, reach: 1.2 }, 100000, Every { nth }) ?? []
+                hits.truncate(10)
                 assert hits.len() == 10 && hits.all(|h: Hit| h.id % nth == 0)
                 let want = [id for id in true_best(b, query, 400) if id % nth == 0]
                 for h in hits { if want[0..10].any(|id: u32| id == h.id) { found = found + 1 } }
@@ -210,7 +214,7 @@ test "a walk can be limited to some of the nodes" (seed: u64) {
         let bytes: Vec<u8> = []
         blooddb.math.encode(floats[0..dim], .F32, mut bytes)
         let aim = Aim { sketched: .None, bytes, metric: .Dot, top: 1.0 }
-        assert x.find_among<Every>(mut walker, aim, 10, Effort { walk: 2000, check: 10 }, 500, Every { nth: 5000 }) is .None
+        assert x.find_among<Every>(mut walker, aim, 10, Effort { walk: 2000 }, 500, Every { nth: 5000 }) is .None
     }
 }
 
@@ -220,7 +224,6 @@ test "the graph is the same however many processors build it" {
         let many = index_of(rows, 16, .Dot, true, BuildOptions {})?
         provide { std.tasks.Tasks.Deterministic } {
             let one = index_of(rows, 16, .Dot, true, BuildOptions {})?
-            assert one.open().entry == many.open().entry
             assert one.open().bottom.links == many.open().bottom.links
         }
     }
@@ -232,7 +235,7 @@ test "tiny graphs work" {
             let rows = embeddings(9, count, 8)
             let b = index_of(rows, 8, .Dot, true, BuildOptions {})?
             let walker = Walker.new()
-            assert answer(b, mut walker, rows[0..8], 10, Effort { walk: 10, check: 10 }).len() == count
+            assert answer(b, mut walker, rows[0..8], 10, Effort { walk: 10 }).len() == count
         }
         let none: [f32] = []
         assert index_of(none, 8, .Dot, true, BuildOptions {})?.open().bottom.len() == 0
@@ -246,9 +249,153 @@ test "copies of one vector don't cut the graph apart" {
     provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let b = index_of(rows, 2, .Dot, true, BuildOptions { degree: 8 })?
         let walker = Walker.new()
-        for id in answer(b, mut walker, [0.0f32, 1.0f32], 5, Effort { walk: 20, check: 20 }) { assert id >= 300 }
-        let copies = answer(b, mut walker, [1.0f32, 0.0f32], 250, Effort { walk: 250, check: 250 })
+        for id in answer(b, mut walker, [0.0f32, 1.0f32], 5, Effort { walk: 20 }) { assert id >= 300 }
+        let copies = answer(b, mut walker, [1.0f32, 0.0f32], 250, Effort { walk: 250 })
         assert copies.len() == 250
         for id in copies { assert id < 300 }
+    }
+}
+
+test "every node is at most two links away from a member of the layer above" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let (count, degree) = (3000u64, 6u64)
+    // A few links to anywhere, and some parts that no links lead to from outside.
+    let links = Vec.filled<u32>(count * degree, NO_LINK)
+    for i in 0..count {
+        let part = i / 20 * 20
+        for k in 0..1 + random.below(degree) {
+            links[i * degree + k] = if part % 200 == 0 { (part + random.below(20)).to_u32() } else { random.below(count).to_u32() }
+        }
+    }
+    let distinct = [i.to_u32() for i in 0..count if i % 50 != 1]
+    let members = choose_members(Linked { links: links.clone(), distinct: distinct.clone() }, degree, [], [], mut random)
+    assert members.len() >= distinct.len() / LAYER_RATIO && members.len() < count / 2
+    for i in 1..members.len() { assert members[i - 1] < members[i] }
+    let is_reached = Vec.filled<bool>(count, false)
+    for m in members {
+        assert distinct.contains(m)
+        is_reached[m.to_u64()] = true
+        for n in links[m.to_u64() * degree..(m.to_u64() + 1) * degree] {
+            if n == NO_LINK { break }
+            is_reached[n.to_u64()] = true
+            mark_linked(links, degree, n.to_u64(), mut is_reached)
+        }
+    }
+    for place in distinct { assert is_reached[place.to_u64()] }
+}
+
+test "searches reach groups that nothing leads to" (seed: u64) {
+    // So many places far from each other that the top layer can't have a node near each.
+    let (dim, count, random) = (16u64, 12000u64, std.rand.seeded(seed))
+    let places: Vec<f32> = [random.normal_f32() for _ in 0..600 * dim]
+    let floats: Vec<f32> = Vec.with_capacity<f32>(count * dim)
+    for i in 0..count { for k in 0..dim { floats.push(places[i % 600 * dim + k] + 0.001f32 * random.normal_f32()) } }
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let bytes: Vec<u8> = []
+        blooddb.math.encode(floats, .F32, mut bytes)
+        let rows = blooddb.math.Rows { bytes, dim, number: .F32 }
+        let g = build(rows, .Euclid, blooddb.sketch.centre_of(rows), BuildOptions {}, Stopper.new()) ?? { assert false; return }
+        assert g.upper.len() == 2
+        g.rescue(rows, .Euclid, .Exact(rows))
+        let w = blooddb.disk.PartsWriter.in_memory(0)
+        g.write(mut w, 0, .Exact(rows)) ?? ()
+        let parts = w.finish(.Often)?
+        let (x, walker) = (open(parts, 0, .Exact(rows)) ?? { assert false; return }, Walker.new())
+        for place in 0u32..600 {
+            let aim = Aim { sketched: .None, bytes: rows.row(place).to_vec(), metric: .Euclid, top: 0.0 }
+            let hits = x.find(mut walker, aim, 10, Effort { walk: 40 })
+            for h in hits[0..10] { assert h.id % 600 == place }
+        }
+    }
+}
+
+test "exact scores find the nearest of vectors that look the same when rounded" (seed: u64) {
+    let (dim, random) = (12u64, std.rand.seeded(seed))
+    let floats: Vec<f32> = []
+    for i in 0u64..300 { for k in 0..dim { floats.push(if i < 200 { 5.0f32 + 0.001f32 * random.normal_f32() } else { random.range_f32(-5.0, 5.0) }) } }
+    let bytes: Vec<u8> = []
+    blooddb.math.encode(floats, .F32, mut bytes)
+    let rows = blooddb.math.Rows { bytes, dim, number: .F32 }
+    provide { std.tasks.PoolTasks } {
+        let codes = blooddb.codes.Codes.from_rows(rows, .Euclid, blooddb.sketch.centre_of(rows))
+        let ids: Vec<u32> = [i for i in 0u32..300]
+        let (scores, best) = (Vec.filled<f32>(300, 0.0f32), Vec.filled<u64>(5, 0u64))
+        for place in 0u64..20 {
+            nearest_exactly(codes, rows, ids, place, mut scores, mut best)
+            assert is_blurred(codes, place.to_u32(), best[0])
+            let order = [i for i in ids if i.to_u64() != place]
+            order.sort_by(|a: u32, b: u32| -> std.Ordering { if scores[a.to_u64()] > scores[b.to_u64()] { .Less } else { .Greater } })
+            assert [blooddb.math.packed_id(item) for item in best] == order[0..5].to_vec()
+            let shuffled: Vec<u64> = [blooddb.math.pack(blooddb.math.packed_id(best[4 - i]), -1.0) for i in 0u64..5]
+            assert with_exact_scores(codes, rows, place.to_u32(), ids, shuffled) == best
+        }
+        assert !is_blurred(codes, 250, blooddb.math.pack(0, codes.unit(250) * codes.unit(250) * -2000.0f32))
+    }
+}
+
+/// A ring of nodes, each with links to the next few.
+priv fn ring(count: u64, degree: u64) -> Built needs { std.tasks.Tasks } {
+    let links: Vec<u32> = []
+    for i in 0..count { for k in 1..degree + 1 { links.push(((i + k) % count).to_u32()) } }
+    Built { bottom: BuiltLayer { degree, links: bytes_of(links), below: [] }, upper: [], longest: 0.0 }
+}
+
+test "nodes that are answers to the same query get links to each other" {
+    provide { std.tasks.PoolTasks } {
+        let g = ring(100, 8)
+        // 0 and 70 belong together more often than 0 and 50.
+        g.link_together([0u32, 50, 70, 70, 0, NO_LINK, 20, NO_LINK, NO_LINK], 3)
+        let l = g.bottom.view_of()
+        assert l.neighbours(0) == [1u32, 2, 3, 4, 5, 6, 50, 70].to_vec()
+        assert l.neighbours(50) == [51u32, 52, 53, 54, 55, 56, 70, 0].to_vec()
+        assert l.neighbours(70) == [71u32, 72, 73, 74, 75, 76, 50, 0].to_vec()
+        assert l.neighbours(20) == [21u32, 22, 23, 24, 25, 26, 27, 28].to_vec()
+        check_links(l)
+    }
+}
+
+test "links between answers leave at least half of the others, and every node that few links lead to" {
+    provide { std.tasks.PoolTasks } {
+        let g = ring(100, 8)
+        // The last link of node 0 is the only one to node 99, if those of the nodes before it are gone.
+        for i in 91u64..99 { std.bytes.store_u32_le_slice(mut g.bottom.links, (i * 8 + 98 - i) * 4, (i - 50).to_u32()) }
+        std.bytes.store_u32_le_slice(mut g.bottom.links, 7 * 4, 99)
+        let many: Vec<u32> = [0]
+        for i in 20u32..40 { many.push(i) }
+        g.link_together(many, 21)
+        let l = g.bottom.view_of()
+        let own = l.neighbours(0)
+        assert own.contains(99) && own.contains(1) && own.contains(2) && own.contains(3)
+        assert own.count(|n: u32| -> bool { n >= 20 && n < 40 }) == 4
+        check_links(l)
+    }
+}
+
+test "the best answers of their surroundings are in the layer above where lengths differ" (seed: u64) {
+    let (random, dim) = (std.rand.seeded(seed), 16u64)
+    let centres: Vec<f32> = [random.normal_f32() for _ in 0..40 * dim]
+    let rows: Vec<f32> = []
+    for _ in 0u64..3000 {
+        let (g, length) = (random.below(40), random.range_f32(0.5, 2.0))
+        for i in 0..dim { rows.push((centres[g * dim + i] + random.normal_f32() * 0.01f32) * length) }
+    }
+    provide { std.tasks.PoolTasks, std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied } {
+        let b = index_of(rows, dim, .Dot, false, BuildOptions { degree: 16 })?
+        let x = b.open()
+        let (above, _): (Layer, Guide) = (x.upper[x.upper.len() - 1].0.clone(), x.guide.clone())
+        let is_above = Vec.filled<bool>(3000, false)
+        for i in 0..above.len().to_u32() { is_above[above.place_below(i).to_u64()] = true }
+        let peaks = 0u64
+        for id in 0u32..3000 {
+            let others = x.bottom.neighbours(id)
+            others.push(id)
+            let scores = Vec.filled<f32>(others.len(), 0.0f32)
+            blooddb.math.score_each(.Dot, b.rows().row(id), b.rows(), others, mut scores)
+            if scores.any(|s: f32| -> bool { s > scores[others.len() - 1] }) { continue }
+            peaks = peaks + 1
+            assert is_above[id.to_u64()]
+        }
+        // At least the longest vector of each group that has any.
+        assert peaks >= 30 && peaks < 375
     }
 }

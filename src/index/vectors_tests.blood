@@ -29,6 +29,9 @@ priv fn segment_of(vectors: [Vec<f32>], spec: blooddb.segment.VectorSpec, metric
     blooddb.segment.Segment.in_memory(blooddb.segment.NewPoints.new(points, 1), [spec.clone()])?
 }
 
+/// The best ten of what was found.
+priv fn best_found(hits: [blooddb.graph.Hit]) -> Vec<u32> { best_ids(hits, 10) }
+
 /// The best ten of some vectors, by their exact scores.
 priv fn best_ten(v: blooddb.segment.Vectors, query: [u8], slots: [u32]) -> Vec<u32> {
     let scores = std.Vec.filled<f32>(slots.len(), 0.0)
@@ -44,9 +47,6 @@ priv fn shared(a: [u32], b: Vec<u32>) -> u64 { let n = 0u64; for x in a { if b.c
 priv struct Third { }
 impl blooddb.graph.Accept for Third { fn accepts(_a: Third, id: u32) -> bool { id % 3 == 0 } }
 
-/// `share`: one of so many vectors may be found.
-priv fn usual(share: u64) -> blooddb.graph.Effort { blooddb.graph.Effort { walk: 300 * share, check: 150, reach: 1.3 } }
-
 /// Links vectors and returns which share of the true best ten is found, in percent: among all, and
 /// among a third of them.
 priv fn recall(seed: u64, dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
@@ -54,17 +54,17 @@ priv fn recall(seed: u64, dim: u64, metric: blooddb.math.Metric, number: blooddb
     let spec = spec_of(dim, metric, number)
     let s = segment_of(all[0..3000], spec, metric, number)?
     let .Some(v) = s.table(1).vectors(spec) else { return (0, 0) }
-    let parts = link(v, Care { links: 16, effort: 100 }, "/graph", blooddb.graph.Stopper.new())? ?? { return (0, 0) }
+    let parts = link(v.rows, v.metric, Care { links: 16, effort: 100 }, "/graph", blooddb.graph.Stopper.new())? ?? { return (0, 0) }
     let x = VectorIndex.new(parts, 0, 5, metric)?
     let (found, found_among) = (0u64, 0u64)
     let slots: Vec<u32> = [i for i in 0u32..v.rows.len().to_u32()]
     let thirds: Vec<u32> = [i for i in slots if i % 3 == 0]
     for q in all[3000..3040] {
         let query = stored(q, metric, number)
-        found = found + shared(best_ten(v, query, slots), best_ten(v, query, x.near(v, query, 10, usual(1))))
-        let some = x.near_among<Third>(v, query, 10, usual(3), 3000, Third { }) ?? thirds.clone()
-        for id in some { if id % 3 != 0 { found_among = 0 } }
-        found_among = found_among + shared(best_ten(v, query, thirds), best_ten(v, query, some))
+        found = found + shared(best_ten(v, query, slots), best_found(x.near(v.rows, query, 10, 128)))
+        let some = if x.near_among<Third>(v.rows, query, 10, 256, 3000, Third { }) is .Some(n) { best_found(n) } else { thirds.clone() }
+        for id in some { assert id % 3 == 0 }
+        found_among = found_among + shared(best_ten(v, query, thirds), some)
     }
     x.close()
     (found / 4, found_among / 4)
@@ -92,7 +92,7 @@ test "an index is the same when its file is opened again" (seed: u64) {
         let spec = spec_of(100, .Euclid, .F32)
         let s = segment_of(all, spec, .Euclid, .F32)?
         let .Some(v) = s.table(1).vectors(spec) else { assert false; return }
-        let .Some(parts) = link(v, Care { links: 8, effort: 50 }, "/graph", blooddb.graph.Stopper.new())? else { assert false; return }
+        let .Some(parts) = link(v.rows, v.metric, Care { links: 8, effort: 50 }, "/graph", blooddb.graph.Stopper.new())? else { assert false; return }
         let first = VectorIndex.new(parts, 3, 9, .Euclid)?
         defer first.close()
         let again = VectorIndex.new(blooddb.disk.Parts.new(blooddb.disk.Files.open("/graph", .Often)?)?, 3, 9, .Euclid)?
@@ -100,8 +100,8 @@ test "an index is the same when its file is opened again" (seed: u64) {
         assert (again.of, again.file, again.care, again.count) == (3, 9, Care { links: 8, effort: 50 }, v.rows.len())
         for q in all[0..20] {
             let query = stored(q, .Euclid, .F32)
-            let near = first.near(v, query, 5, usual(1))
-            assert near.len() > 0 && near == again.near(v, query, 5, usual(1))
+            let near = first.near(v.rows, query, 5, 128)
+            assert near.len() > 0 && near == again.near(v.rows, query, 5, 128)
         }
     }
 }
@@ -114,7 +114,7 @@ test "linking stops if nobody needs it any more, and leaves no file" {
         let .Some(v) = s.table(1).vectors(spec) else { assert false; return }
         let stop = blooddb.graph.Stopper.new()
         stop.set()
-        assert link(v, Care { links: 16, effort: 100 }, "/graph", stop)? is .None
+        assert link(v.rows, v.metric, Care { links: 16, effort: 100 }, "/graph", stop)? is .None
         assert !std.sys.Fs.exists("/graph")?
     }
 }
@@ -122,15 +122,15 @@ test "linking stops if nobody needs it any more, and leaves no file" {
 test "a file that isn't a whole index is refused" {
     provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied } {
         std.sim.Disk.run(.Reset)?
-        for what in 0u64..4 {
+        for (what, why) in [(0u64, "the graph has no head"), (1, "the graph has no head"), (2, "the graph has no centre"), (3, "the graph has too few sketches")] {
             let w = blooddb.disk.PartsWriter.in_memory(0)
             w.begin(blooddb.disk.Key { kind: if what == 0 { 7 } else { HEAD } })
-            let head = [10u64, 16, 100, 1, 0]
+            let head = [10u64, 16, 100, 1, 0, 0, 0]
             let centre = std.Vec.filled<u32>(40, 0)
-            let done = try { w.add_u64s(head[0..if what == 1 { 4 } else { 5 }])?; w.begin(blooddb.disk.Key { kind: if what == 2 { 7 } else { CENTRE } }); w.add_u32s(centre)? }
+            let done = try { w.add_u64s(head[0..if what == 1 { 6 } else { 7 }])?; w.begin(blooddb.disk.Key { kind: if what == 2 { 7 } else { CENTRE } }); w.add_u32s(centre)? }
             let parts = w.finish(.Often)?
             done?
-            match try VectorIndex.new(parts, 0, 1, .Dot) { .Ok(x) => { x.close(); assert false }, .Err(e) => { assert e.why.len() > 10 } }
+            match try VectorIndex.new(parts, 0, 1, .Dot) { .Ok(x) => { x.close(); assert false }, .Err(e) => { assert e.why == why } }
         }
     }
 }

@@ -5,6 +5,7 @@
 ///    direction ([[collect]]).
 /// 3. Choose each vector's links from its candidates ([[choose]]).
 /// 4. Fill free links with links back ([[add_backlinks]]).
+/// 5. Give the vectors that still have few links some that lead farther away ([[add_far]]).
 ///
 /// Nothing is searched, so the parts don't depend on each other and most of the time goes into
 /// multiplying small matrices. Each layer is built this way on its own.
@@ -29,10 +30,10 @@ pub struct BuildOptions {
     pub seed: u64 = 0x6264_7261_6E74,
 }
 
-/// Each layer has this many times fewer nodes than the one below it.
+/// A layer has about so many times fewer nodes than the one below it.
 priv const LAYER_RATIO: u64 = 16
-/// The fewest nodes worth a layer of their own.
-priv const LAYER_LEAST: u64 = 128
+/// At most one of so many nodes is in the layer above because it's a peak.
+priv const PEAKS_SHARE: u64 = 8
 
 /// What every layer is built from.
 priv struct Material {
@@ -40,6 +41,8 @@ priv struct Material {
     sides: view Sides,
     rows: blooddb.math.Rows,
     stop: view Stopper,
+    /// Whether the lengths of the vectors matter.
+    is_uneven: bool,
 }
 
 /// Tells long work that nobody needs it any more.
@@ -49,23 +52,15 @@ pub fn Stopper.new() -> Stopper { Stopper { flag: std.sync.Atomic.new<bool>(fals
 pub fn Stopper.set(s: Stopper) { std.sync.Atomic.store<bool>(s.flag, true, .Relaxed) }
 pub fn Stopper.is_set(s: Stopper) -> bool { std.sync.Atomic.load<bool>(s.flag, .Relaxed) }
 
+/// A finished layer's links, `degree` for each node, and which of its nodes aren't copies of others.
+priv struct Linked { links: Vec<u32>, distinct: Vec<u32> }
+
 /// The links between the rows `ids`, by their places in `ids`. Nothing useful once it has to stop.
-priv fn link_all(m: Material, ids: [u32], degree: u64, options: BuildOptions, seed: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+priv fn link_all(m: Material, ids: [u32], degree: u64, options: BuildOptions, seed: u64) -> Linked needs { std.tasks.Tasks } {
     let copies = find_copies(m.codes, m.rows, ids)
     let places = without_copies(ids.len(), copies)
-    let kept: Vec<u32> = [ids[place.to_u64()] for place in places]
-    if m.stop.is_set() { return [] }
-    let groups = split_into_groups(m.codes, kept, [options.first_spread, options.second_spread], seed)
-    let room = degree * options.reserve
-    // With a single group, every candidate a vector can get comes from there.
-    let near = if groups.len() == 1 { room } else { options.near }
-    let source = Source { codes: m.codes, sides: m.sides, ids: kept.view_of(), near }
-    let shelves = collect(source, groups, room, m.stop)
-    if m.stop.is_set() { return [] }
-    let links = choose_all(m.codes, kept, shelves, degree, options.slack, m.codes.top)
-    links = add_backlinks(links, degree)
-    link_strays(mut links, degree)
-    if copies.len() == 0 { return links }
+    let links = link_distinct(m, [ids[place.to_u64()] for place in places], degree, options, seed)
+    if copies.len() == 0 || m.stop.is_set() { return Linked { links, distinct: places } }
     let out = Vec.filled<u32>(ids.len() * degree, NO_LINK)
     for i in 0..places.len() {
         for k in 0..degree {
@@ -74,60 +69,124 @@ priv fn link_all(m: Material, ids: [u32], degree: u64, options: BuildOptions, se
         }
     }
     chain_copies(mut out, degree, copies)
-    out
+    Linked { links: out, distinct: places }
 }
 
-/// The members of each layer, the bottom one first, as places in the layer below. The bottom layer
-/// has all `count` vectors and isn't listed.
-priv fn choose_layers(count: u64, seed: u64) -> Vec<Vec<u32>> {
-    let random = std.rand.seeded(seed)
-    let out: Vec<Vec<u32>> = []
-    let size = count / LAYER_RATIO
-    let from = count
-    while size >= LAYER_LEAST {
-        // One from each of `size` equal runs: spread evenly, in rising order, never twice.
-        let members: Vec<u32> = []
-        for i in 0..size {
-            let (a, b) = (from * i / size, from * (i + 1) / size)
-            members.push((a + random.below(b - a)).to_u32())
+/// [[link_all]] for rows that are all different.
+priv fn link_distinct(m: Material, move ids: Vec<u32>, degree: u64, options: BuildOptions, seed: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if m.stop.is_set() { return [] }
+    let groups = split_into_groups(m.codes, m.rows, ids, [options.first_spread, options.second_spread], seed)
+    let room = degree * options.reserve
+    // With a single group, every candidate a vector can get comes from there.
+    let near = if groups.len() == 1 { room } else { options.near }
+    let source = Source { codes: m.codes, rows: m.rows.clone(), sides: m.sides, ids: ids.view_of(), near }
+    let shelves = collect(source, groups, room, [], m.stop)
+    if m.stop.is_set() { return [] }
+    let choice = Choice { codes: m.codes, rows: m.rows.clone(), ids: ids.view_of(), slack: options.slack }
+    let links = choose_all(choice, shelves, degree)
+    links = add_backlinks(links, degree)
+    let wanting = with_few(links, degree)
+    if wanting.any(|x: bool| x) {
+        let far = collect(source, groups, degree, wanting, m.stop)
+        if m.stop.is_set() { return [] }
+        add_far(choice, far, degree, mut links)
+    }
+    link_strays(mut links, degree)
+    links
+}
+
+/// Which nodes of a layer are also in the layer above, in rising order: a few at random, and then one
+/// wherever none of those is near. So every node is at most two links away from one of them. A search
+/// finds vectors then even if they are a group of their own that no links lead to from elsewhere.
+///
+/// `lengths`: how long the nodes' vectors are, if that matters. The longest are the best answers to most
+/// queries, so they are preferred. `peaks`: nodes to take in any case.
+priv fn choose_members(l: Linked, degree: u64, lengths: [f32], peaks: [u32], mut random: std.rand.Rng) -> Vec<u32> {
+    let count = l.links.len() / degree
+    let is_member = Vec.filled<bool>(count, false)
+    for place in peaks { is_member[place.to_u64()] = true }
+    let size = l.distinct.len() / LAYER_RATIO
+    for i in 0..size {
+        // One from each of `size` equal runs: spread evenly, and never twice.
+        let (a, b) = (l.distinct.len() * i / size, l.distinct.len() * (i + 1) / size)
+        let best = l.distinct[a + random.below(b - a)].to_u64()
+        if lengths.len() > 0 { for place in l.distinct[a..b] { if lengths[place.to_u64()] > lengths[best] { best = place.to_u64() } } }
+        is_member[best] = true
+    }
+    let (is_near, is_reached) = (is_member.clone(), is_member.clone())
+    for i in 0..count { if is_member[i] { mark_linked(l.links, degree, i, mut is_near) } }
+    for i in 0..count { if is_near[i] { is_reached[i] = true; mark_linked(l.links, degree, i, mut is_reached) } }
+    for place in l.distinct {
+        let i = place.to_u64()
+        if is_reached[i] { continue }
+        is_member[i] = true
+        is_reached[i] = true
+        for n in l.links[i * degree..(i + 1) * degree] {
+            if n == NO_LINK { break }
+            is_reached[n.to_u64()] = true
+            mark_linked(l.links, degree, n.to_u64(), mut is_reached)
         }
-        out.push(members)
-        from = size
-        size = size / LAYER_RATIO
     }
-    out
+    [i.to_u32() for i in 0..count if is_member[i]]
 }
 
-/// The place of the row nearest to `centre` among `ids`.
-priv fn nearest_to(rows: blooddb.math.Rows, ids: [u32], centre: [f32]) -> u32 {
-    let best = 0u64
-    let v = Vec.filled<f32>(rows.dim, 0.0f32)
-    for place in 0..ids.len() {
-        rows.read(ids[place], mut v)
-        best = std.num.max<u64>(best, blooddb.math.pack(place.to_u32(), blooddb.math.dot(centre, v)))
+/// Marks the nodes that node `i` has links to.
+@inline
+priv fn mark_linked(links: [u32], degree: u64, i: u64, mut marks: Vec<bool>) {
+    for n in links[i * degree..(i + 1) * degree] {
+        if n == NO_LINK { return }
+        marks[n.to_u64()] = true
     }
-    if best == 0 { 0u32 } else { blooddb.math.packed_id(best) }
+}
+
+/// If lengths matter, the nodes that are a better answer to their own vector as a query than any of those
+/// they're linked to. All ways to better answers end at one of these. None if they are so many that the
+/// layer above wouldn't be much smaller.
+priv fn peaks_of(m: Material, l: Linked, ids: [u32], degree: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if !m.is_uneven { return [] }
+    let is_peak = Vec.filled<bool>(ids.len(), false)
+    std.tasks.par_for_chunks_mut(mut is_peak.view_of_mut(), PRUNED_PER_TASK, |task: u64, mut part: [bool]| -> () {
+        let scores = Vec.filled<f32>(degree + 1, 0.0f32)
+        for k in 0..part.len() {
+            let i = task * PRUNED_PER_TASK + k
+            let others: Vec<u32> = [ids[i]]
+            for n in l.links[i * degree..(i + 1) * degree] { if n == NO_LINK { break }; others.push(ids[n.to_u64()]) }
+            blooddb.math.score_each(.Dot, m.rows.row(ids[i]), m.rows, others, mut scores)
+            part[k] = !scores[1..others.len()].any(|s: f32| -> bool { s > scores[0] })
+        }
+    })
+    let peaks: Vec<u32> = [place for place in l.distinct if is_peak[place.to_u64()]]
+    if peaks.len() > ids.len() / PEAKS_SHARE { [] } else { peaks }
+}
+/// The lengths of the vectors `ids`, if they matter.
+priv fn lengths_of(m: Material, ids: [u32]) -> Vec<f32> {
+    if !m.is_uneven { return [] }
+    let most = m.codes.longest * m.codes.longest
+    [std.f32.max(most - m.codes.extra(id) * m.codes.extra(id), 0.0f32).sqrt() for id in ids]
 }
 
 /// Builds the graph of `rows`. None if it had to stop before it was ready.
 pub fn build(rows: blooddb.math.Rows, metric: blooddb.math.Metric, centre: [f32], options: BuildOptions, stop: Stopper) -> Option<Built> needs { std.tasks.Tasks }
     requires rows.dim > 0 && rows.len() <= MAX_NODES && options.degree >= 2 && options.near > 0 && options.reserve > 0 {
     let count = rows.len()
-    if count == 0 { return .Some(Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], entry: 0, top: 0.0 }) }
-    let codes = blooddb.codes.Codes.from_rows(rows, metric)
+    if count == 0 { return .Some(Built { bottom: BuiltLayer { degree: options.degree, links: [], below: [] }, upper: [], longest: 0.0 }) }
+    let codes = blooddb.codes.Codes.from_rows(rows, metric, centre)
     let sides = sides_of(rows, codes)
-    let m = Material { codes, sides, rows: rows.clone(), stop }
+    let m = Material { codes, sides, rows: rows.clone(), stop, is_uneven: codes.is_uneven() }
     let random = std.rand.seeded(options.seed)
     let ids: Vec<u32> = [i.to_u32() for i in 0..count]
-    let bottom = BuiltLayer { degree: options.degree, links: link_all(m, ids, options.degree, options, random.next()), below: [] }
-    let upper: Vec<BuiltLayer> = []
-    let degree = options.degree / 2
-    for members in choose_layers(count, random.next()) {
-        if stop.is_set() { return .None }
-        ids = [ids[place.to_u64()] for place in members]
-        upper.push(BuiltLayer { degree, links: link_all(m, ids, degree, options, random.next()), below: members.clone() })
-    }
+    let l = link_all(m, ids, options.degree, options, random.next())
     if stop.is_set() { return .None }
+    let members: Vec<u32> = if count > SCANNED { choose_members(l, options.degree, lengths_of(m, ids), peaks_of(m, l, ids, options.degree), mut random) } else { [] }
+    let bottom = BuiltLayer { degree: options.degree, links: bytes_of(l.links), below: [] }
+    let (upper, degree): (Vec<BuiltLayer>, u64) = ([], options.degree / 2)
+    while members.len() > 0 {
+        ids = [ids[place.to_u64()] for place in members]
+        l = if ids.len() > SCANNED { link_all(m, ids, degree, options, random.next()) } else { Linked { links: [], distinct: [] } }
+        if stop.is_set() { return .None }
+        upper.push(BuiltLayer { degree, links: bytes_of(l.links), below: bytes_of(members) })
+        members = if ids.len() > SCANNED { choose_members(l, degree, lengths_of(m, ids), peaks_of(m, l, ids, degree), mut random) } else { [] }
+    }
     upper.reverse()
-    .Some(Built { bottom, upper, entry: nearest_to(rows, ids, centre), top: codes.top })
+    .Some(Built { bottom, upper, longest: codes.longest, is_uneven: m.is_uneven })
 }
