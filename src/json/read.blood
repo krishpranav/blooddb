@@ -96,6 +96,14 @@ pub fn parse<T: Read>(src: [u8]) -> T from {} fails { Bad } {
     x
 }
 
+/// Reads a whole text in which numbers and flags may be written as texts and the other way round.
+pub fn parse_loosely<T: Read>(src: [u8]) -> T from {} fails { Bad } {
+    let r = Reader { is_loose: true, ..Reader.new() }
+    let x = Read.read<T>(mut r, src)?
+    r.end(src)?
+    x
+}
+
 /// Reads one value if it is a `T`, and otherwise leaves the reader where it was.
 pub fn attempt<T: Read>(mut r: Reader, src: [u8]) -> Option<T> from {} {
     let (at, depth, is_fresh) = (r.at, r.depth, r.is_fresh)

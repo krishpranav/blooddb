@@ -1,0 +1,88 @@
+/// Answers as Qdrant gives them.
+namespace blooddb.rest
+
+/// Room for a short answer.
+priv const USUAL_ANSWER: u64 = 1024
+
+priv fn seconds(from: u64) -> f64 needs { std.sys.Clock } { (std.sys.Clock.now() - from).to_f64() / 1.0e9 }
+
+/// Writes what follows a result: that all is well, and how long it took.
+pub fn finish(mut body: std.bytes.Bytes, from: u64) needs { std.sys.Clock } {
+    body.push_str(",\"status\":\"ok\",\"time\":")
+    blooddb.json.write_f64(mut body, seconds(from))
+    body.push_byte('}')
+}
+
+/// The body for a mistake. `time` is 0 for requests that can't be read.
+priv fn mistake(why: str, time: f64) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(USUAL_ANSWER)
+    body.push_str("{\"status\":{\"error\":")
+    std.json.push_str(mut body, why)
+    body.push_str("},\"time\":")
+    blooddb.json.write_f64(mut body, time)
+    body.push_byte('}')
+    body
+}
+
+/// What the first lines of an answer depend on, besides the answer itself.
+pub struct Wish {
+    /// The line with the date.
+    pub date: [u8],
+    pub close: bool,
+    /// The web page that asks, if it's one.
+    pub origin: Option<str>,
+}
+
+/// Appends the first lines of an answer with a body of `len` bytes. `more`: further lines.
+pub fn send_head(mut tx: std.bytes.Bytes, status: u16, content_type: str, len: u64, more: str, w: Wish) {
+    tx.push_str("HTTP/1.1 ")
+    tx.push_u64(status.to_u64())
+    tx.push_byte(' ')
+    tx.push_str(http.reason(status))
+    tx.push_str("\r\ncontent-length: ")
+    tx.push_u64(len)
+    if content_type != "" {
+        tx.push_str("\r\ncontent-type: ")
+        tx.push_str(content_type)
+    }
+    tx.push_str("\r\nvary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n")
+    if w.origin is .Some(page) {
+        tx.push_str("access-control-allow-origin: ")
+        tx.push_str(page)
+        tx.push_str("\r\n")
+    }
+    if w.close { tx.push_str("connection: close\r\n") }
+    tx.push_str(more)
+    tx.push_bytes(w.date)
+    tx.push_str("\r\n")
+}
+
+/// Appends a whole answer.
+pub fn send(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], w: Wish) {
+    send_head(mut tx, status, content_type, body.len(), "", w)
+    tx.push_bytes(body)
+}
+
+const JSON: str = "application/json"
+const TEXT: str = "text/plain; charset=utf-8"
+
+/// Appends the answer to a request that got no result.
+pub fn send_refusal(mut tx: std.bytes.Bytes, r: Refusal, from: u64, w: Wish) needs { std.sys.Clock } {
+    match r {
+        .NoPath => send(mut tx, 404, "", [], w),
+        .WrongMethod { allowed } => send_head(mut tx, 405, "", 0, "allow: $allowed\r\n", w),
+        .Unreadable { status, why } => send(mut tx, status, JSON, mistake(why, 0.0).view_of(), w),
+        .Plain { status, why } => send(mut tx, status, TEXT, why, w),
+        .Failed(f) => send_failure(mut tx, f, seconds(from), w),
+    }
+}
+
+priv fn send_failure(mut tx: std.bytes.Bytes, f: blooddb.store.Failure, time: f64, w: Wish) {
+    let status = f.kind.status()
+    if status == 304 { send(mut tx, status, "", [], w); return }
+    let body = mistake(f.text(), time)
+    // Clients are told after how many seconds it's worth another try.
+    let more = if f.kind == .RateLimit { "retry-after: ${(f.wait_ms + 999) / 1000}\r\n" } else { "" }
+    send_head(mut tx, status, JSON, body.len(), more, w)
+    tx.push_bytes(body.view_of())
+}

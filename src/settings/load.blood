@@ -1,0 +1,67 @@
+/// Finding the settings in files and in the environment.
+namespace blooddb.settings
+
+/// Settings that can't be used.
+@derive(Eq, Show)
+pub struct Unusable { pub why: str }
+
+/// Something to tell once logs can be written.
+@derive(Eq, Show)
+pub struct Remark { pub is_error: bool, pub text: str }
+
+pub struct Loaded { pub settings: Settings, pub remarks: Vec<Remark> }
+
+/// `QDRANT__SERVICE__HTTP_PORT=6333` sets `service.http_port`.
+priv const PREFIX: str = "qdrant__"
+
+/// What the environment says.
+pub fn Tree.of_vars(vars: [(str, str)]) -> Tree {
+    let out = Tree.none()
+    for (name, value) in vars {
+        let low = std.text.ascii_lower_str(name)
+        if !std.text.starts_with(low, PREFIX) { continue }
+        let path = std.text.split(low, "__")
+        out = (move out).under(Tree.at(path[1..], quoted(value)))
+    }
+    out
+}
+
+/// Reads the settings file `path`, which may be given without its ending.
+priv fn file(path: str) -> Option<Tree> needs { std.sys.Fs } fails { Unusable } {
+    for ending in ["", ".yaml", ".yml", ".json"] {
+        let full = "$path$ending"
+        let is_yaml = std.text.ends_with(full, ".yaml") || std.text.ends_with(full, ".yml")
+        if !is_yaml && !std.text.ends_with(full, ".json") { continue }
+        let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        if is_yaml { return .Some(Tree.of_yaml(text) ?? { fail Unusable { why: "$full isn't valid YAML" } }) }
+        return .Some(try { Tree.of_json(text)? } catch { e => fail Unusable { why: "$full: ${e.describe(text)}" } })
+    }
+    .None
+}
+
+/// Makes settings of a tree that says everything.
+priv fn settings_of(t: Tree) -> Settings fails { Unusable } {
+    let text = t.text()
+    let s = try { blooddb.json.parse_loosely<Settings>(text)? } catch { e => fail Unusable { why: e.describe(text) } }
+    let problems = blooddb.json.problems_of(s)
+    if problems.len() > 0 { fail Unusable { why: blooddb.json.list_problems(problems) } }
+    s
+}
+
+/// The settings, from the least to the most important: the usual ones, `config/config`,
+/// `config/development` (or what `RUN_MODE` says), `config/local`, the file `own`, the environment.
+pub fn load(own: Option<str>) -> Loaded needs { std.sys.Fs, std.sys.Env } fails { Unusable } {
+    let remarks: Vec<Remark> = []
+    let mode = std.sys.Env.var("RUN_MODE") ?? "development"
+    let tree = Tree.of_json(USUAL) ?? { fail Unusable { why: "The usual settings can't be read" } }
+    if own is .Some(path) && file(path)? is .None { remarks.push(Remark { is_error: true, text: "Config file via --config-path is not found: $path" }) }
+    let paths = ["config/config", "config/$mode", "config/local"].to_vec()
+    if own is .Some(path) { paths.push(path.clone()) }
+    for i in 0..paths.len() {
+        if file(paths[i])? is .Some(found) { tree = (move tree).under(move found) }
+        else if i < 2 { remarks.push(Remark { is_error: false, text: "Config file not found: ${paths[i]}" }) }
+    }
+    let tree = (move tree).under(Tree.of_vars(std.sys.Env.vars()))
+    Loaded { settings: settings_of(tree)?, remarks }
+}

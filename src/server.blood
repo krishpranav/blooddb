@@ -1,0 +1,51 @@
+/// Starting and stopping the server.
+namespace blooddb
+
+/// One of the threads that answer requests.
+priv struct Job { server: std.sync.Shared<blooddb.rest.Server>, hub: std.sync.Shared<blooddb.net.Hub> }
+
+priv fn answer(move j: Job) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Pages, std.sys.Random } {
+    let Job { server, hub } = move j
+    provide { blooddb.rest.Answers(server) } { std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () { h.work() }) }
+    server.release_with({ move s => s.close() })
+    release_hub(move hub)
+}
+
+priv fn release_hub(move h: std.sync.Shared<blooddb.net.Hub>) needs { std.sys.Net } { h.release_with({ move x => x.close() }) }
+
+/// Lets clients in until the program is asked to end.
+priv fn watch(mut door: blooddb.net.Door, h: blooddb.net.Hub) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, .Term])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(sign) { door.stop_on(sign)? }
+    door.watch_all(h)?
+}
+
+/// Everything that can keep the server from running.
+@derive(Show)
+pub struct CantStart { pub why: str }
+
+/// Answers requests at `address` until the program is asked to end.
+pub fn serve(move server: blooddb.rest.Server, address: std.sys.SocketAddr, config: http.Config, workers: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { CantStart } {
+    match try blooddb.net.open(address, config) {
+        .Err(e) => { server.close(); fail CantStart { why: "Can't listen on ${address.text()}: ${e.kind.message()}" } }
+        .Ok(both) => { let (hub, door) = move both; serve_with(move server, move hub, move door, workers) }
+    }
+}
+
+priv fn serve_with(move server: blooddb.rest.Server, move hub: blooddb.net.Hub, move door: blooddb.net.Door, workers: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, std.sys.Threads, std.sys.Signals } {
+    let shared = std.sync.Shared.new<blooddb.rest.Server>(move server)
+    let hub = std.sync.Shared.new<blooddb.net.Hub>(move hub)
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 0..workers {
+        match std.sys.Thread.spawn(move Job { server: shared.share(), hub: hub.share() }, { move j => answer(move j) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Job { server, hub } = move arg; server.release_with({ move s => s.close() }); release_hub(move hub) }
+        }
+    }
+    std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () { watch(mut door, h) ?? h.stop() })
+    std.Vec.drain_with(move threads) { move t => std.sys.Thread.join<()>(move t) }
+    release_hub(move hub)
+    door.close()
+    shared.release_with({ move s => s.close() })
+}

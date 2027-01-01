@@ -1,0 +1,24 @@
+/// Requests about the shards of a collection.
+namespace blooddb.rest
+
+@derive(blooddb.json.Write)
+priv struct ShardKeyDescription { key: blooddb.api.ShardKey }
+
+@derive(blooddb.json.Write)
+priv struct ShardKeys {
+    /// Only collections that are sharded by hand have keys.
+    @blooddb.json.Read(omit: true)
+    shard_keys: Option<Vec<ShardKeyDescription>>,
+}
+
+/// The number of a shard in an address.
+priv fn shard_number(text: str) -> u32 fails { Refusal } {
+    let n: Option<u64> = try whole(text)
+    if n is .Some(x) && x <= u32.MAX.to_u64() { return x.to_u32() }
+    fail unread_path("can not parse ${blooddb.json.in_quotes(text)} to a u32")
+}
+
+pub fn Server.shards(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let _ = shard_number(r.path[3])?
+    fail .NoPath
+}

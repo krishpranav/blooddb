@@ -1,0 +1,112 @@
+/// Requests about points.
+namespace blooddb.rest
+
+/// Lets `f` change points of a collection as the body wants it, and writes what came of it.
+pub fn Server.change<T: blooddb.json.Read + blooddb.json.Check>(s: Server, r: Request, mut reply: Reply, f: |blooddb.store.State, T| -> Result<blooddb.store.Outcome, blooddb.store.Failure>) fails { Refusal } {
+    let name = r.collection_name()?
+    let options = Options.of(r.query).of_change()?
+    let wanted = r.read<T>()?
+    let outcome = s.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { f(c, wanted) })?
+    match outcome { .Ok(o) => reply.outcome(o, options.is_waiting)?, .Err(e) => fail failed(e.clone()) }
+}
+
+pub fn Server.points(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
+    if r.path.len() == 3 {
+        match r.method {
+            .Put => s.change<blooddb.api.PointInsertOperations>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.PointInsertOperations| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.upsert(x) })?,
+            .Post => s.get_points(r, mut reply)?,
+            _ => fail .WrongMethod { allowed: "PUT, POST" },
+        }
+        return
+    }
+    let what = r.path[3]
+    if r.path.len() == 4 { return s.points_by(r, what, mut reply)? }
+    let more = r.path[4]
+    if r.path.len() == 5 && what == "payload" && (more == "delete" || more == "clear") {
+        r.only(.Post)?
+        if more == "delete" { s.change<blooddb.api.DeletePayload>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.DeletePayload| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.delete_payload(x) })? }
+        else { s.change<blooddb.api.PointsSelector>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.PointsSelector| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.clear_payload(x) })? }
+        return
+    }
+    if r.path.len() == 5 && what == "vectors" && more == "delete" {
+        r.only(.Post)?
+        s.change<blooddb.api.DeleteVectors>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.DeleteVectors| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+            match try c.delete_vectors(x) { .Ok(all) => .Ok(blooddb.store.last(all)), .Err(e) => .Err(e) }
+        })?
+        return
+    }
+    fail .NoPath
+}
+
+/// What can be done with points, by the last part of the address.
+pub fn Server.points_by(s: Server, r: Request, what: str, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
+    let is_post = r.method == .Post
+    if what == "scroll" && is_post { return s.scroll(r, mut reply)? }
+    if what == "count" && is_post { return s.count(r, mut reply)? }
+    if what == "delete" && is_post {
+        return s.change<blooddb.api.PointsSelector>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.PointsSelector| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.delete(x) })?
+    }
+    if what == "batch" && is_post { return s.batch(r, mut reply)? }
+    if what == "payload" && is_post {
+        return s.change<blooddb.api.SetPayload>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.SetPayload| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.set_payload(x) })?
+    }
+    if what == "payload" && r.method == .Put {
+        return s.change<blooddb.api.SetPayload>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.SetPayload| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.overwrite_payload(x) })?
+    }
+    if what == "vectors" && r.method == .Put {
+        return s.change<blooddb.api.UpdateVectors>(r, mut reply, |c: blooddb.store.State, x: blooddb.api.UpdateVectors| -> Result<blooddb.store.Outcome, blooddb.store.Failure> { try c.update_vectors(x) })?
+    }
+    r.only(.Get)?
+    s.get_point(r, what, mut reply)?
+}
+
+pub fn Server.batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, blooddb.disk.Pages } fails { Refusal } {
+    let name = r.collection_name()?
+    let options = Options.of(r.query).of_change()?
+    let wanted = r.read<blooddb.api.UpdateOperations>()?
+    let done = s.with<Result<Vec<blooddb.api.UpdateResult>, blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<Vec<blooddb.api.UpdateResult>, blooddb.store.Failure> { try c.update_all(wanted, options.is_waiting) })?
+    match done { .Ok(all) => reply.result(all), .Err(e) => fail failed(e.clone()) }
+}
+
+/// Writes points with their payloads and vectors. `Nothing` in place of a failure means all is well.
+pub fn Server.get_point(s: Server, r: Request, text: str, mut reply: Reply) fails { Refusal } {
+    let name = r.collection_name()?
+    let _ = Options.of(r.query).of_read()?
+    let id = blooddb.api.PointId.parse(text) ?? { fail failed(blooddb.store.bad_input("Can not recognize ${blooddb.json.in_quotes(text)} as point id")) }
+    let shown = blooddb.query.Shown { payload: .Some(.Everything), vectors: .Some(.All) }
+    let is_found = s.with<bool>(name, |c: blooddb.store.State| -> bool {
+        let found = false
+        c.read([i for i in 0..c.slots.len()], |o: blooddb.shard.Opened| -> () {
+            if o.find(id) is .Some(spot) {
+                found = true
+                shown.write_record(o.parts[spot.part.to_u64()].table, spot.row, o.schema, mut reply.body)
+            }
+        })
+        found
+    })?
+    if !is_found { fail failed(blooddb.store.not_found("Point with id ${id.text()} does not exists!")) }
+}
+
+pub fn Server.get_points(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let name = r.collection_name()?
+    let _ = Options.of(r.query).of_read()?
+    let wanted = r.read<blooddb.api.PointRequest>()?
+    let done = s.with<Result<(), blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_points(c, wanted, mut reply.body) })?
+    if done is .Err(e) { fail failed(e.clone()) }
+}
+
+pub fn Server.scroll(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let name = r.collection_name()?
+    let _ = Options.of(r.query).of_read()?
+    let wanted = r.read<blooddb.api.ScrollRequest>()?
+    let done = s.with<Result<(), blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_scroll(c, wanted, mut reply.body) })?
+    if done is .Err(e) { fail failed(e.clone()) }
+}
+
+pub fn Server.count(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
+    let name = r.collection_name()?
+    let _ = Options.of(r.query).of_read()?
+    let wanted = r.read<blooddb.api.CountRequest>()?
+    let done = s.with<Result<u64, blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<u64, blooddb.store.Failure> { try blooddb.query.count_points(c, wanted) })?
+    match done { .Ok(n) => reply.result(blooddb.api.CountResult { count: n }), .Err(e) => fail failed(e.clone()) }
+}

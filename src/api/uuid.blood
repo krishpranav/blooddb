@@ -47,7 +47,7 @@ impl blooddb.json.Read for std.Uuid {
     fn read(mut r: blooddb.json.Reader, src: [u8]) -> std.Uuid fails { blooddb.json.Bad } {
         if !(r.kind(src)? is .Text) { fail r.wrong(src, "a UUID string")? }
         let text = r.text(src)?
-        parse_uuid(text) ?? { fail blooddb.json.bad_value("UUID parsing failed: ${uuid_trouble(text)}") }
+        parse_uuid(text) ?? { fail r.bad("UUID parsing failed: ${uuid_trouble(text)}") }
     }
     fn absent() -> Option<std.Uuid> { .None }
     fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<std.Uuid> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }

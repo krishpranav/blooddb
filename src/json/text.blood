@@ -156,7 +156,13 @@ pub fn Reader.raw_text(mut r: Reader, src: [u8]) -> [u8] fails { Bad } {
 
 /// The next value, which must be text.
 pub fn Reader.text(mut r: Reader, src: [u8]) -> str fails { Bad } {
-    if !(r.kind(src)? is .Text) { fail r.wrong(src, "a string")? }
+    let kind = r.kind(src)?
+    if r.is_loose && (kind is .Number || kind is .True || kind is .False) {
+        let from = r.at
+        r.skip(src)?
+        return std.bytes.to_str(src[from..r.at]) ?? { fail r.bad(NOT_UTF8) }
+    }
+    if !(kind is .Text) { fail r.wrong(src, "a string")? }
     r.plain_text(src)?
 }
 

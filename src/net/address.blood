@@ -1,0 +1,45 @@
+/// Addresses as clients really write them.
+namespace blooddb.net
+
+/// Bytes that have to be written as `%5B` and the like, but that Qdrant takes as they are, and so
+/// some clients send them.
+priv fn is_lax(b: u8) -> bool { b >= 0x80 || std.bytes.find_byte_opt("[]{}|^\"\\`", b) is .Some(_) }
+
+/// Whether the byte at `at` is a percent sign that doesn't start a code.
+priv fn is_lone_percent(line: [u8], at: u64) -> bool {
+    if line[at] != '%' { return false }
+    at + 2 >= line.len() || std.enc.hex_nibble(line[at + 1]) is .None || std.enc.hex_nibble(line[at + 2]) is .None
+}
+
+/// Rewrites the first line of `head` if its address has bytes that don't belong there. Returns
+/// nothing if all is well.
+pub fn mended(line: [u8]) -> Option<Vec<u8>> {
+    let is_fine = true
+    for i in 0..line.len() { if is_lax(line[i]) || is_lone_percent(line, i) { is_fine = false; break } }
+    if is_fine { return .None }
+    let out: Vec<u8> = Vec.with_capacity_u8(line.len() + 32)
+    for i in 0..line.len() {
+        if is_lax(line[i]) || is_lone_percent(line, i) {
+            out.push_byte('%')
+            out.push_hex(line[i].to_u64(), 2, .Upper)
+        } else { out.push_byte(line[i]) }
+    }
+    .Some(out)
+}
+
+/// Mends the first line of the request that starts at `c.at`.
+priv fn mend(mut c: http.Conn) {
+    let end = std.bytes.find_byte(c.rx, c.at, c.rx.len(), '\n')
+    let line = mended(c.rx.view_of()[c.at..end]) ?? { return }
+    let rest = c.rx.view_of()[end..].to_vec()
+    c.rx.truncate(c.at)
+    c.rx.push_bytes(line)
+    c.rx.push_bytes(rest)
+    c.scan = 0
+}
+
+test "addresses are mended only where they have to be" {
+    assert mended("GET /collections/a%2Fb/index/a.b?wait=true HTTP/1.1\r") is .None
+    assert mended("DELETE /collections/c/index/n.x[].y?wait=true HTTP/1.1\r") == .Some(std.bytes.of_str("DELETE /collections/c/index/n.x%5B%5D.y?wait=true HTTP/1.1\r"))
+    assert mended("GET /collections/100%/é HTTP/1.1\r") == .Some(std.bytes.of_str("GET /collections/100%25/%C3%A9 HTTP/1.1\r"))
+}
