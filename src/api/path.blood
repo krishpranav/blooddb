@@ -1,0 +1,168 @@
+/// Paths to a place in a payload, such as `a.b[].c`.
+namespace blooddb.api
+
+/// One step into a JSON value.
+@derive(Eq, Ord, Hash, Show)
+pub enum Step {
+    /// A key of an object, `.a`.
+    Key(str),
+    /// One value of a list, `[3]`.
+    Index(u64),
+    /// All values of a list, `[]`.
+    All,
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Path { pub first: str, pub rest: Vec<Step> }
+
+/// A path of one key, whatever is in it.
+pub fn Path.key(name: str) -> Path { Path { first: name.clone(), rest: [] } }
+
+pub fn Path.parse(text: str) -> Option<Path> {
+    let at = 0u64
+    let first = take_key(text, mut at)?
+    let rest: Vec<Step> = []
+    let src: [u8] = text
+    while at < src.len() {
+        rest.push(match src[at] {
+            '.' => { at += 1; .Key(take_key(text, mut at)?) }
+            '[' => take_index(src, mut at)?,
+            _ => return .None,
+        })
+    }
+    .Some(Path { first, rest })
+}
+
+/// A key with or without quotes. There is no way to have a quote or a backslash in it.
+priv fn take_key(text: str, mut at: u64) -> Option<str> {
+    let start = at
+    let src: [u8] = text
+    if at < src.len() && src[at] == '"' {
+        at += 1
+        while at < src.len() && src[at] != '"' { if src[at] == '\\' { return .None }; at += 1 }
+        if at == src.len() { return .None }
+        at += 1
+        return .Some(text[start + 1..at - 1].clone())
+    }
+    at = plain_end(text, at)
+    if at == start { .None } else { .Some(text[start..at].clone()) }
+}
+
+/// Where the letters, digits, `_` and `-` that start at `from` end.
+priv fn plain_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() {
+        let next = std.text.decode_char(text, end)
+        if !(std.text.is_alphanumeric(next.c) || next.c == '_' || next.c == '-') { break }
+        end += next.len
+    }
+    end
+}
+
+priv fn take_index(src: [u8], mut at: u64) -> Option<Step> {
+    let start = at + 1
+    at = start
+    while at < src.len() && src[at] >= '0' && src[at] <= '9' { at += 1 }
+    if at == src.len() || src[at] != ']' { return .None }
+    at += 1
+    if at == start + 1 { return .Some(.All) }
+    .Some(.Index(parse_whole(std.bytes.to_str(src[start..at - 1]) ?? "")?))
+}
+
+/// The path as text that [[Path.parse]] reads back.
+pub fn Path.text(p: Path) -> str {
+    let out = ""
+    push_key(mut out, p.first)
+    for step in p.rest {
+        match step {
+            .Key(name) => { out.push("."); push_key(mut out, name) }
+            .Index(i) => out.push("[$i]"),
+            .All => out.push("[]"),
+        }
+    }
+    out
+}
+
+priv fn push_key(mut out: str, key: str) {
+    let is_plain = key.len() > 0 && plain_end(key, 0) == key.len()
+    if is_plain { out.push(key) } else { out.push("\"$key\"") }
+}
+
+/// The path to all values of the list at `p`: `a.b` and `a.b[]` give `a.b[]`.
+pub fn Path.array_key(p: Path) -> Path {
+    let rest = p.rest.clone()
+    if !p.has_all_suffix() { rest.push(.All) }
+    Path { first: p.first.clone(), rest }
+}
+
+pub fn Path.has_all_suffix(p: Path) -> bool { p.rest.len() > 0 && p.rest[p.rest.len() - 1] is .All }
+
+/// `p` with `[]` in place of every index.
+pub fn Path.without_indexes(p: Path) -> Path {
+    Path { first: p.first.clone(), rest: [match step { .Key(k) => Step.Key(k.clone()), _ => Step.All } for step in p.rest] }
+}
+
+/// The path to `inner` in the value at `p`.
+pub fn Path.extend(p: Path, inner: Path) -> Path {
+    let rest = p.rest.clone()
+    rest.push(.Key(inner.first.clone()))
+    rest.append_cloned(inner.rest)
+    Path { first: p.first.clone(), rest }
+}
+
+/// `inner` as seen from the root, if there is an outer path.
+pub fn Path.inside(outer: Option<Path>, inner: Path) -> Path { if outer is .Some(p) { p.extend(inner) } else { inner.clone() } }
+
+/// What remains of `p` after `start`. Nothing if it doesn't begin with it, or if no key follows.
+pub fn Path.strip_prefix(p: Path, start: Path) -> Option<Path> {
+    if p.first != start.first || p.rest.len() <= start.rest.len() { return .None }
+    let n = start.rest.len()
+    for i in 0..n { if p.rest[i] != start.rest[i] { return .None } }
+    match p.rest[n] {
+        .Key(first) => .Some(Path { first: first.clone(), rest: [step.clone() for step in p.rest[n + 1..]] }),
+        _ => .None,
+    }
+}
+
+/// Whether one of the two paths begins with the other.
+pub fn Path.overlaps(p: Path, other: Path) -> bool {
+    if p.first != other.first { return false }
+    for i in 0..min(p.rest.len(), other.rest.len()) { if p.rest[i] != other.rest[i] { return false } }
+    true
+}
+
+/// Whether `p` begins with `start`.
+pub fn Path.begins_with(p: Path, start: Path) -> bool { p.rest.len() >= start.rest.len() && p.overlaps(start) }
+
+/// Whether both can lead to the same place, or to places inside of each other.
+pub fn Path.is_compatible(p: Path, other: Path) -> bool {
+    if p.first != other.first { return false }
+    for i in 0..min(p.rest.len(), other.rest.len()) { if !can_be_same(p.rest[i], other.rest[i]) { return false } }
+    true
+}
+
+priv fn can_be_same(a: Step, b: Step) -> bool {
+    match (a, b) {
+        (.Key(x), .Key(y)) => x == y,
+        (.Index(x), .Index(y)) => x == y,
+        (.Key(_), _) => false,
+        (_, .Key(_)) => false,
+        _ => true,
+    }
+}
+
+priv fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+impl blooddb.json.Read for Path {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Path fails { blooddb.json.Bad } {
+        let text = r.text(src)?
+        Path.parse(text) ?? { fail blooddb.json.bad_value("Invalid json path: '$text'") }
+    }
+    fn absent() -> Option<Path> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Path> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for Path {
+    fn write_to(p: Path, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, p.text()) }
+    fn is_nothing(_p: Path) -> bool { false }
+}

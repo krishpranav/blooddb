@@ -55,8 +55,37 @@ def damaged(text: str) -> str:
     return text
 
 
+def date() -> str:
+    """Something like a date, in the many forms that chrono takes, and in some that it doesn't."""
+    def digits(least: int, most: int) -> str:
+        n = str(random.randrange(least, most + 1))
+        return n.zfill(random.choice([1, 2, 2, 2, 2, 3])) if random.random() < 0.97 else ""
+    space = lambda: random.choice(["", "", "", "", "", "", "", " ", "  ", "\t"])
+    year = random.choice([str(random.randrange(1, 9999)).zfill(4), str(random.randrange(1900, 2100)), "0", "99", "-0044", "+12345", "262142", "+262143", "-262144"])
+    text = year + space() + "-" + space() + digits(0, 13) + space() + "-" + space() + digits(0, 32)
+    if random.random() < 0.85:
+        text += random.choice(["T", "T", "T", " ", "t", "  ", "", "x"]) + space() + digits(0, 24) + space() + ":" + space() + digits(0, 60)
+        if random.random() < 0.85:
+            text += space() + ":" + space() + digits(0, 61)
+            if random.random() < 0.5:
+                text += "." + "".join(random.choice("0123456789") for _ in range(random.randrange(12)))
+        text += space() + random.choice(["", "", "Z", "Z", "z", "UTC", "utc", "+01:00", "-0130", "+01", "+5", "\u221203:00", "+25:00", "+99:59", "+01:60", "+ 01:00", "+01 :00", "+01: 00", "-00:00", "+01:0"])
+    return space() + text + space()
+
+
+def id_text() -> str:
+    u = f"{random.getrandbits(128):032x}"
+    forms = [u, f"{u[:8]}-{u[8:12]}-{u[12:16]}-{u[16:20]}-{u[20:]}", str(random.getrandbits(random.randrange(1, 70)))]
+    text = random.choice(forms)
+    return random.choice([text, text, text.upper(), "{" + text + "}", "urn:uuid:" + text, "+" + text, "0" + text, "{" + text, text + "-"])
+
+
 def random_question() -> tuple[str, str]:
     roll = random.random()
+    if roll > 0.9:
+        return "Date", date() if roll < 0.98 else damaged(date())
+    if roll > 0.87:
+        return "Id", id_text() if roll < 0.89 else damaged(id_text())
     if roll < 0.1:
         return "Bits64", f"{random.getrandbits(64):x}"
     if roll < 0.2:

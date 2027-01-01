@@ -1,0 +1,235 @@
+/// Dates in payloads and filters. The same texts are dates as with Rust's `chrono`, which is
+/// generous: `2014-01-01`, `2014-1-1 8:00` and `2014-01-01T08:00:00.5+01` are all fine.
+namespace blooddb.api
+
+/// A moment, in microseconds since the start of 1970, UTC.
+@derive(Copy, Eq, Ord, Show)
+pub struct Moment { pub micros: i64 }
+
+/// What is between the date and the time.
+@derive(Copy, Eq)
+priv enum Gap {
+    /// `T`, `t` or a space, and spaces are fine in many other places too.
+    Loose,
+    /// A `T`.
+    Letter,
+    /// Any number of spaces, even none.
+    Spaces,
+}
+
+priv struct Parts { year: i64, month: u64, day: u64, hour: u64 = 0, minute: u64 = 0, second: u64 = 0, micros: u64 = 0, offset: i64 = 0 }
+
+const FIRST_YEAR: i64 = -262143
+const LAST_YEAR: i64 = 262142
+const SECONDS_PER_DAY: i64 = 86400
+
+/// A date without an offset is taken as UTC.
+pub fn Moment.parse(text: str) -> Option<Moment> {
+    if with_offset(text, .Loose) is .Some(m) { return .Some(m) }
+    if with_offset(text, .Letter) is .Some(m) { return .Some(m) }
+    if with_offset(text, .Spaces) is .Some(m) { return .Some(m) }
+    if without_offset(text, .Letter, true) is .Some(m) { return .Some(m) }
+    if without_offset(text, .Spaces, true) is .Some(m) { return .Some(m) }
+    if without_offset(text, .Letter, false) is .Some(m) { return .Some(m) }
+    if without_offset(text, .Spaces, false) is .Some(m) { return .Some(m) }
+    let at = 0u64
+    let parts = take_date(text, mut at, false)?
+    if at == text.len() { moment_of(parts) } else { .None }
+}
+
+priv fn with_offset(text: str, gap: Gap) -> Option<Moment> {
+    let at = 0u64
+    let parts = take_date(text, mut at, gap is .Loose)?
+    take_gap(text, mut at, gap)?
+    take_time(text, mut at, mut parts, gap is .Loose, true)?
+    skip_spaces(text, mut at)
+    parts.offset = take_offset(text, mut at, !(gap is .Loose))?
+    if gap is .Loose { skip_spaces(text, mut at) }
+    if at == text.len() { moment_of(parts) } else { .None }
+}
+
+priv fn without_offset(text: str, gap: Gap, has_seconds: bool) -> Option<Moment> {
+    let at = 0u64
+    let parts = take_date(text, mut at, false)?
+    take_gap(text, mut at, gap)?
+    take_time(text, mut at, mut parts, false, has_seconds)?
+    if at == text.len() { moment_of(parts) } else { .None }
+}
+
+/// The byte at `at`, or 0 at the end.
+@inline
+priv fn byte_at(text: [u8], at: u64) -> u8 { if at < text.len() { text[at] } else { 0u8 } }
+
+priv fn skip_spaces(text: str, mut at: u64) {
+    while at < text.len() {
+        let next = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(next.c) { break }
+        at += next.len
+    }
+}
+
+priv fn take_byte(text: str, mut at: u64, wanted: u8, is_loose: bool) -> Option<()> {
+    if is_loose { skip_spaces(text, mut at) }
+    if byte_at(text, at) != wanted { return .None }
+    at += 1
+    .Some(())
+}
+
+/// Between 1 and `most` digits.
+priv fn take_digits(text: [u8], mut at: u64, most: u64) -> Option<u64> {
+    let start = at
+    let n = 0u64
+    while at < text.len() && at - start < most && text[at] >= '0' && text[at] <= '9' {
+        if n > 100000000000000000 { return .None }
+        n = n * 10 + (text[at] - '0').to_u64()
+        at += 1
+    }
+    if at == start { .None } else { .Some(n) }
+}
+
+/// A number of up to two digits, after any spaces.
+priv fn take_two(text: str, mut at: u64) -> Option<u64> { skip_spaces(text, mut at); take_digits(text, mut at, 2) }
+
+priv fn take_year(text: str, mut at: u64) -> Option<i64> {
+    skip_spaces(text, mut at)
+    match byte_at(text, at) {
+        '-' => { at += 1; .Some(0 - take_digits(text, mut at, std.u64.MAX)?.to_i64()) }
+        '+' => { at += 1; .Some(take_digits(text, mut at, std.u64.MAX)?.to_i64()) }
+        _ => .Some(take_digits(text, mut at, 4)?.to_i64()),
+    }
+}
+
+priv fn take_date(text: str, mut at: u64, is_loose: bool) -> Option<Parts> {
+    let year = take_year(text, mut at)?
+    take_byte(text, mut at, '-', is_loose)?
+    let month = take_two(text, mut at)?
+    take_byte(text, mut at, '-', is_loose)?
+    .Some(Parts { year, month, day: take_two(text, mut at)? })
+}
+
+priv fn take_gap(text: str, mut at: u64, gap: Gap) -> Option<()> {
+    match gap {
+        .Spaces => skip_spaces(text, mut at),
+        .Letter => take_byte(text, mut at, 'T', false)?,
+        .Loose => {
+            if !(byte_at(text, at) is 'T' | 't' | ' ') { return .None }
+            at += 1
+        }
+    }
+    .Some(())
+}
+
+priv fn take_time(text: str, mut at: u64, mut parts: Parts, is_loose: bool, has_seconds: bool) -> Option<()> {
+    parts.hour = take_two(text, mut at)?
+    take_byte(text, mut at, ':', is_loose)?
+    parts.minute = take_two(text, mut at)?
+    if !has_seconds { return .Some(()) }
+    take_byte(text, mut at, ':', is_loose)?
+    parts.second = take_two(text, mut at)?
+    if byte_at(text, at) != '.' { return .Some(()) }
+    at += 1
+    let start = at
+    let digits = take_digits(text, mut at, 6)?
+    for _ in at - start..6 { digits *= 10 }
+    parts.micros = digits
+    while byte_at(text, at) >= '0' && byte_at(text, at) <= '9' { at += 1 }
+    .Some(())
+}
+
+/// The offset from UTC in seconds: `Z`, `+01:00`, `-0130`, and with `is_short_fine` also `+01`.
+priv fn take_offset(text: str, mut at: u64, is_short_fine: bool) -> Option<i64> {
+    let src: [u8] = text
+    if byte_at(src, at) is 'Z' | 'z' { at += 1; return .Some(0) }
+    if !is_short_fine && src.len() >= at + 3 && std.bytes.eq_ignore_ascii_case(src, at, at + 3, "utc") { at += 3; return .Some(0) }
+    let is_minus = byte_at(text, at) != '+'
+    // Other than the usual hyphen, the real minus sign is fine too.
+    if is_minus && text[at..].starts_with("\u{2212}") { at += 3 } else if byte_at(text, at) is '+' | '-' { at += 1 } else { return .None }
+    let hours = take_pair(text, mut at)?
+    loop {
+        let before = at
+        skip_spaces(text, mut at)
+        if byte_at(text, at) == ':' { at += 1 }
+        if at == before { break }
+    }
+    let minutes = 0i64
+    if text.len() >= at + 2 {
+        minutes = take_pair(text, mut at)?
+    } else if !is_short_fine || at != text.len() { return .None }
+    if minutes > 59 { return .None }
+    let seconds = hours * 3600 + minutes * 60
+    .Some(if is_minus { 0 - seconds } else { seconds })
+}
+
+/// Exactly two digits.
+priv fn take_pair(text: [u8], mut at: u64) -> Option<i64> {
+    let start = at
+    let n = take_digits(text, mut at, 2)?
+    if at - start == 2 { .Some(n.to_i64()) } else { .None }
+}
+
+priv fn is_leap(year: i64) -> bool { year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) }
+
+priv fn days_in(year: i64, month: u64) -> u64 {
+    match month { 2 => if is_leap(year) { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+priv fn moment_of(p: Parts) -> Option<Moment> {
+    if p.year < FIRST_YEAR || p.year > LAST_YEAR || p.month < 1 || p.month > 12 { return .None }
+    if p.day < 1 || p.day > days_in(p.year, p.month) || p.hour > 23 || p.minute > 59 || p.second > 60 { return .None }
+    if p.offset <= 0 - SECONDS_PER_DAY || p.offset >= SECONDS_PER_DAY { return .None }
+    let days = days_before(p.year, p.month.to_i64(), p.day.to_i64())
+    let seconds = days * SECONDS_PER_DAY + (p.hour * 3600 + p.minute * 60 + p.second).to_i64() - p.offset
+    .Some(Moment { micros: seconds * 1000000 + p.micros.to_i64() })
+}
+
+/// Rounds down, also below zero.
+priv fn floor_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b < 0 { q - 1 } else { q } }
+
+/// Days from 1970-01-01, by counting years from March, so that the leap day is the last one.
+priv fn days_before(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let year_of_era = y - era * 400
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719468
+}
+
+/// The year, month and day that is `days` after 1970-01-01.
+priv fn date_after(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let day_of_era = z - era * 146097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted = (5 * day_of_year + 2) / 153
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    (year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day_of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+priv fn padded(n: i64, width: u64) -> str { let text = "$n"; if text.len() < width { "${"0".repeat(width - text.len())}$text" } else { text } }
+
+/// As `2014-01-01T08:00:00Z`, with 3 or 6 more digits if they aren't all zero.
+pub fn Moment.text(m: Moment) -> str {
+    let seconds = floor_div(m.micros, 1000000)
+    let micros = m.micros - seconds * 1000000
+    let days = floor_div(seconds, SECONDS_PER_DAY)
+    let rest = seconds - days * SECONDS_PER_DAY
+    let (year, month, day) = date_after(days)
+    let years = if year < 0 { "-${padded(0 - year, 4)}" } else if year > 9999 { "+$year" } else { padded(year, 4) }
+    let part = if micros == 0 { "" } else if micros % 1000 == 0 { ".${padded(micros / 1000, 3)}" } else { ".${padded(micros, 6)}" }
+    "$years-${padded(month, 2)}-${padded(day, 2)}T${padded(rest / 3600, 2)}:${padded(rest / 60 % 60, 2)}:${padded(rest % 60, 2)}${part}Z"
+}
+
+impl blooddb.json.Read for Moment {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Moment fails { blooddb.json.Bad } {
+        let text = r.text(src)?
+        Moment.parse(text) ?? { fail blooddb.json.bad_value("'$text' does not match accepted datetime format (RFC3339). Example: 2014-01-01T00:00:00Z") }
+    }
+    fn absent() -> Option<Moment> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Moment> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for Moment {
+    fn write_to(m: Moment, mut out: std.bytes.Bytes) { blooddb.json.write(mut out, m.text()) }
+    fn is_nothing(_m: Moment) -> bool { false }
+}

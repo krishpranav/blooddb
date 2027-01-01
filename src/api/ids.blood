@@ -1,0 +1,79 @@
+/// The types of the REST interface. They are Qdrant's, field by field.
+namespace blooddb.api
+
+/// The id of a point: a number or a UUID. Numbers come before UUIDs.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PointId { pub is_uuid: bool, pub high: u64, pub low: u64 }
+
+pub fn PointId.number(n: u64) -> PointId { PointId { is_uuid: false, high: 0, low: n } }
+
+pub fn PointId.uuid(u: std.Uuid) -> PointId { PointId { is_uuid: true, high: u.hi, low: u.lo } }
+
+/// An id in the path of a request.
+pub fn PointId.parse(text: str) -> Option<PointId> {
+    if parse_whole(text) is .Some(n) { return .Some(PointId.number(n)) }
+    if parse_uuid(text) is .Some(u) { return .Some(PointId.uuid(u)) }
+    .None
+}
+
+pub fn PointId.text(id: PointId) -> str { if id.is_uuid { std.Uuid { hi: id.high, lo: id.low }.text() } else { "${id.low}" } }
+
+/// A number as Rust reads it: digits, maybe after a plus.
+pub fn parse_whole(text: str) -> Option<u64> { try { .Some(std.num.parse_u64(text)?) } catch { _ => .None } }
+
+/// A UUID in one of the four forms that Rust's `uuid` reads: with hyphens, without, in braces, and
+/// as a URN.
+pub fn parse_uuid(text: str) -> Option<std.Uuid> {
+    let bare: str = match text.len() {
+        36 => text.clone(),
+        32 => with_hyphens(text)?,
+        38 => { if !text.starts_with("{") || !text.ends_with("}") { return .None }; text[1..37].clone() }
+        45 => { if !text.starts_with("urn:uuid:") { return .None }; text[9..].clone() }
+        _ => return .None,
+    }
+    try { .Some(std.Uuid.parse(bare)?) } catch { _ => .None }
+}
+
+priv fn with_hyphens(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() { if bytes[i] >= 128 { return .None } }
+    .Some("${text[0..8]}-${text[8..12]}-${text[12..16]}-${text[16..20]}-${text[20..32]}")
+}
+
+impl blooddb.json.Read for PointId {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> PointId fails { blooddb.json.Bad } {
+        match r.kind(src)? {
+            .Number => {
+                let start = r.at
+                if blooddb.json.attempt<u64>(mut r, src) is .Some(n) { return PointId.number(n) }
+                fail not_an_id(std.bytes.to_str(src[start..r.at]) ?? "")
+            }
+            .Text => {
+                let text = r.text(src)?
+                PointId.uuid(parse_uuid(text) ?? { fail not_an_id(text) })
+            }
+            .Null => { let _ = r.is_null(src)?; fail not_an_id("Unit") }
+            _ => {
+                let out = std.bytes.Bytes.new()
+                r.copy_to(src, mut out)?
+                fail not_an_id(out.into_str_lossy())
+            }
+        }
+    }
+    fn absent() -> Option<PointId> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<PointId> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+priv fn not_an_id(value: str) -> blooddb.json.Bad {
+    blooddb.json.bad_value("value $value is not a valid point ID, valid values are either an unsigned integer or a UUID")
+}
+
+impl blooddb.json.Write for PointId {
+    fn write_to(id: PointId, mut out: std.bytes.Bytes) {
+        if !id.is_uuid { out.push_u64(id.low); return }
+        out.push_byte('"')
+        out.push_str(std.Uuid { hi: id.high, lo: id.low }.text())
+        out.push_byte('"')
+    }
+    fn is_nothing(_id: PointId) -> bool { false }
+}

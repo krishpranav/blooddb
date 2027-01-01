@@ -1,0 +1,43 @@
+/// JSON values that are kept as they are.
+namespace blooddb.api
+
+/// Any JSON value, as compact text.
+@derive(Eq, Show)
+pub struct Json { pub text: Vec<u8> }
+
+/// What belongs to a point besides its vectors: a JSON object, as compact text.
+@derive(Eq, Show)
+pub struct Payload { pub text: Vec<u8> }
+
+pub fn Payload.none() -> Payload { Payload { text: std.bytes.of_str("{}") } }
+
+priv fn compact(mut r: blooddb.json.Reader, src: [u8]) -> Vec<u8> fails { blooddb.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    r.copy_to(src, mut out)?
+    out.into_vec()
+}
+
+impl blooddb.json.Read for Json {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Json fails { blooddb.json.Bad } { Json { text: compact(mut r, src)? } }
+    fn absent() -> Option<Json> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Json> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for Json {
+    fn write_to(x: Json, mut out: std.bytes.Bytes) { out.push_bytes(x.text) }
+    fn is_nothing(x: Json) -> bool { blooddb.json.is_key(x.text, "null") }
+}
+
+impl blooddb.json.Read for Payload {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Payload fails { blooddb.json.Bad } {
+        if !(r.kind(src)? is .Object) { fail r.wrong(src, "a map")? }
+        Payload { text: compact(mut r, src)? }
+    }
+    fn absent() -> Option<Payload> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Payload> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Write for Payload {
+    fn write_to(x: Payload, mut out: std.bytes.Bytes) { out.push_bytes(x.text) }
+    fn is_nothing(_x: Payload) -> bool { false }
+}

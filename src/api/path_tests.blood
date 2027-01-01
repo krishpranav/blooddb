@@ -1,0 +1,36 @@
+namespace blooddb.api
+
+priv fn path(text: str) -> Path { Path.parse(text) ?? Path.key("not a path") }
+
+test "paths are read and written like Qdrant's" {
+    assert path("foo") == Path { first: "foo", rest: [] }
+    assert path("foo[1][50].bar-baz[].\"qux[.]quux\"") == Path { first: "foo", rest: [.Index(1), .Index(50), .Key("bar-baz"), .All, .Key("qux[.]quux")] }
+    for text in ["", ".", "a.", "a..b", "a b", "a[", "a[x]", "a[-1]", "[]", "\"a", "a]", "a[1", "a\"b\"", "a[18446744073709551616]"] { assert Path.parse(text) is .None }
+    for text in ["foo", "a.b[].c", "\"a b\".c", "a[3]", "größe.x", "\"\"", "a.\"b.c\"[]"] { assert path(text).text() == text }
+    assert path("a.\"b\"").text() == "a.b"
+}
+
+test "paths can be joined, cut and compared" {
+    assert path("a.b").array_key() == path("a.b[]") && path("a.b[]").array_key() == path("a.b[]")
+    assert path("a").extend(path("b[].c")) == path("a.b[].c")
+    assert path("a[0].b[1]").without_indexes() == path("a[].b[]")
+    assert path("a.b.c").strip_prefix(path("a")) == .Some(path("b.c"))
+    assert path("a[].b").strip_prefix(path("a[]")) == .Some(path("b"))
+    assert path("a[]").strip_prefix(path("a")) is .None && path("a").strip_prefix(path("a")) is .None && path("a.b").strip_prefix(path("b")) is .None
+    assert path("a.b.c").overlaps(path("a.b")) && path("a").overlaps(path("a.d")) && !path("a.b.c").overlaps(path("a.b.d"))
+    assert path("a.b.c").begins_with(path("a.b")) && !path("a").begins_with(path("a.d"))
+    assert path("a[0].b").is_compatible(path("a[].b.c")) && !path("a[0]").is_compatible(path("a.b")) && !path("a[0]").is_compatible(path("a[1]"))
+}
+
+test "ids are numbers or UUIDs" {
+    let text = "550e8400-e29b-41d4-a716-446655440000"
+    let id = PointId.parse(text) ?? PointId.number(0)
+    assert id.is_uuid && id.text() == text && blooddb.json.to_text(id) == "\"$text\""
+    assert PointId.parse("550e8400e29b41d4a716446655440000") == .Some(id)
+    assert PointId.parse("{550E8400-E29B-41D4-A716-446655440000}") == .Some(id)
+    assert PointId.parse("urn:uuid:550e8400-e29b-41d4-a716-446655440000") == .Some(id)
+    assert PointId.parse("18446744073709551615") == .Some(PointId.number(std.u64.MAX))
+    for bad in ["", "-1", "18446744073709551616", "x", "550e8400-e29b-41d4-a716-44665544000", "550e8400e29b-41d4-a716-4466-55440000"] { assert PointId.parse(bad) is .None }
+    assert PointId.number(5) < PointId.number(6) && PointId.number(std.u64.MAX) < id
+    assert blooddb.json.parse<Vec<PointId>>(r#"[1,"550e8400-e29b-41d4-a716-446655440000",0]"#)? == [PointId.number(1), id, PointId.number(0)]
+}
