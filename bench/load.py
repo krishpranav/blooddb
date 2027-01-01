@@ -2,17 +2,21 @@
 
 BloodDB and Qdrant are both tested through this file, with byte-for-byte identical requests in
 Qdrant's REST format. Requests are built before the clock starts and answers are checked after it
-stops, so the tester's own work isn't counted.
+stops. In between, a small program (src/tools/send.blood) does the sending: it needs far less of the
+machine than Python would, so more is left for the database being tested.
 """
 
 import json
-import multiprocessing as mp
-import socket
-import time
+import struct
+import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import numpy as np
 import psutil
+
+SENDER = Path(__file__).resolve().parent.parent / "build" / "send"
 
 
 @dataclass(frozen=True)
@@ -42,91 +46,58 @@ def build_requests(host, port, collection, queries, limit, params, query_filter=
     return requests
 
 
-def read_response(sock, buffer):
-    """One HTTP response's body. Raises unless the status is 200."""
-    data = b""
-    while b"\r\n\r\n" not in data:
-        chunk = sock.recv(buffer)
-        if not chunk:
-            raise ConnectionError("the server closed the connection")
-        data += chunk
-    head, body = data.split(b"\r\n\r\n", 1)
-    lines = head.split(b"\r\n")
-    length = next(int(l.split(b":")[1]) for l in lines if l.lower().startswith(b"content-length:"))
-    while len(body) < length:
-        body += sock.recv(buffer)
-    if b" 200 " not in lines[0] + b" ":
-        raise RuntimeError(f"{lines[0].decode()}: {body[:500].decode(errors='replace')}")
-    return body
+def write_requests(requests, path):
+    """The format is described in src/tools/send.blood."""
+    with open(path, "wb") as f:
+        f.write(struct.pack("<I", len(requests)))
+        for request in requests:
+            f.write(struct.pack("<I", len(request)))
+            f.write(request)
 
 
-def worker(host, port, requests, offset, seconds, ready, start, out):
-    sock = socket.create_connection((host, port))
-    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    latencies, answers, total = [], {}, len(requests)
-    try:
-        ready.release()
-        start.wait()
-        deadline = time.perf_counter() + seconds
-        i = offset
-        while time.perf_counter() < deadline:
-            index = i % total
-            began = time.perf_counter_ns()
-            sock.sendall(requests[index])
-            body = read_response(sock, 65536)
-            latencies.append(time.perf_counter_ns() - began)
-            answers.setdefault(index, body)
-            i += 1
-        out.put(("ok", latencies, answers))
-    except Exception as error:  # reported to the parent, which stops the run
-        out.put(("error", repr(error), None))
-    finally:
-        sock.close()
+def read_answers(path):
+    """The time the whole run took, the time of each search, and the first answer to each request."""
+    blob = Path(path).read_bytes()
+    elapsed, count = struct.unpack_from("<QI", blob, 0)
+    times = np.frombuffer(blob, dtype="<u8", count=count, offset=12)
+    at = 12 + count * 8
+    answers = {}
+    (left,) = struct.unpack_from("<I", blob, at)
+    at += 4
+    for _ in range(left):
+        index, length = struct.unpack_from("<II", blob, at)
+        answers[index] = blob[at + 8 : at + 8 + length]
+        at += 8 + length
+    return elapsed / 1e9, times, answers
 
 
 def ids_in(body):
     return [point["id"] for point in json.loads(body)["result"]["points"]]
 
 
-def measure(requests, truth, limit, server_pid, host="127.0.0.1", port=6333, clients=16, seconds=5.0):
+def measure(requests, truth, limit, server_pid, port=6333, clients=16, seconds=5.0):
     """Run `clients` connections for `seconds` and return a Result."""
-    ctx = mp.get_context("fork")
-    ready, start, out = ctx.Semaphore(0), ctx.Event(), ctx.Queue()
-    step = max(1, len(requests) // clients)
-    workers = [
-        ctx.Process(target=worker, args=(host, port, requests, n * step, seconds, ready, start, out))
-        for n in range(clients)
-    ]
-    for w in workers:
-        w.start()
-    for _ in workers:
-        if not ready.acquire(timeout=30):
-            raise RuntimeError("a client could not connect")
+    if not SENDER.exists():
+        raise RuntimeError(f"build the sender first: blood build blooddb.tools.send.main -o {SENDER}")
     server = psutil.Process(server_pid)
-    cpu_before = sum(server.cpu_times()[:2])
-    began = time.perf_counter()
-    start.set()
-    reports = [out.get(timeout=seconds + 60) for _ in workers]
-    elapsed = time.perf_counter() - began
-    cpu_used = sum(server.cpu_times()[:2]) - cpu_before
-    for w in workers:
-        w.join()
-    failures = [report[1] for report in reports if report[0] == "error"]
-    if failures:
-        raise RuntimeError(f"{len(failures)} clients failed, first: {failures[0]}")
-
-    latencies = np.concatenate([np.array(r[1], dtype=np.int64) for r in reports]) / 1e6
-    answers = {}
-    for report in reports:
-        answers.update(report[2])
+    with tempfile.TemporaryDirectory() as folder:
+        requests_file, answers_file = Path(folder) / "requests", Path(folder) / "answers"
+        write_requests(requests, requests_file)
+        cpu_before = sum(server.cpu_times()[:2])
+        subprocess.run(
+            [SENDER, str(port), str(clients), str(round(seconds * 1000)), requests_file, answers_file],
+            check=True, timeout=seconds + 60,
+        )
+        cpu_used = sum(server.cpu_times()[:2]) - cpu_before
+        elapsed, times, answers = read_answers(answers_file)
     hits = [len(set(ids_in(b)[:limit]) & set(truth[i][:limit].tolist())) for i, b in answers.items()]
     return Result(
         recall=float(np.mean(hits)) / limit,
-        qps=len(latencies) / min(elapsed, seconds + 1),
-        p50_ms=float(np.percentile(latencies, 50)),
-        p99_ms=float(np.percentile(latencies, 99)),
-        server_cpu_us=cpu_used * 1e6 / len(latencies),
-        searches=len(latencies),
+        qps=len(times) / elapsed,
+        p50_ms=float(np.percentile(times, 50)) / 1e6,
+        p99_ms=float(np.percentile(times, 99)) / 1e6,
+        server_cpu_us=cpu_used * 1e6 / len(times),
+        searches=len(times),
     )
 
 

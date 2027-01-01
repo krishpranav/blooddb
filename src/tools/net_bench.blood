@@ -1,0 +1,92 @@
+/// The search core behind HTTP, before the real server exists. Temporary.
+namespace blooddb.tools.net
+
+priv struct Served { d: blooddb.tools.Data, x: blooddb.graph.Index }
+
+priv struct Asked { query: Vec<f32>, limit: u64, effort: u64 }
+
+priv fn read_query(body: [u8]) -> Asked fails { blooddb.json.Bad } {
+    let r = blooddb.json.Reader.new()
+    let out = Asked { query: Vec.with_capacity<f32>(1024), limit: 10, effort: 0 }
+    r.open_object(body, "a map")?
+    while r.next_key(body)? is .Some(key) {
+        if blooddb.json.is_key(key, "query") { r.floats(body, mut out.query)? }
+        else if blooddb.json.is_key(key, "limit") { out.limit = r.whole(body, std.u64.MAX, "usize")? }
+        else if blooddb.json.is_key(key, "params") {
+            r.open_object(body, "a map")?
+            while r.next_key(body)? is .Some(name) {
+                if blooddb.json.is_key(name, "hnsw_ef") { out.effort = r.whole(body, std.u64.MAX, "usize")? } else { r.skip(body)? }
+            }
+            r.close_object(body)?
+        } else { r.skip(body)? }
+    }
+    r.close_object(body)?
+    r.end(body)?
+    out
+}
+
+priv layer Answers(s: std.sync.Shared<Served>): http.ConnHandler {
+    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let body = rx[req.body.off.to_u64()..req.body.off.to_u64() + req.body.len.to_u64()]
+        let out = std.bytes.Bytes.with_capacity(1024)
+        let status = match try read_query(body) {
+            .Err(bad) => { out.push_str(bad.describe(body)); 400u16 }
+            .Ok(asked) => {
+                s.with(|v: Served| -> () {
+                    blooddb.math.normalize(mut asked.query)
+                    let walker = blooddb.graph.Walker.new(v.d.rows.len() / v.d.dim)
+                    let reach = 1.0f32 + asked.effort.to_f32() / 1000.0f32
+                    let hits = v.x.find(mut walker, v.d.rows, asked.query, asked.limit, blooddb.graph.Effort { walk: 400, check: 100, reach })
+                    out.push_str("{\"result\":{\"points\":[")
+                    for i in 0..hits.len() {
+                        if i > 0 { out.push_str(",") }
+                        out.push_str("{\"id\":")
+                        out.push_u64(hits[i].id.to_u64())
+                        out.push_str(",\"version\":0,\"score\":${hits[i].score}}")
+                    }
+                    out.push_str("]},\"status\":\"ok\",\"time\":0.0001}")
+                })
+                200u16
+            }
+        }
+        http.write_bytes_response(mut tx, status, "application/json", out.view_of(), date, close)
+    }
+}
+
+pub struct Job { served: std.sync.Shared<Served>, hub: std.sync.Shared<blooddb.net.Hub> }
+
+priv const THREADS: u64 = 24
+
+/// One serving thread.
+priv fn run(move job: Job) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let Job { served, hub } = move job
+    provide { Answers(served) } { std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () { h.work() }) }
+    std.sync.Shared.release(move served)
+    std.sync.Shared.release_with(move hub) { move h => h.close() }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads } fails { std.sys.IoError } {
+    let d = provide { std.tasks.PoolTasks } { blooddb.tools.read_data(blooddb.tools.argument(0, ".data/cohere100k"))? }
+    let options = blooddb.graph.BuildOptions { degree: 48, near: 6, slack: 1.2 }
+    let x = provide { std.tasks.PoolTasks } { blooddb.graph.Index.build(d.rows, d.dim, .Dot, true, options) }
+    let (hub, door) = blooddb.net.open(std.sys.SocketAddr.localhost(6633), http.Config { max_body: 33554432 })?
+    let served = std.sync.Shared.new(Served { d, x })
+    let shared = std.sync.Shared.new(move hub)
+    provide { std.os.Libc } {
+        let threads = std.Vec.new_linear<std.sys.Thread<u64>>()
+        for _ in 0..THREADS {
+            let job = Job { served: served.share(), hub: shared.share() }
+            match std.sys.Thread.spawn(move job, { move j => run(move j); 0u64 }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; run(move arg) }
+            }
+        }
+        std.sys.Stdio.write_out("serving\n") ?? ()
+        std.sync.Shared.with<blooddb.net.Hub, ()>(shared, |h: blooddb.net.Hub| -> () { door.watch_all(h) ?? () })
+        std.Vec.drain_with(move threads) { move t => let _ = std.sys.Thread.join(move t) }
+        std.sync.Shared.release_with(move shared) { move h => h.close() }
+        std.sync.Shared.release(move served)
+        door.close()
+    }
+}

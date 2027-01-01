@@ -16,12 +16,12 @@ pub fn argument(i: u64, otherwise: str) -> str needs { std.sys.Env } {
 priv fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / NS_PER_SEC }
 
 /// Test vectors, queries, and the true nearest vectors of each query.
-priv struct Data { dim: u64, rows: Vec<f32>, queries: Vec<f32>, truth: Vec<u32> }
+pub struct Data { dim: u64, rows: Vec<f32>, queries: Vec<f32>, truth: Vec<u32> }
 
 priv fn Data.count(d: Data) -> u64 { d.truth.len() / TRUTH_WIDTH }
 priv fn Data.query(d: Data, i: u64) -> [f32] { d.queries[i * d.dim..(i + 1) * d.dim] }
 
-priv fn read_data(folder: str) -> Data needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn read_data(folder: str) -> Data needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     let rows = read_floats("$folder/base.f32")?
     let queries = read_floats("$folder/query.f32")?
     let truth = read_ids("$folder/truth.u32")?
