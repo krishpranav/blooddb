@@ -1,0 +1,234 @@
+/// Finding the nearest vectors along the links.
+///
+/// A walk is guided by sketches, which are quick to compare but only almost right. So it goes a bit
+/// farther than it would have to, and the vectors it finds are compared exactly, in the order of their
+/// estimates, until the next one is so far behind that it can't be one of the nearest.
+///
+/// Sketches can't tell vectors apart whose distances are much smaller than their distance from the
+/// centre. If a walk finds more of those than it can hold, a second one goes on from the best of them
+/// and compares exactly on every step.
+///
+/// For `Dot` with vectors of different lengths, two things are different. The best answers are far from
+/// the query, and many others are hardly worse, so walks go farther. And the estimates for long vectors
+/// are much less exact than others, so each one is raised by as much as it may be off: otherwise the very
+/// vectors that are the best answers would be dropped for a bad estimate.
+namespace blooddb.index
+
+/// How far a walk goes beyond the last vector that is wanted, as a multiple of its distance: a little,
+/// because links don't always lead straight to the nearest vectors.
+priv const REACH: f32 = 1.08
+priv const UNEVEN_REACH: f32 = 1.12
+/// How many times its standard error an estimate may be off, with the usual effort, and how much more
+/// it is with twice the effort. At the end, when it's only about one more comparison, it may be more.
+priv const SURE: f32 = 2.0
+priv const SURE_STEP: f32 = 0.5
+priv const SURE_LEAST: f32 = 0.5
+priv const SURE_AT_THE_END: f32 = 2.5
+/// How far a walk goes that compares exactly, and how much farther with twice the effort.
+priv const EXACT_REACH: f32 = 1.12
+priv const EXACT_STEP: f32 = 0.04
+priv const EXACT_LEAST: f32 = 1.04
+priv const USUAL_EFFORT: u64 = 128
+/// So many candidates lead the walks of the upper layers, and with a filter so many: the nearest vectors
+/// that fit can be in groups that none of the very nearest vectors are linked to.
+priv const ABOVE: u64 = 8
+priv const ABOVE_AMONG: u64 = 64
+/// So many candidates lead a walk, at most.
+priv const WALK: u64 = 400
+
+priv fn steps_above_usual(ef: u64) -> f32 { std.f32.ln(std.num.max<u64>(ef, 1).to_f32() / USUAL_EFFORT.to_f32()) / std.f32.ln(2.0f32) }
+priv fn walk_of(limit: u64, ef: u64) -> u64 { std.num.max<u64>(std.num.max<u64>(WALK, 3 * limit), 2 * ef) }
+
+/// At least so many of the best candidates lead a walk, however far away they are.
+priv fn least_of(limit: u64, ef: u64) -> u64 { std.num.max<u64>(ef / 2, limit) }
+
+/// The effort of a walk guided by sketches. `ef`: `hnsw_ef` in the words of the settings. `is_uneven`:
+/// whether the lengths of the vectors matter.
+priv fn by_sketches(limit: u64, ef: u64, is_uneven: bool) -> blooddb.graph.Effort {
+    let sure = std.f32.max(SURE + SURE_STEP * steps_above_usual(ef), SURE_LEAST)
+    blooddb.graph.Effort { walk: walk_of(limit, ef), reach: if is_uneven { UNEVEN_REACH } else { REACH }, sure, least: least_of(limit, ef) }
+}
+
+/// The effort of a walk that compares exactly.
+priv fn exactly(limit: u64, ef: u64) -> blooddb.graph.Effort {
+    let reach = std.f32.max(EXACT_REACH + EXACT_STEP * steps_above_usual(ef), EXACT_LEAST)
+    blooddb.graph.Effort { walk: walk_of(limit, ef), reach, least: least_of(limit, ef) }
+}
+
+/// What a walk guided by sketches has found: vectors with their estimates, the nearest first.
+priv struct Guessed {
+    hits: [blooddb.graph.Hit],
+    metric: blooddb.math.Metric,
+    top: f32,
+    doubt: blooddb.graph.Doubt,
+    /// How many times their standard error the estimates have been raised.
+    raised: f32 = 0.0,
+}
+
+/// How far below the best score there can be a true score is, on the scale of the estimates. Nothing if
+/// they measure another kind of distance.
+priv fn Guessed.gap(g: Guessed, score: f32) -> Option<f32> {
+    match g.metric {
+        .Dot => .Some(g.top - score),
+        .Cosine => .Some(1.0f32 - score),
+        .Euclid => .Some(-0.5f32 * score),
+        .Manhattan => .None,
+    }
+}
+
+/// The best few scores so far, the very best first.
+priv struct Few { items: Vec<f32>, limit: u64 }
+
+priv fn Few.see(mut f: Few, score: f32) {
+    let place = f.items.view_of().partition_point(|x: f32| -> bool { x >= score })
+    if place >= f.limit { return }
+    if f.items.len() == f.limit { let _ = f.items.try_pop() }
+    f.items.push(score)
+    f.items.copy_within(place + 1, place, f.items.len() - 1 - place)
+    f.items[place] = score
+}
+priv fn Few.last(f: Few) -> Option<f32> { if f.items.len() == f.limit { .Some(f.items[f.limit - 1]) } else { .None } }
+
+/// Vectors with their true scores.
+priv struct Settled {
+    hits: Vec<blooddb.graph.Hit>,
+    /// The score of the last one that is wanted, if there are enough.
+    last: Option<f32>,
+}
+
+/// Compares so many vectors before asking again whether the others matter.
+priv const STEP: u64 = 16
+
+/// Compares the vectors that may be among the best `limit`. Once one is so far behind that it can hardly
+/// be one of them, neither can those after it.
+priv fn Guessed.settle(g: Guessed, rows: blooddb.math.Rows, query: [u8], limit: u64) -> Settled {
+    let (best, scores) = (Few { items: [], limit }, std.Vec.filled<f32>(STEP, 0.0))
+    let ids: Vec<u32> = [h.id for h in g.hits]
+    let out: Vec<blooddb.graph.Hit> = Vec.with_capacity<blooddb.graph.Hit>(ids.len())
+    // By how much the estimates were too low so far, all together. It's about the same for all vectors
+    // near the query, because most of it is due to the query's own rounding.
+    let (low, at) = (0.0f32, 0u64)
+    while at < ids.len() {
+        if best.last() is .Some(last) && g.gap(last) is .Some(gap) {
+            let hoped = g.hits[at].score + std.f32.max(low / at.to_f32(), 0.0f32) + 0.5f32 * g.doubt.shared
+            if hoped < g.top - gap - std.f32.max(SURE_AT_THE_END - g.raised, 0.0f32) * g.doubt.at(gap) { break }
+        }
+        let to = std.num.min<u64>(at + STEP, ids.len())
+        blooddb.math.score_each(g.metric, query, rows, ids[at..to], mut scores)
+        for i in at..to {
+            let score = scores[i - at]
+            best.see(score)
+            out.push(blooddb.graph.Hit { id: ids[i], score })
+            if g.gap(score) is .Some(gap) { low = low + (g.top - gap) - g.hits[i].score }
+        }
+        at = to
+    }
+    Settled { hits: out, last: best.last() }
+}
+
+/// Estimates are of no use if their standard error is more than this share of the distance.
+priv const NOISY: f32 = 0.2
+
+/// Whether the estimates say nothing about which of the vectors are nearest. `is_full`: whether the walk
+/// found as many as it could hold.
+priv fn Guessed.is_useless(g: Guessed, s: Settled, is_full: bool) -> bool {
+    let last = s.last ?? { return false }
+    let gap = g.gap(last) ?? { return true }
+    is_full && g.doubt.at(gap) > NOISY * gap
+}
+
+/// The ids of the best of `hits`, at most `count`.
+priv fn best_ids(hits: [blooddb.graph.Hit], count: u64) -> Vec<u32> {
+    let all: Vec<u64> = [blooddb.math.pack(h.id, h.score) for h in hits]
+    all.sort_u64()
+    all.reverse()
+    [blooddb.math.packed_id(all[i]) for i in 0..std.num.min<u64>(all.len(), count)]
+}
+
+/// Some vectors with their true scores, among them the `limit` nearest to `query`, which is stored like
+/// the rows. `ef`: how much effort to make, `hnsw_ef` in the words of the settings.
+fn Ground.near(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], limit: u64, ef: u64, above: u64) -> Vec<blooddb.graph.Hit> {
+    let effort = by_sketches(limit, ef, g.is_uneven)
+    let raised = g.raised_by(effort.sure)
+    let aim = g.aim(query, raised)
+    if aim.sketched is .None { return g.graph.find(mut walker, aim, limit, blooddb.graph.Effort { above, ..exactly(limit, ef) }) }
+    let hits = g.graph.find(mut walker, aim, limit, blooddb.graph.Effort { above, ..effort })
+    let guessed = Guessed { hits, metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
+    let s = guessed.settle(g.rows, query, limit)
+    if !guessed.is_useless(s, walker.is_full()) { return s.hits.clone() }
+    let careful = exactly(limit, ef)
+    g.graph.find_from(mut walker, .Exact(g.rows), best_ids(s.hits, careful.least), g.exact_aim(aim), limit, careful)
+}
+
+/// [[Ground.near]] among the vectors that `accept` accepts. None if looking at all of those is quicker
+/// than finding them along the links: that's when more than `most` vectors would be compared.
+fn Ground.near_among<A: blooddb.graph.Accept>(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], limit: u64, ef: u64, most: u64, accept: A) -> Option<Vec<blooddb.graph.Hit>> {
+    let effort = by_sketches(limit, ef, g.is_uneven)
+    let raised = g.raised_by(effort.sure)
+    let aim = g.aim(query, raised)
+    if aim.sketched is .None { return g.graph.find_among<A>(mut walker, aim, limit, blooddb.graph.Effort { above: ABOVE_AMONG, ..exactly(limit, ef) }, most, accept) }
+    let hits = g.graph.find_among<A>(mut walker, aim, limit, blooddb.graph.Effort { above: ABOVE_AMONG, ..effort }, most, accept)?
+    let guessed = Guessed { hits, metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
+    let s = guessed.settle(g.rows, query, limit)
+    if !guessed.is_useless(s, walker.is_full()) { return .Some(s.hits.clone()) }
+    let careful = exactly(limit, ef)
+    g.graph.find_among_from<A>(mut walker, .Exact(g.rows), best_ids(s.hits, careful.least), g.exact_aim(aim), limit, careful, most, accept)
+}
+
+/// [[Ground.near]] among the vectors `rows`, which are those that were linked.
+pub fn VectorIndex.near(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], limit: u64, ef: u64) -> Vec<blooddb.graph.Hit> {
+    let g = x.ground(rows) ?? { return [] }
+    let walker = x.take_walker()
+    let found = g.near(mut walker, query, limit, ef, ABOVE)
+    x.give_back(walker)
+    found
+}
+
+/// [[Ground.near_among]] among the vectors `rows`.
+pub fn VectorIndex.near_among<A: blooddb.graph.Accept>(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], limit: u64, ef: u64, most: u64, accept: A) -> Option<Vec<blooddb.graph.Hit>> {
+    let g = x.ground(rows) ?? { return .None }
+    let walker = x.take_walker()
+    let found = g.near_among<A>(mut walker, query, limit, ef, most, accept)
+    x.give_back(walker)
+    found
+}
+
+test "more effort goes farther, and large limits get enough candidates" {
+    let usual = by_sketches(10, 128, false)
+    assert (usual.walk, usual.reach, usual.sure, usual.least) == (400, REACH, SURE, 64)
+    assert by_sketches(10, 128, true) == blooddb.graph.Effort { reach: UNEVEN_REACH, ..usual }
+    let careful = by_sketches(10, 512, false)
+    assert careful.walk == 1024 && (careful.sure - SURE - 2.0f32 * SURE_STEP).abs() < 0.001f32
+    assert by_sketches(10, 64, false).sure < SURE && by_sketches(10, 1, false).sure == SURE_LEAST
+    let many = by_sketches(1000, 128, false)
+    assert many.walk == 3000 && many.least == 1000
+    assert exactly(10, 128).least == 64 && exactly(10, 512).reach > 1.19f32 && exactly(10, 1).reach == EXACT_LEAST
+}
+
+test "the best few scores stay in order" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let all: Vec<f32> = [random.below(50).to_f32() for _ in 0u64..200]
+    let few = Few { items: [], limit: 7 }
+    for x in all { few.see(x) }
+    all.sort_by(|a: f32, b: f32| -> std.Ordering { if a > b { .Less } else if a < b { .Greater } else { .Equal } })
+    assert few.items == all[0..7].to_vec()
+}
+
+test "vectors that can't be among the best aren't compared" {
+    // On a line. All estimates are too low by 0.3, and then off by up to 0.02.
+    let floats: Vec<f32> = [i.to_f32() * 0.1f32 for i in 0u64..200]
+    let (bytes, query): (Vec<u8>, Vec<u8>) = ([], [])
+    blooddb.math.encode(floats, .F32, mut bytes)
+    blooddb.math.encode([0.0f32], .F32, mut query)
+    let rows = blooddb.math.Rows { bytes, dim: 1, number: .F32 }
+    let hits: Vec<blooddb.graph.Hit> = [{ let x = floats[i]; blooddb.graph.Hit { id: i.to_u32(), score: -0.3f32 - 0.5f32 * x * x + if i % 2 == 0 { 0.02f32 } else { -0.02f32 } } } for i in 0u64..200]
+    hits.sort_by(|a: blooddb.graph.Hit, b: blooddb.graph.Hit| -> std.Ordering { if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
+    for (metric, most) in [(blooddb.math.Metric.Euclid, 32u64), (.Manhattan, 200)] {
+        let g = Guessed { hits, metric, top: 0.0, doubt: blooddb.graph.Doubt { root: 0.02, flat: 0.02, shared: 0.15 } }
+        let s = g.settle(rows, query, 10)
+        assert s.hits.len() <= most
+        for id in 0u32..10 { assert s.hits.any(|h: blooddb.graph.Hit| -> bool { h.id == id }) }
+        let last = s.last ?? 0.0
+        assert (last + if metric == .Euclid { 0.81f32 } else { 0.9f32 }).abs() < 0.001f32
+    }
+}

@@ -3,6 +3,12 @@
 /// Building compares every vector with thousands of others. Rounded vectors take a quarter of the
 /// memory and the processor multiplies four times as many of their numbers at once, while a score
 /// stays within about a thousandth of the true one: close enough to choose neighbours by.
+///
+/// A score is minus half the square of the distance between two rounded vectors, whatever the metric:
+/// for unit vectors that ranks like the cosine. It matters that these are the distances between the
+/// rounded vectors, and not rounded distances between the true ones. Otherwise a vector's own rounding
+/// error would be in all of its scores: in a group of vectors that are almost the same, all would take
+/// the same few for their neighbours, and nothing would lead to the others.
 namespace blooddb.codes
 
 /// Bytes handled by one step of the comparing loops. Rows are padded with zeros to a multiple.
@@ -12,8 +18,9 @@ priv const TOP: f32 = 127.0
 /// Rows handled by one task.
 priv const TASK_ROWS: u64 = 1024
 
-/// The rounded vectors. The score of rows `a` and `b` is
-/// `unit[a] * unit[b] * (numbers[a] . numbers[b]) + offset[a] + offset[b] + extra[a] * extra[b]`.
+/// The rounded vectors, seen from their centre. The score of rows `a` and `b` is
+/// `unit[a] * unit[b] * (numbers[a] . numbers[b]) + offset[a] + offset[b] + extra[a] * extra[b]`,
+/// where an offset is minus half the square of the rounded vector's length.
 ///
 /// For `Dot`, the longest vector is the best answer to many queries, and a short one is hardly ever
 /// near to another one. So that the short ones are found too, every vector gets an extra number that
@@ -28,11 +35,26 @@ pub struct Codes {
     priv units: Vec<f32>,
     priv offsets: Vec<f32>,
     priv extras: Vec<f32>,
-    /// The score of every row with itself.
-    pub top: f32,
+    /// The length of the longest vector for `Dot`, or else 0.
+    pub longest: f32,
 }
 
 pub fn Codes.extra(c: Codes, id: u32) -> f32 { c.extras[id.to_u64()] }
+
+/// The average square of the lengths is at least this share of the longest vector's if all are about as
+/// long as each other.
+priv const EVEN: f32 = 0.9
+
+/// Whether the lengths of the vectors matter for which ones are the best answers to a query. Those can be
+/// far from each other then. Never for metrics other than `Dot`.
+pub fn Codes.is_uneven(c: Codes) -> bool {
+    if c.longest == 0.0f32 { return false }
+    let sum = 0.0f64
+    for x in c.extras { sum = sum + (x * x).to_f64() }
+    sum.to_f32() > (1.0f32 - EVEN) * c.longest * c.longest * c.extras.len().to_f32()
+}
+/// What one step of the numbers of row `id` is worth.
+pub fn Codes.unit(c: Codes, id: u32) -> f32 { c.units[id.to_u64()] }
 
 pub fn Codes.len(c: Codes) -> u64 { c.units.len() }
 pub fn Codes.stride(c: Codes) -> u64 { c.stride }
@@ -61,43 +83,103 @@ priv fn round_into(v: [f32], unit: f32, mut out: [u8]) {
     }
 }
 
-/// Rounds `rows`. For `Manhattan` the scores are those of `Euclid`, which ranks neighbours almost
-/// the same way.
-pub fn Codes.from_rows(rows: blooddb.math.Rows, metric: blooddb.math.Metric) -> Codes needs { std.tasks.Tasks } requires rows.dim > 0 {
+/// What is known about a row before it's rounded.
+@derive(Copy)
+priv struct Measure {
+    /// What one step of its numbers is worth.
+    unit: f32,
+    /// The square of its length.
+    square: f32,
+}
+
+/// Row `id` of `rows`, seen from `centre`.
+priv fn read_from(rows: blooddb.math.Rows, centre: [f32], id: u32, mut v: [f32]) {
+    rows.read(id, mut v)
+    for i in 0..centre.len() { v[i] = v[i] - centre[i] }
+}
+
+/// Rounds `rows`, whose average is `centre`. For `Manhattan` the scores are those of `Euclid`, which
+/// ranks neighbours almost the same way.
+pub fn Codes.from_rows(rows: blooddb.math.Rows, metric: blooddb.math.Metric, centre: [f32]) -> Codes needs { std.tasks.Tasks } requires rows.dim > 0 && centre.len() == rows.dim {
     let dim = rows.dim
     let count = rows.len()
     let stride = (dim + STEP - 1) / STEP * STEP
-    let is_distance = metric is .Euclid | .Manhattan
-    // For every row, what one step is worth and the square of its length.
-    let pairs = Vec.filled<(f32, f32)>(count, (0.0f32, 0.0f32))
-    std.tasks.par_for_chunks_mut(mut pairs.view_of_mut(), TASK_ROWS, |task: u64, mut part: [(f32, f32)]| -> () {
+    let measures = Vec.filled<Measure>(count, Measure { unit: 0.0, square: 0.0 })
+    std.tasks.par_for_chunks_mut(mut measures.view_of_mut(), TASK_ROWS, |task: u64, mut part: [Measure]| -> () {
         let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() {
-            rows.read((task * TASK_ROWS + i).to_u32(), mut v)
-            part[i] = (reach(v) / TOP, blooddb.math.dot(v, v))
+            let id = (task * TASK_ROWS + i).to_u32()
+            rows.read(id, mut v)
+            let square = blooddb.math.dot(v, v)
+            for k in 0..dim { v[k] = v[k] - centre[k] }
+            part[i] = Measure { unit: reach(v) / TOP, square }
         }
     })
-    let known: view Vec<(f32, f32)> = pairs
+    let known: view Vec<Measure> = measures
     let numbers = Vec.zeroed_u8(count * stride)
     std.tasks.par_for_chunks_mut(mut numbers.view_of_mut(), TASK_ROWS * stride, |task: u64, mut part: [u8]| -> () {
         let v = Vec.filled<f32>(dim, 0.0f32)
         for i in 0..part.len() / stride {
             let id = task * TASK_ROWS + i
-            rows.read(id.to_u32(), mut v)
-            round_into(v, known[id].0, mut part[i * stride..(i + 1) * stride])
+            read_from(rows, centre, id.to_u32(), mut v)
+            round_into(v, known[id].unit, mut part[i * stride..(i + 1) * stride])
         }
     })
-    let top = 0.0f32
-    if metric == .Dot { for p in pairs { if p.1 > top && p.1 < std.f32.INFINITY { top = p.1 } } }
-    Codes {
-        dim,
-        stride,
-        numbers,
-        units: [p.0 for p in pairs],
-        offsets: [if is_distance { -0.5f32 * p.1 } else { 0.0f32 } for p in pairs],
-        extras: [if p.1 < top { (top - p.1).sqrt() } else { 0.0f32 } for p in pairs],
-        top: if metric == .Cosine { 1.0f32 } else { top },
+    let most = 0.0f32
+    if metric == .Dot { for m in measures { if m.square > most && m.square < std.f32.INFINITY { most = m.square } } }
+    let extras: Vec<f32> = [if m.square < most { (most - m.square).sqrt() } else { 0.0f32 } for m in measures]
+    let units: Vec<f32> = [m.unit for m in measures]
+    let offsets = Vec.filled<f32>(count, 0.0f32)
+    let done: view Vec<u8> = numbers
+    std.tasks.par_for_chunks_mut(mut offsets.view_of_mut(), TASK_ROWS, |task: u64, mut part: [f32]| -> () {
+        for i in 0..part.len() {
+            let id = task * TASK_ROWS + i
+            let own = done[id * stride..(id + 1) * stride]
+            part[i] = -0.5f32 * (units[id] * units[id] * dot_bytes(own, own).to_f32() + extras[id] * extras[id])
+        }
+    })
+    Codes { dim, stride, numbers, units, offsets, extras, longest: most.sqrt() }
+}
+
+/// So many rows are enough to find out about where the centre of some rows is.
+priv const SAMPLE: u64 = 256
+
+/// The rows `ids`, rounded again as seen from their own centre. `c` are the codes of all rows. If these
+/// are close together, they get much finer steps. A row's number is then its place in `ids`.
+pub fn Codes.finer(c: Codes, rows: blooddb.math.Rows, ids: [u32]) -> Codes {
+    let sample: Vec<u32> = [ids[i * ids.len() / SAMPLE] for i in 0..SAMPLE]
+    let (centre, extra) = (Vec.filled<f32>(c.dim, 0.0f32), 0.0f32)
+    let v = Vec.filled<f32>(c.dim, 0.0f32)
+    for id in sample {
+        rows.read(id, mut v)
+        for k in 0..c.dim { centre[k] = centre[k] + v[k] / SAMPLE.to_f32() }
+        extra = extra + c.extra(id) / SAMPLE.to_f32()
     }
+    let out = Codes {
+        dim: c.dim, stride: c.stride, numbers: Vec.zeroed_u8(ids.len() * c.stride), units: [], offsets: [],
+        extras: [c.extra(id) - extra for id in ids], longest: c.longest,
+    }
+    for i in 0..ids.len() {
+        read_from(rows, centre, ids[i], mut v)
+        let unit = reach(v) / TOP
+        round_into(v, unit, mut out.numbers[i * c.stride..(i + 1) * c.stride])
+        let own = out.row(i.to_u32())
+        out.offsets.push(-0.5f32 * (unit * unit * dot_bytes(own, own).to_f32() + out.extras[i] * out.extras[i]))
+        out.units.push(unit)
+    }
+    out
+}
+
+/// The dot product of two rows of whole numbers.
+@overflow(wrap)
+priv fn dot_bytes(a: [u8], b: [u8]) -> i32 {
+    let sum = std.simd.i32x4.splat(0i32)
+    let i = 0u64
+    while i + STEP <= a.len() {
+        sum = std.simd.i8x16.sdot(sum, std.simd.i8x16.load(a, i), std.simd.i8x16.load(b, i))
+        i = i + STEP
+    }
+    std.simd.i32x4.reduce_add(sum)
 }
 
 /// Some of the rows, copied next to one another: comparing them with each other then reads memory

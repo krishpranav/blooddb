@@ -34,50 +34,80 @@ pub struct VectorIndex {
     pub care: Care,
     /// How many vectors are linked.
     pub count: u64,
+    priv metric: blooddb.math.Metric,
     /// The length of the longest vector, for `Dot`.
     priv longest: f32,
+    /// Whether the lengths of the vectors matter, see [[blooddb.codes.Codes.is_uneven]].
+    priv is_uneven: bool,
     priv parts: blooddb.disk.Parts,
     priv frame: Option<blooddb.sketch.Frame>,
+    /// See [[blooddb.sketch.Sketches.usual_error]].
+    priv error: f32,
     priv walkers: std.sync.Mutex<Vec<blooddb.graph.Walker>>,
 }
 
-/// The counts of vectors, links and effort, whether there are sketches, and the length of the longest
-/// vector as the bits of a 32-bit float (only for `Dot`). All of them are numbers of 8 bytes.
+/// The counts of vectors, links and effort, whether there are sketches, and as the bits of 32-bit floats
+/// the length of the longest vector (only for `Dot`) and the usual error of the sketches, and whether the
+/// lengths of the vectors matter. All of them are numbers of 8 bytes.
 priv const HEAD: u32 = 46
-priv const HEAD_BYTES: u64 = 40
+priv const HEAD_BYTES: u64 = 56
 priv const CENTRE: u32 = 44
 priv const SKETCHES: u32 = 45
 
 /// Vectors of up to so many bytes are compared exactly on every step.
 priv const SMALL: u64 = 128
 
-/// Links the vectors of a segment and writes that to the new file `path`. None if it had to stop.
-pub fn link(v: blooddb.segment.Vectors, care: Care, path: str, stop: blooddb.graph.Stopper) -> Option<blooddb.disk.Parts> needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
-    let centre = blooddb.sketch.centre_of(v.rows)
-    let g = blooddb.graph.build(v.rows, v.metric, centre, care.options(), stop) ?? { return .None }
+/// Links vectors and writes that to the new file `path`. None if it had to stop.
+pub fn link(rows: blooddb.math.Rows, metric: blooddb.math.Metric, care: Care, path: str, stop: blooddb.graph.Stopper) -> Option<blooddb.disk.Parts> needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    link_as(rows, metric, care, care.options(), path, stop)?
+}
+
+/// [[link]] with every detail of how.
+pub fn link_as(rows: blooddb.math.Rows, metric: blooddb.math.Metric, care: Care, options: blooddb.graph.BuildOptions, path: str, stop: blooddb.graph.Stopper) -> Option<blooddb.disk.Parts> needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let centre = blooddb.sketch.centre_of(rows)
+    let g = blooddb.graph.build(rows, metric, centre, options, stop) ?? { return .None }
+    let is_sketched = rows.stride() > SMALL
+    let frame = blooddb.sketch.Frame.new(centre, is_distance(metric))
+    let records: Vec<u8> = if is_sketched { frame.encode_all(rows) } else { [] }
+    let sketches: Option<blooddb.sketch.Sketches> = if is_sketched { .Some(blooddb.sketch.Sketches { frame, records }) } else { .None }
+    let guide = guide_of(sketches, rows)
+    g.rescue(rows, metric, guide)
+    let error = if sketches is .Some(s) { s.usual_error() } else { 0.0f32 }
+    if g.is_uneven {
+        let guides = g.guides(guide)
+        let sets = Ground { graph: g.index(guide, guides), rows, metric, longest: g.longest, is_uneven: true, error }.answers()
+        g.link_together(sets, ANSWERS)
+    }
     let w = blooddb.disk.PartsWriter.to_file(path)?
-    match try write(v, care, centre, g, mut w) {
+    match try write(rows, care, sketches, error, g, mut w) {
         .Ok(_) => .Some(w.finish(.Often)?),
         .Err(e) => { w.abandon(); fail e }
     }
 }
 
-priv fn is_distance(m: blooddb.math.Metric) -> bool { m == .Euclid || m == .Manhattan }
+/// Sketches estimate distances for these. That goes for unit vectors as well: they are ranked by the
+/// cosine as by their distance.
+priv fn is_distance(m: blooddb.math.Metric) -> bool { m != .Dot }
 
-priv fn write(v: blooddb.segment.Vectors, care: Care, centre: [f32], g: blooddb.graph.Built, mut w: blooddb.disk.PartsWriter) needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } {
-    let is_sketched = v.rows.stride() > SMALL
+priv fn guide_of(sketches: Option<blooddb.sketch.Sketches>, rows: blooddb.math.Rows) -> blooddb.graph.Guide {
+    match sketches { .Some(s) => .Sketched(s), .None => .Exact(rows.clone()) }
+}
+
+priv fn write(rows: blooddb.math.Rows, care: Care, sketches: Option<blooddb.sketch.Sketches>, error: f32, g: blooddb.graph.Built, mut w: blooddb.disk.PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.begin(blooddb.disk.Key { kind: HEAD })
-    w.add_u64s([v.rows.len(), care.links, care.effort, if is_sketched { 1u64 } else { 0u64 }, g.top.sqrt().to_bits().to_u64()])?
-    if !is_sketched { g.write(mut w, 0, .Exact(v.rows))?; return }
-    let bytes: Vec<u8> = []
-    blooddb.math.encode(centre, .F32, mut bytes)
-    w.begin(blooddb.disk.Key { kind: CENTRE })
-    w.add(bytes)?
-    let frame = blooddb.sketch.Frame.new(centre.to_vec(), is_distance(v.metric))
-    let records = frame.encode_all(v.rows)
-    w.begin(blooddb.disk.Key { kind: SKETCHES })
-    w.add(records)?
-    g.write(mut w, 0, .Sketched(blooddb.sketch.Sketches { frame, records }))?
+    w.add_u64s([
+        rows.len(), care.links, care.effort, if sketches is .Some(_) { 1u64 } else { 0u64 },
+        g.longest.to_bits().to_u64(), error.to_bits().to_u64(), if g.is_uneven { 1u64 } else { 0u64 },
+    ])?
+    if sketches is .Some(s) {
+        let bytes: Vec<u8> = []
+        blooddb.math.encode(s.frame.centre(), .F32, mut bytes)
+        w.begin(blooddb.disk.Key { kind: CENTRE })
+        w.add(bytes)?
+        w.begin(blooddb.disk.Key { kind: SKETCHES })
+        w.add(s.records)?
+    }
+    g.write(mut w, 0, guide_of(sketches, rows))?
 }
 
 /// The index in the file with the number `file`, for the vectors with the number `of`.
@@ -87,6 +117,8 @@ pub fn VectorIndex.new(move parts: blooddb.disk.Parts, of: u32, file: u64, metri
     let count = std.bytes.load_u64_le(head, 0)
     let care = Care { links: std.bytes.load_u64_le(head, 8), effort: std.bytes.load_u64_le(head, 16) }
     let longest = std.f32.from_bits(std.bytes.load_u64_le(head, 32).to_u32())
+    let error = std.f32.from_bits(std.bytes.load_u64_le(head, 40).to_u32())
+    let is_uneven = std.bytes.load_u64_le(head, 48) == 1
     let frame: Option<blooddb.sketch.Frame> = .None
     if std.bytes.load_u64_le(head, 24) == 1 {
         let bytes = parts.get(blooddb.disk.Key { kind: CENTRE })
@@ -97,65 +129,29 @@ pub fn VectorIndex.new(move parts: blooddb.disk.Parts, of: u32, file: u64, metri
         if parts.get(blooddb.disk.Key { kind: SKETCHES }).len() != count * f.stride() { fail blooddb.disk.Damaged { why: "the graph has too few sketches" } }
         frame = .Some(f)
     }
-    VectorIndex { of, file, care, count, longest, parts, frame, walkers: std.sync.Mutex.new<Vec<blooddb.graph.Walker>>([]) }
+    VectorIndex { of, file, care, count, metric, longest, is_uneven, parts, frame, error, walkers: std.sync.Mutex.new<Vec<blooddb.graph.Walker>>([]) }
 }
 
 pub fn VectorIndex.close(move x: VectorIndex) { let VectorIndex { walkers, .. } = move x; let _ = std.sync.Mutex.into_inner<Vec<blooddb.graph.Walker>>(move walkers) }
 
-/// What guides a walk along the vectors of `v`.
-priv fn VectorIndex.guide(x: VectorIndex, v: blooddb.segment.Vectors) -> blooddb.graph.Guide {
-    match x.frame {
+/// A search among the vectors `rows`, which are those that were linked.
+fn VectorIndex.ground(x: VectorIndex, rows: blooddb.math.Rows) -> Option<Ground> {
+    let guide: blooddb.graph.Guide = match x.frame {
         .Some(frame) => .Sketched(blooddb.sketch.Sketches { frame, records: x.parts.get(blooddb.disk.Key { kind: SKETCHES }) }),
-        .None => .Exact(v.rows.clone()),
+        .None => .Exact(rows.clone()),
     }
+    let graph = blooddb.graph.open(x.parts, 0, guide) ?? { return .None }
+    .Some(Ground { graph, rows, metric: x.metric, longest: x.longest, is_uneven: x.is_uneven, error: x.error })
 }
 
-/// A vector that near ones are wanted for.
-priv fn VectorIndex.aim(x: VectorIndex, v: blooddb.segment.Vectors, query: [u8]) -> blooddb.graph.Aim {
-    let floats = std.Vec.filled<f32>(v.rows.dim, 0.0)
-    blooddb.math.decode(query, v.rows.number, mut floats)
-    if v.rows.is_scaled { blooddb.math.normalize(mut floats) }
-    let square = blooddb.math.dot(floats, floats)
-    // The best score there can be. That's what the guide measures distances from.
-    let top = match v.metric {
-        .Cosine => 1.0f32,
-        .Dot => x.longest * square.sqrt(),
-        .Euclid | .Manhattan => if x.frame is .Some(_) { 0.5f32 * square } else { 0.0f32 },
-    }
-    let sketched: Option<blooddb.sketch.SketchQuery> = if x.frame is .Some(f) { .Some(f.prepare(floats)) } else { .None }
-    blooddb.graph.Aim { sketched, bytes: query.to_vec(), metric: v.metric, top }
-}
-
-priv fn VectorIndex.take_walker(x: VectorIndex) -> blooddb.graph.Walker {
+fn VectorIndex.take_walker(x: VectorIndex) -> blooddb.graph.Walker {
     let w = std.sync.Mutex.with<Vec<blooddb.graph.Walker>, Option<blooddb.graph.Walker>>(x.walkers, |mut all: Vec<blooddb.graph.Walker>| -> Option<blooddb.graph.Walker> { all.try_pop() })
     w ?? blooddb.graph.Walker.new()
 }
 
-priv fn VectorIndex.give_back(x: VectorIndex, move w: blooddb.graph.Walker) {
+fn VectorIndex.give_back(x: VectorIndex, move w: blooddb.graph.Walker) {
     let held: Option<blooddb.graph.Walker> = .Some(move w)
     std.sync.Mutex.with<Vec<blooddb.graph.Walker>, ()>(x.walkers, |mut all: Vec<blooddb.graph.Walker>| -> () {
         if std.mem.replace<Option<blooddb.graph.Walker>>(mut held, .None) is .Some(w) { all.push(w) }
     })
-}
-
-/// Which vectors are worth an exact comparison with `query`, which is stored like them. `limit` of them
-/// are wanted in the end.
-pub fn VectorIndex.near(x: VectorIndex, v: blooddb.segment.Vectors, query: [u8], limit: u64, effort: blooddb.graph.Effort) -> Vec<u32> {
-    let guide = x.guide(v)
-    let g = blooddb.graph.open(x.parts, 0, guide) ?? { return [] }
-    let walker = x.take_walker()
-    let found: Vec<u32> = [h.id for h in g.find(mut walker, x.aim(v, query), limit, effort)]
-    x.give_back(walker)
-    found
-}
-
-/// [[VectorIndex.near]] among the vectors that `accept` accepts. None if looking at all of those is
-/// quicker than finding them along the links: that's when more than `most` vectors would be compared.
-pub fn VectorIndex.near_among<A: blooddb.graph.Accept>(x: VectorIndex, v: blooddb.segment.Vectors, query: [u8], limit: u64, effort: blooddb.graph.Effort, most: u64, accept: A) -> Option<Vec<u32>> {
-    let guide = x.guide(v)
-    let g = blooddb.graph.open(x.parts, 0, guide) ?? { return .None }
-    let walker = x.take_walker()
-    let found = g.find_among<A>(mut walker, x.aim(v, query), limit, effort, most, accept)
-    x.give_back(walker)
-    if found is .Some(hits) { .Some([h.id for h in hits]) } else { .None }
 }

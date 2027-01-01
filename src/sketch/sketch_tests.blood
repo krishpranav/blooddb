@@ -54,6 +54,42 @@ test "centre_of is the average, and zero for no rows" {
     assert z.len() == 3 && z[0] == 0.0f32
 }
 
+test "broken and infinite rows don't count for the centre" {
+    let (inf, nan) = (std.f32.INFINITY, std.f32.NAN)
+    let c = centre_of(rows_of(stored([1.0f32, 2.0, inf, 1.0, 3.0, 6.0, nan, 0.0]), 2))
+    assert c[0] == 2.0f32 && c[1] == 4.0f32
+    assert centre_of(rows_of(stored([inf, 1.0f32]), 2))[1] == 0.0f32
+}
+
+test "sketches know how far off their estimates are" (seed: u64) {
+    for (dim, is_distance) in [(40u64, true), (300, false), (768, false)] {
+        let (count, queries) = (400u64, 30u64)
+        let floats = embeddings(seed, count + queries, dim)
+        let rows = rows_of(stored(floats[0..count * dim]), dim)
+        provide { std.tasks.PoolTasks } {
+            let frame = Frame.new(centre_of(rows), is_distance)
+            let records = frame.encode_all(rows)
+            let s = Sketches { frame, records }
+            let sum = 0.0f64
+            for q in 0..queries {
+                let query = floats[(count + q) * dim..(count + q + 1) * dim]
+                let p = frame.prepare(query)
+                for id in 0..count {
+                    let row = floats[id * dim..(id + 1) * dim]
+                    let (dot, far) = (blooddb.math.dot(row, query), 0.0f64)
+                    for i in 0..dim { far = far + (row[i] - query[i]).to_f64() * (row[i] - query[i]).to_f64() }
+                    let want = if is_distance { (-0.5f64 * far).to_f32() } else { dot }
+                    // In units of what the error should be.
+                    let off = (s.estimate(p, id.to_u32()) - want).to_f64() / (s.usual_error().to_f64() * far.sqrt())
+                    sum = sum + off * off
+                }
+            }
+            let usual = (sum / (count * queries).to_f64()).sqrt()
+            assert usual > 0.6 && usual < 1.15
+        }
+    }
+}
+
 test "hits adds up the query's numbers where the sketch has ones" (seed: u64) {
     let random = std.rand.seeded(seed)
     let bits = Vec.filled<u8>(64, 0u8)
@@ -101,12 +137,26 @@ test "estimates of distances rank vectors by their distance" (seed: u64) {
     let records = provide { std.tasks.PoolTasks } { frame.encode_all(rows_of(bytes, dim)) }
     let query = noise(seed + 7, dim)
     let q = frame.prepare(query)
-    let own = blooddb.math.dot(query, query)
     for id in 0u32..100 {
         let gap: Vec<f32> = [floats[id.to_u64() * dim + i] - query[i] for i in 0..dim]
-        let distance = own - 2.0f32 * Sketches { frame, records }.estimate(q, id)
+        let distance = -2.0f32 * Sketches { frame, records }.estimate(q, id)
         let want = blooddb.math.dot(gap, gap)
         assert (distance - want).abs() < want * 0.15f32
+    }
+}
+
+test "distances are estimated as well far away from zero" (seed: u64) {
+    let dim = 256u64
+    let near = noise(seed, 101 * dim)
+    let floats: Vec<f32> = [x + 30000.0f32 for x in near]
+    let bytes = stored(floats[0..100 * dim])
+    let frame = Frame.new(centre_of(rows_of(bytes, dim)), true)
+    let records = provide { std.tasks.PoolTasks } { frame.encode_all(rows_of(bytes, dim)) }
+    let q = frame.prepare(floats[100 * dim..101 * dim])
+    for id in 0u32..100 {
+        let gap: Vec<f32> = [near[id.to_u64() * dim + i] - near[100 * dim + i] for i in 0..dim]
+        let want = blooddb.math.dot(gap, gap)
+        assert (-2.0f32 * Sketches { frame, records }.estimate(q, id) - want).abs() < want * 0.2f32
     }
 }
 
@@ -139,4 +189,29 @@ test "a vector at the centre is estimated exactly" {
     let want = blooddb.math.dot(noise(3, 32), Vec.filled<f32>(32, 0.5f32))
     assert (s.estimate(q, 0) - want).abs() < 0.0001f32
     assert (s.estimate(q, 1) - want).abs() < 0.0001f32
+}
+
+test "raised estimates are hardly ever too low, and least exact ones are raised most" (seed: u64) {
+    let (dim, count) = (100u64, 400u64)
+    let (rows, lengths) = (noise(seed, count * dim), noise(seed + 9, count))
+    for i in 0..count { for k in 0..dim { rows[i * dim + k] = rows[i * dim + k] * (1.1f32 + lengths[i]) } }
+    let bytes = stored(rows)
+    let frame = Frame.new(centre_of(rows_of(bytes, dim)), false)
+    provide { std.tasks.PoolTasks } {
+        let records = frame.encode_all(rows_of(bytes, dim))
+        let s = Sketches { frame, records }
+        let query = noise(seed + 1, dim)
+        let plain = frame.prepare(query)
+        let raised = frame.prepare(query).raised(3.0)
+        let (low, short, long) = (0u64, 0.0f32, 0.0f32)
+        for id in 0..count.to_u32() {
+            let row = rows[id.to_u64() * dim..(id.to_u64() + 1) * dim]
+            let (before, after) = (s.estimate(plain, id), s.estimate(raised, id))
+            if after < blooddb.math.dot(row, query) { low = low + 1 }
+            if lengths[id.to_u64()] < -0.5f32 { short = std.f32.max(short, after - before) }
+            if lengths[id.to_u64()] > 0.5f32 { long = std.f32.max(long, after - before) }
+            assert after > before
+        }
+        assert low <= count / 100 && short * 1.5f32 < long
+    }
 }

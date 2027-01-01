@@ -1,0 +1,112 @@
+/// Helping vectors that searches miss.
+///
+/// A group of vectors far away from all others may have no links from elsewhere, and then the walk through
+/// an upper layer doesn't find it. So once a graph is built, every node of its upper layers is searched
+/// for, in the same way as later on. Where that finds nothing near, the node gets a place in all the
+/// layers above, up to the one that searches look at completely.
+namespace blooddb.graph
+
+/// So many candidates lead its walks.
+priv const ABOVE: u64 = 8
+
+/// The layers above the bottom one, the smallest first, with the rows that their nodes stand for and the
+/// guides of those side by side.
+priv struct Tower { layers: Vec<BuiltLayer>, ids: Vec<Vec<u32>>, guides: Vec<Vec<u8>> }
+
+/// What searches compare.
+priv struct Ground { rows: blooddb.math.Rows, metric: blooddb.math.Metric, guide: Guide }
+
+/// The most nodes of the top layer after some were added.
+priv const TOP_MOST: u64 = 2 * SCANNED
+/// Nodes that one task searches for.
+priv const SEARCHED_PER_TASK: u64 = 128
+/// A search has to find a node that is at most so many times as far away as the nearest one.
+priv const FAR_OFF: f32 = 2.0
+
+/// A search for row `id`.
+priv fn Ground.aim(g: Ground, id: u32) -> Aim {
+    let bytes = g.rows.row(id).to_vec()
+    let plain = Aim { sketched: .None, bytes, metric: g.metric, top: 0.0 }
+    if g.guide is .Sketched(s) {
+        let floats = Vec.filled<f32>(g.rows.dim, 0.0f32)
+        g.rows.read(id, mut floats)
+        return Aim { sketched: .Some(s.frame.prepare(floats)), ..plain }
+    }
+    plain
+}
+
+priv fn Ground.score(g: Ground, a: u32, b: u32) -> f32 {
+    let out = [0.0f32, 0.0f32]
+    blooddb.math.score_each(g.metric, g.rows.row(a), g.rows, [b], mut out)
+    out[0]
+}
+
+/// The best nodes of layer `level` by a search from the top.
+priv fn Tower.search(t: Tower, g: Ground, aim: Aim, mut walker: Walker, level: u64) -> Vec<Hit> {
+    let top = guide_like(g.guide, t.guides[0])
+    walker.scan(t.ids[0].len(), ABOVE, |places: [u32], mut scores: [f32]| -> () { score_by(top, aim, places, mut scores) })
+    for k in 1..level + 1 {
+        let (from, guide) = (walker.starts(t.layers[k - 1].view_of()), guide_like(g.guide, t.guides[k]))
+        walker.walk(t.layers[k].view_of(), from, ABOVE, ALL, |places: [u32], mut scores: [f32]| -> () { score_by(guide, aim, places, mut scores) })
+    }
+    [walker.hit(i) for i in 0..walker.found()]
+}
+
+/// Whether a search for the node in place `place` of layer `level` finds one that's about as near as the
+/// node's nearest neighbour.
+priv fn Tower.finds(t: Tower, g: Ground, mut walker: Walker, place: u32, level: u64) -> bool {
+    let id = t.ids[level][place.to_u64()]
+    let hits = t.search(g, g.aim(id), mut walker, level)
+    if hits.any(|h: Hit| -> bool { h.id == place }) { return true }
+    let near = t.layers[level].view_of().neighbours(place)
+    if near.len() == 0 || hits.len() == 0 { return false }
+    let own = g.score(id, id)
+    let gap = (own - g.score(id, t.ids[level][near[0].to_u64()])).abs()
+    hits.any(|h: Hit| -> bool { g.score(id, t.ids[level][h.id.to_u64()]) >= own - FAR_OFF * gap })
+}
+
+/// The nodes of layer `level` that searches miss.
+priv fn Tower.lost(t: Tower, g: Ground, level: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let is_lost = Vec.filled<bool>(t.ids[level].len(), false)
+    std.tasks.par_for_chunks_mut(mut is_lost.view_of_mut(), SEARCHED_PER_TASK, |task: u64, mut part: [bool]| -> () {
+        let walker = Walker.new()
+        for i in 0..part.len() { part[i] = !t.finds(g, mut walker, (task * SEARCHED_PER_TASK + i).to_u32(), level) }
+    })
+    [i.to_u32() for i in 0..is_lost.len() if is_lost[i]]
+}
+
+/// Gives the node in place `place` of layer `level` a place in all the layers above. There, it's linked to
+/// the best ones that a search finds.
+priv fn Tower.lift(mut t: Tower, g: Ground, mut walker: Walker, place: u32, level: u64) {
+    let (id, below) = (t.ids[level][place.to_u64()], place)
+    let aim = g.aim(id)
+    for step in 0..level {
+        let k = level - 1 - step
+        if t.ids[k].find_index(|x: u32| -> bool { x == id }) is .Some(known) { below = known.to_u32(); continue }
+        if k > 0 {
+            let near = t.search(g, aim, mut walker, k)
+            for i in 0..t.layers[k].degree { t.layers[k].links.push_u32_le(if i < near.len() { near[i].id } else { NO_LINK }) }
+        }
+        t.layers[k].below.push_u32_le(below)
+        t.guides[k].push_bytes(guides_of(g.guide, [id]))
+        below = t.ids[k].len().to_u32()
+        t.ids[k].push(id)
+    }
+}
+
+/// Makes sure that searches find the surroundings of every node of the upper layers.
+pub fn Built.rescue(mut b: Built, rows: blooddb.math.Rows, metric: blooddb.math.Metric, guide: Guide) needs { std.tasks.Tasks } {
+    if b.upper.len() < 2 { return }
+    let ids: Vec<Vec<u32>> = [b.ids_of(level) for level in 0..b.upper.len()]
+    let guides: Vec<Vec<u8>> = [guides_of(guide, some) for some in ids]
+    let t = Tower { layers: std.mem.replace<Vec<BuiltLayer>>(mut b.upper, []), ids, guides }
+    let (g, walker) = (Ground { rows: rows.clone(), metric, guide }, Walker.new())
+    for level in 1..t.layers.len() {
+        for place in t.lost(g, level) {
+            if t.ids[0].len() >= TOP_MOST { break }
+            // Others that were lifted before it may lead to it now.
+            if !t.finds(g, mut walker, place, level) { t.lift(g, mut walker, place, level) }
+        }
+    }
+    b.upper = t.layers
+}

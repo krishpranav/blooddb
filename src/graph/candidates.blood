@@ -153,7 +153,7 @@ priv fn sort_by_shelf(offers: [Offer], shelves: u64) -> Sorted {
 }
 
 /// What finding candidates needs to know.
-priv struct Source { codes: view blooddb.codes.Codes, sides: view Sides, ids: [u32], near: u64 }
+priv struct Source { codes: view blooddb.codes.Codes, rows: blooddb.math.Rows, sides: view Sides, ids: [u32], near: u64 }
 
 /// Offers every member of `places` its `near` best others in the group, and itself to them.
 priv fn offer_within(s: Source, places: [u32], mut g: blooddb.codes.Group, mut out: Vec<Offer>) {
@@ -162,6 +162,12 @@ priv fn offer_within(s: Source, places: [u32], mut g: blooddb.codes.Group, mut o
     g.fill(s.codes, ids)
     let near = std.num.min<u64>(s.near, places.len() - 1)
     let found = blooddb.codes.nearest_within(g, near)
+    let scores: Vec<f32> = []
+    for a in 0..places.len() {
+        if !is_blurred(s.codes, ids[a], found[a * near]) { continue }
+        if scores.len() == 0 { scores = Vec.filled<f32>(ids.len(), 0.0f32) }
+        nearest_exactly(s.codes, s.rows, ids, a, mut scores, mut found[a * near..(a + 1) * near])
+    }
     for a in 0..places.len() {
         let from = s.sides.of(ids[a])
         for item in found[a * near..(a + 1) * near] {
@@ -181,8 +187,38 @@ priv fn offer_within(s: Source, places: [u32], mut g: blooddb.codes.Group, mut o
     }
 }
 
+/// One in so many members of a group is a far candidate for the others, and each of them is offered the
+/// best few of those.
+priv const FAR_SHARE: u64 = 16
+priv const FAR: u64 = 2
+
+/// Offers the members of `places` that are `wanting` their best others among a few members of the group,
+/// whoever those are, and the other way round. In a small cluster all near candidates are in the same
+/// cluster. These lead out of it.
+priv fn offer_far(s: Source, places: [u32], wanting: [bool], mut g: blooddb.codes.Group, mut few: blooddb.codes.Group, mut out: Vec<Offer>) {
+    let own: Vec<u32> = [place for place in places if wanting[place.to_u64()]]
+    if own.len() == 0 || places.len() < 2 * FAR_SHARE { return }
+    let others: Vec<u32> = [places[i * FAR_SHARE] for i in 0..places.len() / FAR_SHARE]
+    g.fill(s.codes, [s.ids[place.to_u64()] for place in own])
+    few.fill(s.codes, [s.ids[place.to_u64()] for place in others])
+    let found = blooddb.codes.nearest_among(g, few, FAR)
+    for a in 0..own.len() {
+        let from = s.sides.of(s.ids[own[a].to_u64()])
+        for item in found[a * FAR..(a + 1) * FAR] {
+            if item == 0 { break }
+            let other = others[blooddb.math.packed_id(item).to_u64()]
+            if other == own[a] { continue }
+            let to = s.sides.of(s.ids[other.to_u64()])
+            let score = blooddb.math.packed_score(item)
+            out.push(Offer { to: own[a], direction: direction(from, to).to_u32(), item: blooddb.math.pack(other, score) })
+            if wanting[other.to_u64()] { out.push(Offer { to: other, direction: direction(to, from).to_u32(), item: blooddb.math.pack(own[a], score) }) }
+        }
+    }
+}
+
 /// The candidates of every place of `s.ids`, `room` at most for each. Not all of them if it has to stop.
-priv fn collect(s: Source, groups: [Vec<u32>], room: u64, stop: Stopper) -> Vec<Shelf> needs { std.tasks.Tasks } {
+/// If some places are `wanting`, only those get candidates, and far ones.
+priv fn collect(s: Source, groups: [Vec<u32>], room: u64, wanting: [bool], stop: Stopper) -> Vec<Shelf> needs { std.tasks.Tasks } {
     let count = s.ids.len()
     let numbers: Vec<u64> = [i for i in 0..(count + SHELF - 1) / SHELF]
     let shelves = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> Shelf {
@@ -192,9 +228,11 @@ priv fn collect(s: Source, groups: [Vec<u32>], room: u64, stop: Stopper) -> Vec<
         if stop.is_set() { break }
         let tasks: Vec<(u64, u64)> = [(round.0 + r.0, round.0 + r.1) for r in ranges(round.1 - round.0, GROUPS_PER_TASK)]
         let found = std.tasks.par_map_dynamic(tasks, 1, |r: (u64, u64)| -> Sorted {
-            let g = blooddb.codes.Group.new(s.codes.stride())
+            let (g, few) = (blooddb.codes.Group.new(s.codes.stride()), blooddb.codes.Group.new(s.codes.stride()))
             let offers: Vec<Offer> = []
-            for i in r.0..r.1 { offer_within(s, groups[i], mut g, mut offers) }
+            for i in r.0..r.1 {
+                if wanting.len() == 0 { offer_within(s, groups[i], mut g, mut offers) } else { offer_far(s, groups[i], wanting, mut g, mut few, mut offers) }
+            }
             sort_by_shelf(offers, numbers.len())
         })
         std.tasks.par_for_chunks_mut(mut shelves.view_of_mut(), 1, |i: u64, mut part: [Shelf]| -> () {

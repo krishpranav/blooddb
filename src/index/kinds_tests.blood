@@ -1,0 +1,110 @@
+namespace blooddb.index
+
+/// How long vectors are: all about the same, up to four times as long as others, a few much longer than
+/// most, or three of them far longer than all others.
+priv enum Lengths { Even, Uneven, Popular, Outliers }
+
+/// Vectors around some centres far from each other. `spread`: how far they are from their centre.
+/// `is_positive`: whether all centres are in the same corner, so that no angle is large.
+priv struct Cloud { dim: u64, groups: u64, spread: f32, lengths: Lengths = .Even, is_positive: bool = false, metric: blooddb.math.Metric, number: blooddb.math.Number = .F32 }
+
+priv fn Cloud.length(c: Cloud, i: u64, mut random: std.rand.Rng) -> f32 {
+    match c.lengths {
+        .Even => 1.0f32,
+        .Uneven => random.range_f32(0.5, 2.0),
+        .Popular => std.f32.exp(random.normal_f32() * 0.7f32),
+        .Outliers => if i < 3 { 50.0f32 } else { 1.0f32 },
+    }
+}
+
+priv fn Cloud.vectors(c: Cloud, seed: u64, count: u64) -> Vec<Vec<f32>> {
+    let random = std.rand.seeded(seed)
+    let centres: Vec<Vec<f32>> = [[random.normal_f32() for _ in 0..c.dim] for _ in 0..c.groups]
+    if c.is_positive { centres = [[x.abs() + 0.5f32 for x in some] for some in centres] }
+    let scale = if c.number == .U8 { 40.0f32 } else { 1.0f32 }
+    [{
+        let g = random.below(c.groups)
+        let length = c.length(i, mut random) * scale
+        [(centres[g][k] + random.normal_f32() * c.spread) * length for k in 0..c.dim]
+    } for i in 0..count]
+}
+
+priv const QUERIES: u64 = 50
+
+/// How many of the ten nearest searches find, in thousandths, with the usual effort.
+priv fn Cloud.recall(c: Cloud, seed: u64, count: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let (all, spec) = (c.vectors(seed, count + QUERIES), spec_of(c.dim, c.metric, c.number))
+    let s = segment_of(all[0..count], spec, c.metric, c.number)?
+    let .Some(v) = s.table(1).vectors(spec) else { return 0 }
+    let parts = link(v.rows, v.metric, Care { links: 16, effort: 100 }, "/graph", blooddb.graph.Stopper.new())? ?? { return 0 }
+    let x = VectorIndex.new(parts, 0, 5, c.metric)?
+    let slots: Vec<u32> = [i for i in 0u32..v.rows.len().to_u32()]
+    let found = 0u64
+    for q in all[count..] {
+        let query = stored(q, c.metric, c.number)
+        found = found + shared(best_ten(v, query, slots), best_found(x.near(v.rows, query, 10, 128)))
+    }
+    x.close()
+    found * 100 / QUERIES
+}
+
+priv fn find_in(clouds: [Cloud], count: u64, least: u64) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    for i in 0..clouds.len() {
+        let found = clouds[i].recall(i, count)?
+        if found < least { let _ = dbg("kind $i: $found") }
+        assert found >= least
+    }
+}
+
+@timeout(ms: 120000)
+test "near vectors are found in every kind of data" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        find_in([
+            Cloud { dim: 24, groups: 30, spread: 0.015, lengths: .Uneven, is_positive: true, metric: .Cosine, number: .U8 },
+            Cloud { dim: 24, groups: 30, spread: 0.6, is_positive: true, metric: .Euclid, number: .U8 },
+            Cloud { dim: 24, groups: 30, spread: 0.6, metric: .Cosine, number: .F16 },
+            Cloud { dim: 100, groups: 50, spread: 0.8, metric: .Dot },
+            Cloud { dim: 100, groups: 50, spread: 0.8, metric: .Cosine },
+            Cloud { dim: 100, groups: 50, spread: 0.8, metric: .Manhattan },
+            Cloud { dim: 100, groups: 1, spread: 1.0, metric: .Euclid },
+            Cloud { dim: 3, groups: 5, spread: 1.0, metric: .Euclid },
+        ], 4000, 996)?
+    }
+}
+
+@timeout(ms: 120000)
+test "near vectors are found where many are almost the same" {
+    // Two vectors of a group are nearer to each other than a step of the rounded numbers in most of these.
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        find_in([
+            Cloud { dim: 100, groups: 50, spread: 0.02, metric: .Cosine },
+            Cloud { dim: 100, groups: 50, spread: 0.002, metric: .Cosine },
+            Cloud { dim: 100, groups: 50, spread: 0.02, lengths: .Uneven, metric: .Dot },
+            Cloud { dim: 100, groups: 3, spread: 0.02, metric: .Euclid },
+            Cloud { dim: 100, groups: 3, spread: 0.0002, metric: .Euclid },
+            Cloud { dim: 24, groups: 3, spread: 0.002, metric: .Euclid },
+            Cloud { dim: 24, groups: 3, spread: 0.002, metric: .Dot },
+        ], 6000, 996)?
+    }
+}
+
+@timeout(ms: 120000)
+test "the best answers are found where some vectors are longer than others" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        find_in([
+            Cloud { dim: 24, groups: 30, spread: 0.6, lengths: .Uneven, metric: .Dot },
+            Cloud { dim: 24, groups: 30, spread: 0.015, lengths: .Uneven, is_positive: true, metric: .Dot },
+            Cloud { dim: 24, groups: 30, spread: 0.015, lengths: .Uneven, is_positive: true, metric: .Dot, number: .U8 },
+            Cloud { dim: 24, groups: 30, spread: 0.6, lengths: .Uneven, is_positive: true, metric: .Dot, number: .U8 },
+            Cloud { dim: 100, groups: 50, spread: 0.8, lengths: .Uneven, metric: .Dot },
+            Cloud { dim: 100, groups: 50, spread: 0.2, lengths: .Uneven, is_positive: true, metric: .Dot },
+            Cloud { dim: 100, groups: 50, spread: 0.015, lengths: .Uneven, is_positive: true, metric: .Dot },
+            Cloud { dim: 64, groups: 50, spread: 0.8, lengths: .Popular, metric: .Dot },
+            Cloud { dim: 64, groups: 1, spread: 1.0, lengths: .Popular, metric: .Dot },
+            Cloud { dim: 100, groups: 50, spread: 0.8, lengths: .Outliers, metric: .Dot },
+        ], 6000, 996)?
+    }
+}

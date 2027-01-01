@@ -1,0 +1,27 @@
+/// Finding vectors that are answers to the same queries.
+namespace blooddb.index
+
+/// One of so many vectors is looked for as a query.
+priv const ASKED: u64 = 8
+/// So many of its best answers are linked.
+priv const ANSWERS: u64 = 32
+priv const ANSWERS_EFFORT: u64 = 128
+/// So many candidates lead the walks of the upper layers. The best answers can be in many groups, and
+/// links between those are missing until these searches are done.
+priv const ANSWERS_ABOVE: u64 = 64
+priv const ASKED_PER_TASK: u64 = 64
+
+/// The best answers to one of every few vectors as a query, [[ANSWERS]] for each.
+fn Ground.answers(g: Ground) -> Vec<u32> needs { std.tasks.Tasks } {
+    let count = g.rows.len() / ASKED
+    let out = std.Vec.filled<u32>(count * ANSWERS, blooddb.graph.NO_LINK)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), ASKED_PER_TASK * ANSWERS, |task: u64, mut part: [u32]| -> () {
+        let walker = blooddb.graph.Walker.new()
+        for i in 0..part.len() / ANSWERS {
+            let id = ((task * ASKED_PER_TASK + i) * g.rows.len() / count).to_u32()
+            let best = best_ids(g.near(mut walker, g.rows.row(id), ANSWERS, ANSWERS_EFFORT, ANSWERS_ABOVE), ANSWERS)
+            for k in 0..best.len() { part[i * ANSWERS + k] = best[k] }
+        }
+    })
+    out
+}

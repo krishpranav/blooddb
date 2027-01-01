@@ -16,7 +16,17 @@ pub struct SketchQuery {
     priv offset: f32,
     priv per_one: f32,
     priv per_hit: f32,
+    /// What the rounding of the query adds to the sum that is multiplied by `scale`, more or less. It's
+    /// almost the same for vectors that are almost the same.
+    pub rounding: f32,
+    /// The distance from the centre to the query.
+    priv length: f32,
+    /// How many times a sketch's `error` is added to its estimate.
+    priv raise: f32 = 0.0,
 }
+
+/// The same query, with every estimate higher by `times` its standard error, or a bit more.
+pub fn SketchQuery.raised(move q: SketchQuery, times: f32) -> SketchQuery { SketchQuery { raise: times * q.length, ..q } }
 
 /// Prepares `query`, which has as many numbers as the vectors.
 pub fn Frame.prepare(f: Frame, query: [f32]) -> SketchQuery requires query.len() == f.dim {
@@ -44,10 +54,12 @@ pub fn Frame.prepare(f: Frame, query: [f32]) -> SketchQuery requires query.len()
     }
     SketchQuery {
         planes,
-        base: blooddb.math.dot(f.centre, query),
+        base: if f.is_distance { -0.5f32 * blooddb.math.dot(turned, turned) } else { blooddb.math.dot(f.centre, query) },
         offset: -(low * f.bits.to_f32() + step * total.to_f32()),
         per_one: 2.0f32 * low,
         per_hit: 2.0f32 * step,
+        rounding: step * (f.bits.to_f32() / 12.0f32).sqrt(),
+        length: blooddb.math.dot(turned, turned).sqrt(),
     }
 }
 
@@ -130,7 +142,7 @@ priv fn Sketches.record(s: Sketches, id: u32) -> [u8] {
 @inline
 priv fn finish(q: SketchQuery, factors: simd<f32, 4>, hits: u32) -> f32 {
     let sum = q.offset + q.per_one * std.simd.f32x4.lane(factors, 2) + q.per_hit * hits.to_f32()
-    q.base + std.simd.f32x4.lane(factors, 0) + std.simd.f32x4.lane(factors, 1) * sum
+    q.base + std.simd.f32x4.lane(factors, 0) + std.simd.f32x4.lane(factors, 1) * sum + std.simd.f32x4.lane(factors, 3) * q.raise
 }
 
 /// Estimates for the query with each of `ids`, written to the front of `out`.

@@ -1,0 +1,81 @@
+/// Links between nodes that should be found together.
+///
+/// For `Dot`, the best answers to a query can be far from each other: the longest vectors of several
+/// groups, for example. Each of them has many nearer vectors around it, so no links lead from one to the
+/// next. But when some of the vectors are looked for as if they were queries, the best answers show which
+/// ones belong together.
+namespace blooddb.graph
+
+/// The guides of the upper layers' nodes, for [[Built.index]].
+pub fn Built.guides(g: Built, guide: Guide) -> Vec<Vec<u8>> { [guides_of(guide, g.ids_of(level)) for level in 0..g.upper.len()] }
+
+/// A graph that isn't in a file yet, ready for searches.
+pub fn Built.index(g: Built, guide: Guide, guides: [Vec<u8>]) -> Index {
+    let upper: Vec<(Layer, Guide)> = Vec.with_capacity<(Layer, Guide)>(g.upper.len())
+    for level in 0..g.upper.len() {
+        let (b, bytes): (view BuiltLayer, view Vec<u8>) = (g.upper[level], guides[level])
+        upper.push((Layer { degree: b.degree, links: b.links, below: b.below }, guide_like(guide, bytes.view_of())))
+    }
+    Index { bottom: Layer { degree: g.bottom.degree, links: g.bottom.links, below: g.bottom.below }, guide, upper }
+}
+
+/// At most this share of a node's links is given to nodes that it should be found together with.
+priv const TOGETHER_SHARE: u64 = 2
+/// A node keeps its link to another one that has at most so many links from others.
+priv const FEW_LINKS_BACK: u32 = 4
+
+/// Links the first node of every set with the others. `sets` has `size` nodes for each, one set after
+/// another, and NO_LINK in place of those that are missing. Nodes that are in many sets together come
+/// first when there isn't room for all.
+pub fn Built.link_together(mut g: Built, sets: [u32], size: u64) requires size > 0 && sets.len() % size == 0 {
+    let pairs: Vec<u64> = []
+    for from in 0..sets.len() / size {
+        let set = sets[from * size..(from + 1) * size]
+        for i in 1..size {
+            if set[i] == NO_LINK { break }
+            for other in [set[0], set[i - 1]] {
+                pairs.push((set[i].to_u64() << 32) | other.to_u64())
+                pairs.push((other.to_u64() << 32) | set[i].to_u64())
+            }
+        }
+    }
+    pairs.sort_u64()
+    let links_back = Vec.filled<u32>(g.bottom.view_of().len(), 0u32)
+    for i in 0..g.bottom.links.len() / 4 {
+        let n = std.bytes.load_u32_le(g.bottom.links, i * 4)
+        if n != NO_LINK { links_back[n.to_u64()] = links_back[n.to_u64()] + 1 }
+    }
+    let at = 0u64
+    while at < pairs.len() {
+        let (from, others): (u64, Vec<u64>) = (pairs[at] >> 32, [])
+        while at < pairs.len() && pairs[at] >> 32 == from {
+            let (pair, count) = (pairs[at], 0u64)
+            while at < pairs.len() && pairs[at] == pair { count = count + 1; at = at + 1 }
+            others.push((count << 32) | (pair & 0xFFFF_FFFF))
+        }
+        others.sort_u64()
+        others.reverse()
+        g.bottom.add_links(from.to_u32(), [(item & 0xFFFF_FFFF).to_u32() for item in others], mut links_back)
+    }
+}
+
+/// Gives node `id` links to the first of `others`, as far as there's room. They take the places of its
+/// last links.
+priv fn BuiltLayer.add_links(mut b: BuiltLayer, id: u32, others: [u32], mut links_back: Vec<u32>) {
+    let (first, room) = (id.to_u64() * b.degree * 4, b.degree / TOGETHER_SHARE)
+    let old = b.view_of().neighbours(id)
+    let new: Vec<u32> = []
+    for n in others { if new.len() < room && !has(old, n) { new.push(n) } }
+    let kept = old.len()
+    let out = old.clone()
+    for n in new {
+        if out.len() < b.degree { out.push(n); continue }
+        // The last of the old links that the other node can do without.
+        while kept > 0 && links_back[old[kept - 1].to_u64()] <= FEW_LINKS_BACK { kept = kept - 1 }
+        if kept == 0 { break }
+        kept = kept - 1
+        links_back[old[kept].to_u64()] = links_back[old[kept].to_u64()] - 1
+        out[kept] = n
+    }
+    for i in 0..out.len() { std.bytes.store_u32_le_slice(mut b.links, first + i * 4, out[i]) }
+}
