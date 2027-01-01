@@ -97,3 +97,17 @@ impl Origin for NewPoints {
         o.points[p].vectors[v].dims.view_of()
     }
 }
+
+/// What the points of a collection can have, as it is at one moment.
+pub struct Schema { pub vectors: Vec<VectorSpec>, pub fields: Vec<blooddb.field.FieldSpec> }
+
+pub fn Schema.vector(s: Schema, name: str) -> Option<u64> {
+    for i in 0..s.vectors.len() { if s.vectors[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// The place of the index of a field.
+pub fn Schema.field(s: Schema, path: blooddb.api.Path) -> Option<u64> {
+    for i in 0..s.fields.len() { if s.fields[i].path == path { return .Some(i) } }
+    .None
+}

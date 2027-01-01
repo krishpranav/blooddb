@@ -93,35 +93,67 @@ priv fn member(src: [u8], at: u64, key: [u8]) -> Option<u64> {
 /// Finds all values that `route` leads to. Clears `found` first.
 pub fn find(src: [u8], route: Route, mut found: Vec<Span>) {
     found.clear()
-    if src.len() > 2 { find_from(src, 0, route.stops, mut found) }
+    find_from(src, 0, route.stops, mut found)
 }
 
 /// Finds all values that `stops` lead to from the value at `at`.
 pub fn find_from(src: [u8], at: u64, stops: [Stop], mut found: Vec<Span>) {
+    let _ = any_at(src, at, stops, |s: Span| -> bool { found.push(s); false })
+}
+
+/// Whether `f` says yes to any value that `stops` lead to from the value at `at`. Asks no more after
+/// the first yes. Without a payload there are no values.
+pub fn any_at(src: [u8], at: u64, stops: [Stop], f: |Span| -> bool) -> bool {
+    if src.len() <= 2 { return false }
     let i = at
     for s in 0..stops.len() {
         match stops[s] {
             .Key(key) => {
-                if src[i] != '{' { return }
-                i = member(src, i, key) ?? { return }
+                if src[i] != '{' { return false }
+                i = member(src, i, key) ?? { return false }
             }
             .Index(n) => {
-                if src[i] != '[' { return }
-                i = item(src, i, n) ?? { return }
+                if src[i] != '[' { return false }
+                i = item(src, i, n) ?? { return false }
             }
             .All => {
-                if src[i] != '[' { return }
+                if src[i] != '[' { return false }
                 i = i + 1
                 while i < src.len() && src[i] != ']' {
-                    find_from(src, i, stops[s + 1..], mut found)
+                    if any_at(src, i, stops[s + 1..], f) { return true }
                     i = value_end(src, i)
                     if i < src.len() && src[i] == ',' { i = i + 1 }
                 }
-                return
+                return false
             }
         }
     }
-    found.push(Span { from: i.to_u32(), to: value_end(src, i).to_u32() })
+    f(Span { from: i.to_u32(), to: value_end(src, i).to_u32() })
+}
+
+/// Like [[any_at]], but asks about the items of lists instead of the lists.
+pub fn any_item_at(src: [u8], at: u64, stops: [Stop], f: |Span| -> bool) -> bool {
+    any_at(src, at, stops, |s: Span| -> bool {
+        if src[s.from.to_u64()] != '[' { return f(s) }
+        let items = Items.of(src, s)
+        let is_found = false
+        loop {
+            let x = items.next(src) ?? { break }
+            if f(x) { is_found = true; break }
+        }
+        is_found
+    })
+}
+
+/// How many values a value counts as: the items of a list, none if it's null.
+pub fn size_of(src: [u8], s: Span) -> u64 {
+    let first = src[s.from.to_u64()]
+    if first == 'n' { return 0 }
+    if first != '[' { return 1 }
+    let n = 0u64
+    let items = Items.of(src, s)
+    while items.next(src) is .Some(_) { n = n + 1 }
+    n
 }
 
 /// The place of item `n` of the list that starts at `at`.

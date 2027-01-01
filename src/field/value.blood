@@ -1,0 +1,80 @@
+/// Reading typed values from the JSON of payloads. Each returns nothing for values of other types.
+namespace blooddb.field
+
+/// Up to here, and down to its opposite, a float is a whole number of 64 bits.
+priv const WHOLE_MOST: f64 = 9223372036854775807.0
+
+@inline
+priv fn is_number(text: [u8]) -> bool { text.len() > 0 && (text[0] == '-' || (text[0] >= '0' && text[0] <= '9')) }
+
+pub fn number_of(text: [u8]) -> Option<f64> {
+    if !is_number(text) { return .None }
+    let at = 0u64
+    blooddb.json.read_number(text, mut at)
+}
+
+/// A whole number that is written as one.
+pub fn exact_whole_of(text: [u8]) -> Option<i64> {
+    if !is_number(text) { return .None }
+    let is_negative = text[0] == '-'
+    let from = if is_negative { 1u64 } else { 0u64 }
+    if text.len() - from > 19 { return .None }
+    let n = 0u64
+    for i in from..text.len() {
+        if text[i] < '0' || text[i] > '9' { return .None }
+        n = n * 10 + (text[i] - '0').to_u64()
+    }
+    let most = 0x7FFF_FFFF_FFFF_FFFFu64
+    if is_negative {
+        if n > most + 1 { return .None }
+        return .Some(if n == most + 1 { i64.MIN } else { 0i64 - n.to_i64() })
+    }
+    if n > most { .None } else { .Some(n.to_i64()) }
+}
+
+/// A whole number, also one that is written as a fraction, like `5.0`.
+pub fn whole_of(text: [u8]) -> Option<i64> {
+    if exact_whole_of(text) is .Some(n) { return .Some(n) }
+    let x = number_of(text)?
+    let n = x.to_i64()
+    if n.to_f64() == x { .Some(n) } else { .None }
+}
+
+/// Text, without its quotes and escapes.
+pub fn text_of(text: [u8]) -> Option<str> {
+    if text.len() < 2 || text[0] != '"' { return .None }
+    blooddb.json.unquote(text[1..text.len() - 1])
+}
+
+/// A date, as microseconds since 1970.
+pub fn date_of(text: [u8]) -> Option<i64> { .Some(blooddb.api.Moment.parse(text_of(text)?)?.micros) }
+
+pub fn uuid_of(text: [u8]) -> Option<std.Uuid> { blooddb.api.parse_uuid(text_of(text)?) }
+
+/// The longitude and latitude of an object that has both.
+pub fn place_of(text: [u8]) -> Option<blooddb.api.GeoPoint> {
+    if text.len() == 0 || text[0] != '{' { return .None }
+    let (lon, lat): (Option<f64>, Option<f64>) = (.None, .None)
+    let _ = blooddb.payload.any_at(text, 0, [blooddb.payload.key_stop("lon")], |s: blooddb.payload.Span| -> bool { lon = number_of(s.of(text)); true })
+    let _ = blooddb.payload.any_at(text, 0, [blooddb.payload.key_stop("lat")], |s: blooddb.payload.Span| -> bool { lat = number_of(s.of(text)); true })
+    .Some(blooddb.api.GeoPoint { lon: lon?, lat: lat? })
+}
+
+/// Whether an index takes the place: only those that exist on earth.
+pub fn is_on_earth(p: blooddb.api.GeoPoint) -> bool { p.lon >= -180.0 && p.lon <= 180.0 && p.lat >= -90.0 && p.lat <= 90.0 }
+
+/// Whether a value counts as none: null or a list without items.
+@inline
+pub fn is_nothing(text: [u8]) -> bool { text[0] == 'n' || (text[0] == '[' && text[1] == ']') }
+
+/// Whether a value is null or a list with a null.
+pub fn has_null(src: [u8], s: blooddb.payload.Span) -> bool {
+    let first = src[s.from.to_u64()]
+    if first == 'n' { return true }
+    if first != '[' { return false }
+    let items = blooddb.payload.Items.of(src, s)
+    loop {
+        let x = items.next(src) ?? { return false }
+        if src[x.from.to_u64()] == 'n' { return true }
+    }
+}

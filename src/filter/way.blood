@@ -1,0 +1,171 @@
+/// What conditions on fields mean, with an index and without.
+namespace blooddb.filter
+
+/// How an index of the field answers the condition. Nothing if it can't.
+pub fn index_way(c: blooddb.api.FieldCondition, spec: blooddb.field.FieldSpec) -> Option<Way> {
+    let typed: Option<Test> = match spec.kind {
+        .Word => word_test(c),
+        .Whole { finds, ranges } => whole_test(c, finds, ranges),
+        .Float => match c.range { .Some(.Float(r)) => .Some(.Floats(FloatRange.of(r))), .Some(.DateTime(r)) => .Some(.Floats(FloatRange.of_dates(r))), .None => .None },
+        .Date => match c.range { .Some(.Float(r)) => .Some(.Dates(WholeRange.of_floats(r))), .Some(.DateTime(r)) => .Some(.Dates(WholeRange.of_dates(r))), .None => .None },
+        .Uuid => uuid_test(c),
+        .Bool => match c.r#match { .Some(.Value(m)) => match m.value { .Bool(flag) => .Some(.Flag(flag)), _ => .None }, _ => .None },
+        .Place => match shape_of(c) { .Some(s) => .Some(.Place(s)), .None => .None },
+        .Text { splitter, has_phrases, .. } => {
+            let (together, text) = text_question(c.r#match) ?? { return null_way(c) }
+            let tokens = if together == .Phrase && !has_phrases { [] } else { query_tokens(splitter, together, text) }
+            return .Some(.Together(TokenTest { together, tokens, field: .Some(spec.number) }))
+        }
+    }
+    match typed { .Some(asked) => .Some(.Typed(asked)), .None => null_way(c) }
+}
+
+/// Every index also knows which points have values and nulls.
+priv fn null_way(c: blooddb.api.FieldCondition) -> Option<Way> {
+    if c.is_empty is .Some(flag) { return .Some(.Empty(flag)) }
+    if c.is_null is .Some(flag) { return .Some(.Null(flag)) }
+    .None
+}
+
+priv fn word_test(c: blooddb.api.FieldCondition) -> Option<Test> {
+    match c.r#match {
+        .Some(.Value(m)) => match m.value { .String(word) => .Some(.Word(json_text(word))), _ => .None },
+        .Some(.Any(m)) => match m.any { .Strings(words) => .Some(.Words { words: json_set(words), is_not: false }), _ => .None },
+        .Some(.Except(m)) => match m.except { .Strings(words) => .Some(.Words { words: json_set(words), is_not: true }), _ => .None },
+        .Some(.Prefix(m)) => .Some(.Beginning(json_start(m.prefix))),
+        .Some(.Substring(m)) => .Some(.Part(m.substring.clone())),
+        _ => .None,
+    }
+}
+
+priv fn json_set(words: [str]) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.with_capacity<str>(words.len())
+    for w in words { let _ = out.insert(std.text.from_utf8_lossy(json_text(w))) }
+    out
+}
+
+priv fn json_start(text: str) -> Vec<u8> {
+    let out = json_text(text)
+    out.truncate(out.len() - 1)
+    out
+}
+
+priv fn whole_test(c: blooddb.api.FieldCondition, finds: bool, ranges: bool) -> Option<Test> {
+    if finds {
+        let found: Option<Test> = match c.r#match {
+            .Some(.Value(m)) => match m.value { .Integer(n) => .Some(.Wholes(WholeRange { low: n, high: n })), _ => .None },
+            .Some(.Any(m)) => match m.any { .Integers(list) => .Some(.WholeSet { numbers: sorted(list), is_not: false }), _ => .None },
+            .Some(.Except(m)) => match m.except { .Integers(list) => .Some(.WholeSet { numbers: sorted(list), is_not: true }), _ => .None },
+            _ => .None,
+        }
+        if found is .Some(_) { return found }
+    }
+    if !ranges { return .None }
+    match c.range {
+        .Some(.Float(r)) => .Some(.Wholes(WholeRange.of_floats(r))),
+        .Some(.DateTime(r)) => .Some(.Wholes(WholeRange.of_dates(r))),
+        .None => .None,
+    }
+}
+
+priv fn sorted(list: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = list.to_vec()
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// An index of UUIDs only answers if all given texts are some.
+priv fn uuid_test(c: blooddb.api.FieldCondition) -> Option<Test> {
+    match c.r#match {
+        .Some(.Value(m)) => match m.value { .String(text) => .Some(.Uuids { ids: uuids_of([text.clone()])?, is_not: false }), _ => .None },
+        .Some(.Any(m)) => match m.any { .Strings(list) => .Some(.Uuids { ids: uuids_of(list)?, is_not: false }), _ => .None },
+        .Some(.Except(m)) => match m.except { .Strings(list) => .Some(.Uuids { ids: uuids_of(list)?, is_not: true }), _ => .None },
+        _ => .None,
+    }
+}
+
+priv fn uuids_of(texts: [str]) -> Option<Vec<std.Uuid>> {
+    let out: Vec<std.Uuid> = []
+    for t in texts { out.push(blooddb.api.parse_uuid(t)?) }
+    out.sort()
+    out.dedup()
+    .Some(out)
+}
+
+priv fn shape_of(c: blooddb.api.FieldCondition) -> Option<Shape> {
+    if c.geo_radius is .Some(r) { return .Some(circle(r)) }
+    if c.geo_bounding_box is .Some(b) { return .Some(box_of(b)) }
+    if c.geo_polygon is .Some(p) { return .Some(polygon(p)) }
+    .None
+}
+
+priv fn circle(r: blooddb.api.GeoRadius) -> Shape { .Circle { lon: r.center.lon, lat: r.center.lat, radius: r.radius } }
+priv fn box_of(b: blooddb.api.GeoBoundingBox) -> Shape { .Box { west: b.top_left.lon, north: b.top_left.lat, east: b.bottom_right.lon, south: b.bottom_right.lat } }
+priv fn polygon(p: blooddb.api.GeoPolygon) -> Shape {
+    let rings: Vec<Vec<blooddb.api.GeoPoint>> = [p.exterior.points.clone()]
+    if p.interiors is .Some(holes) { for hole in holes { rings.push(hole.points.clone()) } }
+    .Polygon(rings)
+}
+
+/// The text of a full-text condition, and how its tokens belong together.
+priv fn text_question(m: Option<blooddb.api.Match>) -> Option<(Together, str)> {
+    match m {
+        .Some(.Text(x)) => .Some((.All, x.text.clone())),
+        .Some(.TextAny(x)) => .Some((.Any, x.text_any.clone())),
+        .Some(.Phrase(x)) => .Some((.Phrase, x.phrase.clone())),
+        _ => .None,
+    }
+}
+
+priv fn query_tokens(splitter: blooddb.text.Tokenizer, together: Together, text: str) -> Vec<str> {
+    let tokens = splitter.tokens(if together == .Phrase { .Phrase } else { .Query }, text)
+    if together != .Phrase { tokens.sort(); tokens.dedup() }
+    tokens
+}
+
+/// What a condition means for payloads without an index. `splitter` is the number of a text index
+/// whose way of splitting counts nevertheless: that is so for objects in lists.
+pub fn plain_way(c: blooddb.api.FieldCondition, splitter: Option<(u32, blooddb.text.Tokenizer)>) -> Way {
+    if text_question(c.r#match) is .Some(question) {
+        let (together, text) = question
+        if splitter is .Some(own) { return .Any([.Tokens(TokenTest { together, tokens: query_tokens(own.1, together, text), field: .Some(own.0) })]) }
+    }
+    if c.values_count is .Some(count) { return .Count(count.clone()) }
+    if c.is_empty is .Some(flag) { return .AnyEmpty(flag) }
+    if c.is_null is .Some(flag) { return .AnyNull(flag) }
+    let tests: Vec<Test> = []
+    if c.r#match is .Some(m) { tests.push(match_test(m)) }
+    match c.range {
+        .Some(.Float(r)) => tests.push(.Floats(FloatRange.of(r))),
+        .Some(.DateTime(r)) => tests.push(.Dates(WholeRange.of_dates(r))),
+        .None => (),
+    }
+    if c.geo_radius is .Some(r) { tests.push(.Place(circle(r))) }
+    if c.geo_bounding_box is .Some(b) { tests.push(.Place(box_of(b))) }
+    if c.geo_polygon is .Some(p) { tests.push(.Place(polygon(p))) }
+    .Any(tests)
+}
+
+priv fn match_test(m: blooddb.api.Match) -> Test {
+    match m {
+        .Value(x) => match x.value {
+            .String(word) => .Word(json_text(word)),
+            .Integer(n) => .Wholes(WholeRange { low: n, high: n }),
+            .Bool(flag) => .Flag(flag),
+        },
+        .Any(x) => match x.any {
+            .Strings(words) => .Words { words: json_set(words), is_not: false },
+            .Integers(list) => .WholeSet { numbers: sorted(list), is_not: false },
+        },
+        .Except(x) => match x.except {
+            .Strings(words) => .Words { words: json_set(words), is_not: true },
+            .Integers(list) => .WholeSet { numbers: sorted(list), is_not: true },
+        },
+        .Prefix(x) => .Beginning(json_start(x.prefix)),
+        .Substring(x) => .Part(x.substring.clone()),
+        .Text(x) => .Tokens(TokenTest { together: .All, tokens: query_tokens(blooddb.text.Tokenizer.plain(), .All, x.text), field: .None }),
+        .TextAny(x) => .Tokens(TokenTest { together: .Any, tokens: query_tokens(blooddb.text.Tokenizer.plain(), .Any, x.text_any), field: .None }),
+        .Phrase(x) => .Tokens(TokenTest { together: .Phrase, tokens: query_tokens(blooddb.text.Tokenizer.plain(), .Phrase, x.phrase), field: .None }),
+    }
+}

@@ -1,0 +1,273 @@
+namespace blooddb.filter
+
+/// Whether a point with this id and payload passes the filter. `fields` are paths and what kind of
+/// index they have.
+priv fn point_passes(id: str, payload: str, fields: [(str, str)], filter: str) -> bool needs { std.sys.Fs, blooddb.disk.Pages } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
+    let specs: Vec<blooddb.field.FieldSpec> = []
+    for i in 0..fields.len() {
+        let schema = blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str(fields[i].1))?
+        specs.push(blooddb.field.FieldSpec.new(blooddb.api.Path.parse(fields[i].0) ?? { fail blooddb.json.bad_value("path") }, i.to_u32(), schema))
+    }
+    let schema = blooddb.segment.Schema { vectors: [], fields: specs }
+    let blooddb.api.Payload { text } = blooddb.json.parse<blooddb.api.Payload>(std.bytes.of_str(payload))?
+    let point = blooddb.segment.NewPoint { id: blooddb.api.PointId.parse(id) ?? { fail blooddb.json.bad_value("id") }, payload: text, vectors: [] }
+    let segment = blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new([point], 1), schema.vectors)?
+    let table = segment.table(1)
+    let rule = Rule.of(blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str(filter))?, schema)
+    Matcher.new(rule, table, schema).has(0)
+}
+
+priv fn passes(payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Pages } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
+    point_passes("0", payload, [], "{\"must\":[$condition]}")?
+}
+
+/// The same with an index.
+priv fn passes_with(kind: str, payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Pages } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
+    point_passes("0", payload, [("a", kind.clone())], "{\"must\":[$condition]}")?
+}
+
+priv const SHOP: str = r#"{"location":{"lon":13.404954,"lat":52.520008},"price":499.90,"amount":10,"rating":[3,7,9,9],"color":"red","has_delivery":true,"shipped_at":"2020-02-15T00:00:00Z","parts":[],"packaging":null,"not_null":[true],"null_array":[null,1]}"#
+priv const RED: str = r#"{"key":"color","match":{"value":"red"}}"#
+priv const BLUE: str = r#"{"key":"color","match":{"value":"blue"}}"#
+priv const BERLIN: str = r#"{"key":"location","geo_bounding_box":{"top_left":{"lon":13.08835,"lat":52.67551},"bottom_right":{"lon":13.76116,"lat":52.33826}}}"#
+priv const MOSCOW: str = r#"{"key":"location","geo_bounding_box":{"top_left":{"lon":37.0366,"lat":56.1859},"bottom_right":{"lon":38.2532,"lat":55.317}}}"#
+
+test "Qdrant's filter cases" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        for pair in [
+            (r#"{"is_empty":{"key":"price"}}"#, false), (r#"{"is_empty":{"key":"something_new"}}"#, true),
+            (r#"{"is_empty":{"key":"parts"}}"#, true), (r#"{"is_empty":{"key":"not_null"}}"#, false),
+            (r#"{"is_null":{"key":"amount"}}"#, false), (r#"{"is_null":{"key":"parts"}}"#, false),
+            (r#"{"is_null":{"key":"something_else"}}"#, false), (r#"{"is_null":{"key":"packaging"}}"#, true),
+            (r#"{"is_null":{"key":"not_null"}}"#, false), (r#"{"is_null":{"key":"null_array"}}"#, true),
+            (r#"{"key":"rating","values_count":{"gte":10}}"#, false), (r#"{"key":"rating","values_count":{"lt":5}}"#, true),
+            (r#"{"key":"rating","range":{"lte":5.0}}"#, true), (r#"{"key":"has_delivery","match":{"value":true}}"#, true),
+            (r#"{"key":"shipped_at","range":{"gte":"2020-02-01T00:00:00Z","lt":"2020-03-01T00:00:00Z"}}"#, true),
+            (r#"{"key":"shipped_at","range":{"gte":"2020-03-01T00:00:00Z","lt":"2020-04-01T00:00:00Z"}}"#, false),
+            (RED, true), (BLUE, false), (BERLIN, true), (MOSCOW, false),
+        ] { assert passes(SHOP, pair.0)? == pair.1 }
+        for pair in [
+            ("{\"must_not\":[$BLUE]}", true), ("{\"must_not\":[$RED]}", false),
+            ("{\"should\":[$RED,$BLUE],\"must\":[$BERLIN]}", true), ("{\"should\":[$RED,$BLUE],\"must\":[$MOSCOW]}", false),
+            ("{\"should\":[{\"must\":[$RED,$MOSCOW]},{\"must\":[$BLUE,$BERLIN]}]}", false),
+            ("{\"should\":[{\"must\":[$BLUE,$MOSCOW]},{\"must\":[$RED,$BERLIN]}]}", true),
+            ("{\"min_should\":{\"conditions\":[$BLUE,$MOSCOW],\"min_count\":1}}", false),
+            ("{\"min_should\":{\"conditions\":[$RED,$BERLIN,$MOSCOW],\"min_count\":2}}", true),
+            ("{\"min_should\":{\"conditions\":[$RED,$BERLIN,$MOSCOW],\"min_count\":3}}", false),
+            ("{\"min_should\":{\"conditions\":[{\"must\":[$BLUE,$MOSCOW]},{\"must\":[$RED,$BERLIN]}],\"min_count\":1}}", true),
+            ("{\"should\":[]}", true), ("{}", true), ("{\"must\":[{\"should\":[]}]}", true),
+        ] { assert point_passes("0", SHOP, [], pair.0)? == pair.1 }
+        let ids = r#"{"has_id":[3,1,2,2]}"#
+        assert point_passes("2", "{}", [], "{\"must\":[$ids]}")? && !point_passes("2", "{}", [], "{\"must_not\":[$ids]}")?
+        assert point_passes("10", "{}", [], "{\"must_not\":[$ids]}")? && !point_passes("10", "{}", [], "{\"must\":[$ids]}")?
+    }
+}
+
+test "a missing field has no values" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        for payload in ["{}", r#"{"b":1}"#] {
+            assert passes(payload, r#"{"key":"tags","values_count":{"lt":1}}"#)? && passes(payload, r#"{"key":"tags","values_count":{"gte":0}}"#)?
+            assert passes(payload, r#"{"key":"tags","values_count":{"lte":0}}"#)? && !passes(payload, r#"{"key":"tags","values_count":{"gte":1}}"#)?
+            assert passes(payload, r#"{"key":"tags","is_empty":true}"#)? && !passes(payload, r#"{"key":"tags","is_empty":false}"#)?
+            assert !passes(payload, r#"{"key":"tags","is_null":true}"#)? && passes(payload, r#"{"key":"tags","is_null":false}"#)?
+            assert !passes(payload, r#"{"key":"tags","match":{"except":["x"]}}"#)? && !passes(payload, r#"{"key":"tags"}"#)?
+        }
+    }
+}
+
+test "what counts as empty and as null" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        for row in [
+            ("[]", true, false), ("[null]", false, true), ("[true]", false, false), ("[true,null]", false, true), ("{}", false, false),
+            ("\"x\"", false, false), ("1", false, false), ("true", false, false), ("null", true, true), ("[[]]", false, false),
+        ] {
+            let (value, is_empty, is_null) = row
+            let payload = "{\"a\":$value}"
+            assert passes(payload, r#"{"key":"a","is_empty":true}"#)? == is_empty && passes(payload, r#"{"key":"a","is_empty":false}"#)? == !is_empty
+            assert passes(payload, r#"{"key":"a","is_null":true}"#)? == is_null && passes(payload, r#"{"key":"a","is_null":false}"#)? == !is_null
+            for kind in [r#""integer""#, r#""text""#] {
+                assert passes_with(kind, payload, r#"{"is_empty":{"key":"a"}}"#)? == is_empty && passes_with(kind, payload, r#"{"is_null":{"key":"a"}}"#)? == is_null
+            }
+        }
+        // Without an index any value may decide, with one all values together do.
+        let mixed = r#"{"b":[{"a":1},{"a":null}]}"#
+        assert point_passes("0", mixed, [], r#"{"must":[{"key":"b[].a","is_empty":true}]}"#)?
+        assert !point_passes("0", mixed, [("b[].a", r#""integer""#)], r#"{"must":[{"key":"b[].a","is_empty":true}]}"#)?
+    }
+}
+
+test "values are compared by type" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let (five, half) = (r#"{"a":5}"#, r#"{"a":5.0}"#)
+        let is_five = r#"{"key":"a","match":{"value":5}}"#
+        assert passes(five, is_five)? && !passes(half, is_five)?
+        assert passes_with(r#""integer""#, five, is_five)? && passes_with(r#""integer""#, half, is_five)?
+        assert !passes(r#"{"a":"5"}"#, is_five)? && !passes(r#"{"a":true}"#, is_five)? && passes(r#"{"a":[1,5]}"#, is_five)? && !passes(r#"{"a":[[5]]}"#, is_five)?
+        let any = r#"{"key":"a","match":{"any":["x","y\n"]}}"#
+        assert passes(r#"{"a":"y\u000a"}"#, any)? && passes(r#"{"a":["q","x"]}"#, any)? && !passes(r#"{"a":"y"}"#, any)? && !passes(five, any)?
+        let except = r#"{"key":"a","match":{"except":["x","y"]}}"#
+        assert !passes(r#"{"a":"x"}"#, except)? && passes(r#"{"a":"z"}"#, except)? && passes(r#"{"a":["x","z"]}"#, except)? && passes(five, except)?
+        assert passes(r#"{"a":true}"#, except)? && passes(r#"{"a":{}}"#, except)? && !passes(r#"{"a":null}"#, except)? && !passes(r#"{"a":[]}"#, except)?
+        assert !passes_with(r#""keyword""#, five, except)? && passes_with(r#""keyword""#, r#"{"a":"z"}"#, except)? && !passes_with(r#""keyword""#, r#"{"a":"x"}"#, except)?
+        let not_five = r#"{"key":"a","match":{"except":[5,6]}}"#
+        assert !passes(five, not_five)? && passes(half, not_five)? && passes(r#"{"a":7}"#, not_five)? && passes(r#"{"a":"5"}"#, not_five)?
+        assert !passes_with(r#""integer""#, half, not_five)? && !passes_with(r#""integer""#, r#"{"a":"5"}"#, not_five)?
+        assert passes(r#"{"a":"blue sky"}"#, r#"{"key":"a","match":{"prefix":"blue"}}"#)? && !passes(r#"{"a":"sky blue"}"#, r#"{"key":"a","match":{"prefix":"blue"}}"#)?
+        assert passes(r#"{"a":"a\\b"}"#, r#"{"key":"a","match":{"prefix":"a\\"}}"#)? && !passes(r#"{"a":"a\nb"}"#, r#"{"key":"a","match":{"prefix":"a\\"}}"#)?
+        assert passes(r#"{"a":"sky \"blue\""}"#, r#"{"key":"a","match":{"substring":"y \"b"}}"#)? && !passes(r#"{"a":"a\nb"}"#, r#"{"key":"a","match":{"substring":"nb"}}"#)?
+    }
+}
+
+test "an index only answers what it can" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        // The number index doesn't know texts, so the payload is asked.
+        assert passes_with(r#""integer""#, r#"{"a":"x"}"#, r#"{"key":"a","match":{"value":"x"}}"#)?
+        // It answers the range, and then the rest of the condition doesn't count.
+        assert passes_with(r#""integer""#, r#"{"a":3}"#, r#"{"key":"a","range":{"gte":3},"values_count":{"gte":7}}"#)?
+        assert passes(r#"{"a":[3,"x"]}"#, r#"{"key":"a","range":{"gte":9},"match":{"value":"x"}}"#)?
+        assert !passes_with(r#""integer""#, r#"{"a":[3,"x"]}"#, r#"{"key":"a","range":{"gte":9},"match":{"value":"x"}}"#)?
+        let no_ranges = r#"{"type":"integer","lookup":true,"range":false}"#
+        assert !passes_with(no_ranges, r#"{"a":5.0}"#, r#"{"key":"a","match":{"value":6}}"#)? && passes_with(no_ranges, r#"{"a":5.0}"#, r#"{"key":"a","range":{"gt":4}}"#)?
+        let no_lookup = r#"{"type":"integer","lookup":false,"range":true}"#
+        assert !passes_with(no_lookup, r#"{"a":5.0}"#, r#"{"key":"a","match":{"value":5}}"#)? && passes_with(no_lookup, r#"{"a":5.0}"#, r#"{"key":"a","range":{"gt":4}}"#)?
+        let (id, wanted) = (r#"{"a":"550E8400-e29b-41d4-a716-446655440000"}"#, r#"{"key":"a","match":{"value":"550e8400e29b41d4a716446655440000"}}"#)
+        assert !passes(id, wanted)? && passes_with(r#""uuid""#, id, wanted)?
+        assert passes_with(r#""uuid""#, r#"{"a":"x"}"#, r#"{"key":"a","match":{"value":"x"}}"#)?
+    }
+}
+
+test "ranges" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        for row in [
+            (r#"{"gt":4.5,"lt":5.5}"#, true, true), (r#"{"gt":5}"#, false, true), (r#"{"gte":5,"lte":5}"#, true, false), (r#"{"gte":5.1}"#, false, true),
+            (r#"{"gt":5,"gte":1}"#, false, true), (r#"{"lt":5}"#, false, false), (r#"{"lte":5.4}"#, true, false), (r#"{}"#, true, true),
+            (r#"{"gt":1e300}"#, false, false), (r#"{"lt":-1e300}"#, false, false), (r#"{"lt":1e300}"#, true, true), (r#"{"gte":6,"lte":5}"#, false, false),
+        ] {
+            let (range, has_5, has_54) = row
+            let condition = "{\"key\":\"a\",\"range\":$range}"
+            assert passes(r#"{"a":5}"#, condition)? == has_5 && passes(r#"{"a":5.45}"#, condition)? == has_54
+            assert passes_with(r#""float""#, r#"{"a":5}"#, condition)? == has_5 && passes_with(r#""float""#, r#"{"a":5.45}"#, condition)? == has_54
+            assert passes_with(r#""integer""#, r#"{"a":5}"#, condition)? == has_5 && !passes_with(r#""integer""#, r#"{"a":5.45}"#, condition)?
+        }
+        let day = r#"{"key":"a","range":{"gt":"2020-01-01","lte":"2020-01-02T00:00:00+01:00"}}"#
+        for kind in ["", r#""datetime""#] {
+            for pair in [("2020-01-01T00:00:00Z", false), ("2020-01-01T00:00:00.000001Z", true), ("2020-01-01T23:00:00", true), ("2020-01-01 23:00:01", false), ("x", false)] {
+                let payload = "{\"a\":\"${pair.0}\"}"
+                assert (if kind == "" { passes(payload, day)? } else { passes_with(kind, payload, day)? }) == pair.1
+            }
+        }
+    }
+}
+
+test "words in texts" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let text = r#"{"a":["The quick brown fox","jumps \"over\""]}"#
+        for row in [
+            (r#"{"text":"QUICK the"}"#, true, true), (r#"{"text":"quick jumps"}"#, false, true), (r#"{"text":"quick cat"}"#, false, false), (r#"{"text":""}"#, false, false),
+            (r#"{"text_any":"cat fox"}"#, true, true), (r#"{"text_any":"cat"}"#, false, false), (r#"{"phrase":"quick brown"}"#, true, true), (r#"{"phrase":"brown quick"}"#, false, false),
+            (r#"{"phrase":"fox jumps"}"#, false, false), (r#"{"phrase":"jumps over"}"#, true, true), (r#"{"phrase":""}"#, false, false), (r#"{"phrase":"the the quick"}"#, false, false),
+        ] {
+            let (question, plain, indexed) = row
+            let condition = "{\"key\":\"a\",\"match\":$question}"
+            assert passes(text, condition)? == plain && passes_with(r#"{"type":"text","phrase_matching":true}"#, text, condition)? == indexed
+        }
+        assert !passes_with(r#""text""#, text, r#"{"key":"a","match":{"phrase":"quick brown"}}"#)?
+        assert passes(r#"{"a":"x x y"}"#, r#"{"key":"a","match":{"phrase":"x y"}}"#)? && passes(r#"{"a":"x x x y"}"#, r#"{"key":"a","match":{"phrase":"x x y"}}"#)?
+        let code = r#"{"type":"text","tokenizer":"code","phrase_matching":true}"#
+        assert passes_with(code, r#"{"a":"getUserName now"}"#, r#"{"key":"a","match":{"phrase":"name now"}}"#)? && !passes_with(code, r#"{"a":"getUserName now"}"#, r#"{"key":"a","match":{"phrase":"now getusername"}}"#)?
+        assert passes_with(code, r#"{"a":"getUserName now"}"#, r#"{"key":"a","match":{"text":"getusername"}}"#)?
+    }
+}
+
+test "conditions on the objects of a list" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let dogs = r#"{"diet":[{"food":"leaves","likes":false},{"food":"meat","likes":true,"n":[1,2]}],"other":{"in":[{"food":"meat"}]}}"#
+        for row in [
+            (r#"{"must":[{"key":"food","match":{"value":"meat"}},{"key":"likes","match":{"value":true}}]}"#, true),
+            (r#"{"must":[{"key":"food","match":{"value":"leaves"}},{"key":"likes","match":{"value":true}}]}"#, false),
+            (r#"{"must_not":[{"key":"likes","match":{"value":true}}]}"#, true), (r#"{"must":[{"is_empty":{"key":"n"}}]}"#, true),
+            (r#"{"must":[{"key":"n","values_count":{"gte":2}}]}"#, true), (r#"{"must":[{"key":"n","values_count":{"gte":3}}]}"#, false),
+            (r#"{}"#, true), (r#"{"should":[]}"#, false), (r#"{"must":[{"has_id":[0]}]}"#, false), (r#"{"must_not":[{"has_id":[0]}]}"#, true),
+            (r#"{"must":[{"slice":{"total":1,"index":0}}]}"#, false),
+        ] {
+            let (inner, wanted) = row
+            for key in ["diet", "diet[]"] { assert passes(dogs, "{\"nested\":{\"key\":\"$key\",\"filter\":$inner}}")? == wanted }
+        }
+        let meat = r#"{"must":[{"key":"food","match":{"value":"meat"}}]}"#
+        assert passes(dogs, "{\"nested\":{\"key\":\"other.in\",\"filter\":$meat}}")? && !passes(dogs, "{\"nested\":{\"key\":\"other\",\"filter\":$meat}}")?
+        assert !passes(dogs, "{\"nested\":{\"key\":\"none\",\"filter\":{}}}")? && !passes(r#"{"diet":["meat",1,[{"food":"meat"}]]}"#, "{\"nested\":{\"key\":\"diet\",\"filter\":{}}}")?
+        let deep = r#"{"a":[{"b":[{"c":1}]},{"b":[{"c":2}],"d":5}]}"#
+        assert passes(deep, r#"{"nested":{"key":"a","filter":{"must":[{"nested":{"key":"b","filter":{"must":[{"key":"c","match":{"value":2}}]}}},{"key":"d","match":{"value":5}}]}}}"#)?
+        assert !passes(deep, r#"{"nested":{"key":"a","filter":{"must":[{"nested":{"key":"b","filter":{"must":[{"key":"c","match":{"value":1}}]}}},{"key":"d","match":{"value":5}}]}}}"#)?
+    }
+}
+
+test "words in lists of objects are split like their index does" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let fields = [("items[].title", r#"{"type":"text","tokenizer":"prefix","min_token_len":2}"#)]
+        for row in [("goodness only", true), ("cheap hardware", false), ("a good thing", true)] {
+            let payload = "{\"items\":[{\"title\":\"${row.0}\"}]}"
+            assert point_passes("0", payload, fields, r#"{"must":[{"nested":{"key":"items","filter":{"must":[{"key":"title","match":{"text_any":"good"}}]}}}]}"#)? == row.1
+        }
+        // The words of a phrase are found even though the index alone couldn't tell.
+        let words = [("items[].title", r#""text""#)]
+        assert point_passes("0", r#"{"items":[{"title":"cheap hard ware"}]}"#, words, r#"{"must":[{"nested":{"key":"items","filter":{"must":[{"key":"title","match":{"phrase":"hard ware"}}]}}}]}"#)?
+    }
+}
+
+test "indexes with an entry for each object of a list" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let fields = [("items[].n", r#"{"type":"integer","nested":"items"}"#), ("items[].w", r#"{"type":"keyword","nested":"items"}"#)]
+        let payload = r#"{"items":[{"n":1.0,"w":"a"},{"n":[2,3]},{"w":"b"}]}"#
+        for row in [
+            (r#"{"must":[{"key":"items[].n","match":{"value":1}}]}"#, true), (r#"{"must":[{"key":"items[].n","match":{"except":[1]}}]}"#, true),
+            (r#"{"must":[{"is_empty":{"key":"items[].n"}}]}"#, true), (r#"{"must":[{"key":"items[].w","match":{"except":["a","b"]}}]}"#, false),
+            (r#"{"must":[{"nested":{"key":"items","filter":{"must":[{"key":"n","match":{"value":1}},{"key":"w","match":{"value":"a"}}]}}}]}"#, true),
+            (r#"{"must":[{"nested":{"key":"items","filter":{"must":[{"key":"n","match":{"value":2}},{"key":"w","match":{"value":"a"}}]}}}]}"#, false),
+            // One of the conditions has no such index, so the payload decides, where 1.0 isn't 1.
+            (r#"{"must":[{"nested":{"key":"items","filter":{"must":[{"key":"n","match":{"value":1}}],"must_not":[{"key":"q","match":{"value":1}}]}}}]}"#, false),
+        ] { assert point_passes("0", payload, fields, row.0)? == row.1 }
+        assert !point_passes("0", "{\"items\":[]}", fields, r#"{"must":[{"is_empty":{"key":"items[].n"}}]}"#)?
+    }
+}
+
+test "slices split all ids without overlap" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+        let ids: Vec<str> = []
+        for i in 0u64..60 {
+            ids.push("$i")
+            ids.push(blooddb.api.PointId { is_uuid: true, high: i * 0x0123456789abcdefu64, low: i * 0x76543210u64 }.text())
+        }
+        let sizes = [0u64; 5]
+        for id in ids {
+            let n = 0u64
+            for index in 0u64..5 {
+                let slice = "{\"slice\":{\"total\":5,\"index\":$index}}"
+                if point_passes(id, "{}", [], "{\"must\":[$slice]}")? { n = n + 1; sizes[index] = sizes[index] + 1; assert !point_passes(id, "{}", [], "{\"must_not\":[$slice]}")? }
+            }
+            assert n == 1
+        }
+        for size in sizes { assert size > 0 }
+    }
+}
+
+priv fn place(lon: f64, lat: f64) -> blooddb.api.GeoPoint { blooddb.api.GeoPoint { lon, lat } }
+
+test "shapes on the map" {
+    let (berlin, moscow) = (place(13.413637435864272, 52.52197645), place(37.62137960067377, 55.7536283))
+    assert Shape.Circle { lon: 13.413637, lat: 52.521976, radius: 2000.0 }.has(berlin) && !Shape.Circle { lon: 20.423637, lat: 52.511, radius: 2000.0 }.has(berlin)
+    let apart = distance(berlin, moscow)
+    assert apart > 1600000.0 && apart < 1620000.0 && distance(berlin, berlin) == 0.0
+    let over_the_edge = Shape.Box { west: 170.0, north: 10.0, east: 0.0 - 170.0, south: 0.0 - 10.0 }
+    assert over_the_edge.has(place(175.0, 0.0)) && over_the_edge.has(place(0.0 - 175.0, 0.0)) && !over_the_edge.has(place(0.0, 0.0)) && !over_the_edge.has(place(170.0, 0.0))
+    let square = [place(0.0, 0.0), place(10.0, 0.0), place(10.0, 10.0), place(0.0, 10.0), place(0.0, 0.0)]
+    let hole = [place(4.0, 4.0), place(6.0, 4.0), place(6.0, 6.0), place(4.0, 6.0), place(4.0, 4.0)]
+    let polygon = Shape.Polygon([square.to_vec(), hole.to_vec()])
+    for row in [
+        (place(1.0, 1.0), true), (place(5.0, 5.0), false), (place(11.0, 5.0), false), (place(5.0, 11.0), false), (place(0.0, 5.0), false),
+        (place(10.0, 10.0), false), (place(4.0, 5.0), false), (place(6.0, 6.0), false), (place(9.0, 4.0), true), (place(0.0 - 1.0, 0.0), false), (place(3.9999999999999996, 5.0), true),
+    ] { assert polygon.has(row.0) == row.1 }
+    // On the line between two far places: rounding alone would put it on either side.
+    assert turn_of(place(0.5, 0.5), place(12.0, 12.0), place(24.0, 24.0)) == 0.0
+    assert turn_of(place(0.50000000000000011, 0.5), place(12.0, 12.0), place(24.0, 24.0)) < 0.0 && turn_of(place(0.5, 0.50000000000000011), place(12.0, 12.0), place(24.0, 24.0)) > 0.0
+}

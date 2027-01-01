@@ -1,0 +1,118 @@
+/// What a condition asks of a single value.
+namespace blooddb.filter
+
+/// How the tokens of a query have to be in a text.
+@derive(Copy, Eq, Show)
+pub enum Together { All, Any, Phrase }
+
+/// A question about tokens. `field` is the number of the index whose way of splitting counts,
+/// nothing for the usual one.
+pub struct TokenTest { pub together: Together, pub tokens: Vec<str>, pub field: Option<u32> }
+
+/// Texts are compared as they are written in payloads: with their quotes and escapes.
+pub enum Test {
+    Word(Vec<u8>),
+    /// One of the words, or none of them if `is_not`.
+    Words { words: std.Set<str>, is_not: bool },
+    /// The start of a text, with the first quote only.
+    Beginning(Vec<u8>),
+    /// A piece of a text, without quotes and escapes.
+    Part(str),
+    Wholes(WholeRange),
+    /// One of the sorted numbers, or none of them if `is_not`.
+    WholeSet { numbers: Vec<i64>, is_not: bool },
+    Floats(FloatRange),
+    Dates(WholeRange),
+    /// One of the sorted ids, or none of them if `is_not`.
+    Uuids { ids: Vec<std.Uuid>, is_not: bool },
+    Flag(bool),
+    Place(Shape),
+    Tokens(TokenTest),
+}
+
+/// Text as payloads have it.
+pub fn json_text(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    std.json.push_str(mut out, text)
+    out.into_vec()
+}
+
+/// Whether a value that isn't a list passes. An index only knows values of its type, and is more
+/// generous with some: that is what `is_indexed` is for.
+pub fn Test.holds(t: Test, text: [u8], is_indexed: bool) -> bool {
+    match t {
+        .Word(word) => text == word,
+        .Words { words, is_not } => {
+            if text[0] != '"' { return is_not && !is_indexed && text[0] != 'n' }
+            words.contains_bytes(text) != is_not
+        }
+        .Beginning(start) => text.len() > start.len() && text[0..start.len()] == start,
+        .Part(part) => has_part(text, part),
+        .Wholes(range) => match (if is_indexed { blooddb.field.whole_of(text) } else { blooddb.field.exact_whole_of(text) }) { .Some(n) => range.has(n), .None => false },
+        .WholeSet { numbers, is_not } => match (if is_indexed { blooddb.field.whole_of(text) } else { blooddb.field.exact_whole_of(text) }) {
+            .Some(n) => is_among(numbers, n) != is_not,
+            .None => is_not && !is_indexed && text[0] != 'n',
+        },
+        .Floats(range) => match blooddb.field.number_of(text) { .Some(x) => range.has(x), .None => false },
+        .Dates(range) => match blooddb.field.date_of(text) { .Some(n) => range.has(n), .None => false },
+        .Uuids { ids, is_not } => match blooddb.field.uuid_of(text) { .Some(id) => is_among(ids, id) != is_not, .None => false },
+        .Flag(flag) => text[0] == (if flag { 't' } else { 'f' }),
+        .Place(shape) => match blooddb.field.place_of(text) { .Some(p) => (!is_indexed || blooddb.field.is_on_earth(p)) && shape.has(p), .None => false },
+        .Tokens(_) => false,
+    }
+}
+
+/// Whether the text has `part` in it. Text without escapes needn't be copied.
+priv fn has_part(text: [u8], part: str) -> bool {
+    if text[0] != '"' { return false }
+    let inner = text[1..text.len() - 1]
+    let wanted: [u8] = part
+    if std.bytes.find_byte_opt(inner, '\\') is .None { return has_bytes(inner, wanted) }
+    let plain = blooddb.json.unquote(inner) ?? { return false }
+    has_bytes(plain, wanted)
+}
+
+priv fn has_bytes(text: [u8], part: [u8]) -> bool { part.len() == 0 || std.bytes.find(text, 0, text.len(), part) < text.len() }
+
+/// Whether `x` is one of the sorted `items`.
+pub fn is_among<T: std.Ord>(items: Vec<T>, x: T) -> bool { (try items.binary_search(x)) is .Ok(_) }
+
+@inline
+priv fn are_same(a: [u8], b: [u8]) -> bool { a == b }
+
+/// Looks for the tokens of a question while those of a text pass by.
+pub struct Hunt {
+    /// For [[Together.Phrase]]: whether the last tokens are the first so many of the phrase.
+    /// Otherwise: whether the token was there.
+    marks: Vec<bool>,
+    missing: u64,
+    pub is_found: bool,
+}
+
+pub fn Hunt.new(asked: TokenTest) -> Hunt {
+    Hunt { marks: std.Vec.filled(asked.tokens.len(), false), missing: asked.tokens.len(), is_found: false }
+}
+
+/// The next token isn't a neighbour of the last one.
+pub fn Hunt.gap(mut h: Hunt, asked: TokenTest) {
+    if asked.together == .Phrase { for i in 0..h.marks.len() { h.marks[i] = false } }
+}
+
+pub fn Hunt.see(mut h: Hunt, asked: TokenTest, token: [u8]) {
+    let i = asked.tokens.len()
+    if asked.together == .Phrase {
+        while i > 0 {
+            i = i - 1
+            h.marks[i] = (i == 0 || h.marks[i - 1]) && are_same(token, asked.tokens[i])
+        }
+        if h.marks.len() > 0 && h.marks[h.marks.len() - 1] { h.is_found = true }
+        return
+    }
+    while i > 0 {
+        i = i - 1
+        if h.marks[i] || !are_same(token, asked.tokens[i]) { continue }
+        h.marks[i] = true
+        h.missing = h.missing - 1
+        if asked.together == .Any || h.missing == 0 { h.is_found = true }
+    }
+}

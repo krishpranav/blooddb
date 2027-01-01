@@ -1,0 +1,134 @@
+/// Checking the rows of a segment against a rule.
+namespace blooddb.filter
+
+pub struct Matcher {
+    pub rule: view Rule,
+    pub table: view blooddb.segment.Table,
+    priv schema: view blooddb.segment.Schema,
+    priv vectors: Vec<blooddb.segment.Vectors>,
+    /// Splits texts whose field has no index of its own.
+    priv plain: blooddb.text.Tokenizer,
+}
+
+pub fn Matcher.new(rule: Rule, table: blooddb.segment.Table, schema: blooddb.segment.Schema) -> Matcher {
+    let vectors: Vec<blooddb.segment.Vectors> = []
+    for spec in schema.vectors { if table.vectors(spec) is .Some(v) { vectors.push(v) } }
+    Matcher { rule, table, schema, vectors, plain: blooddb.text.Tokenizer.plain() }
+}
+
+/// Whether the rule lets a row through. Doesn't tell whether the row is visible.
+pub fn Matcher.has(m: Matcher, row: u32) -> bool { m.passes(m.rule, row, 0) }
+
+/// Checks what starts at `at` in the payload of the row.
+priv fn Matcher.passes(m: Matcher, rule: Rule, row: u32, at: u64) -> bool {
+    for c in rule.must { if !m.holds(c, row, at) { return false } }
+    for c in rule.must_not { if m.holds(c, row, at) { return false } }
+    if rule.should.len() > 0 && m.count(rule.should, 1, row, at) == 0 { return false }
+    m.count(rule.few, rule.few_count, row, at) >= rule.few_count
+}
+
+/// How many of the checks hold. Stops at `enough`.
+priv fn Matcher.count(m: Matcher, checks: [Check], enough: u64, row: u32, at: u64) -> u64 {
+    let n = 0u64
+    for c in checks {
+        if n >= enough { break }
+        if m.holds(c, row, at) { n = n + 1 }
+    }
+    n
+}
+
+priv fn Matcher.holds(m: Matcher, c: Check, row: u32, at: u64) -> bool {
+    match c {
+        .Field(f) => m.field_holds(f, row, at),
+        .Ids(ids) => is_among(ids, m.table.id(row)),
+        .HasVector(number) => {
+            for v in m.vectors { if v.number == number { return v.slot(row) != blooddb.segment.NOWHERE } }
+            false
+        }
+        .Slice { total, index } => hash_of(m.table.id(row)) % total.to_u64() == index.to_u64(),
+        .Nested { stops, rule, .. } => {
+            let src = m.table.payload(row)
+            blooddb.payload.any_at(src, at, stops, |s: blooddb.payload.Span| -> bool { src[s.from.to_u64()] == '{' && m.passes(rule, row, s.from.to_u64()) })
+        }
+        .Group(rule) => m.passes(rule, row, at),
+        .Never => false,
+    }
+}
+
+/// Spreads ids over slices, for good: clients keep the numbers.
+pub fn hash_of(id: blooddb.api.PointId) -> u64 {
+    let bytes = Vec.with_capacity_u8(16)
+    if id.is_uuid {
+        bytes.push_u64_be(id.high)
+        bytes.push_u64_be(id.low)
+    } else {
+        bytes.push_u64_le(id.low)
+    }
+    std.crypto.siphash24(0, 0, bytes)
+}
+
+priv fn Matcher.field_holds(m: Matcher, f: FieldCheck, row: u32, at: u64) -> bool {
+    let src = m.table.payload(row)
+    match f.way {
+        .Typed(asked) => blooddb.payload.any_item_at(src, at, f.stops, |s: blooddb.payload.Span| -> bool { asked.holds(s.of(src), true) }),
+        .Together(asked) => {
+            let hunt = Hunt.new(asked)
+            blooddb.payload.any_item_at(src, at, f.stops, |s: blooddb.payload.Span| -> bool {
+                hunt.gap(asked)
+                m.look(mut hunt, asked, s.of(src))
+                hunt.is_found
+            })
+        }
+        .Any(tests) => blooddb.payload.any_item_at(src, at, f.stops, |s: blooddb.payload.Span| -> bool { m.any_test(tests, s.of(src)) }),
+        .Count(range) => any_or_none(src, at, f.stops, has_count(range, 0), |s: blooddb.payload.Span| -> bool { has_count(range, blooddb.payload.size_of(src, s)) }),
+        .AnyEmpty(flag) => any_or_none(src, at, f.stops, flag, |s: blooddb.payload.Span| -> bool { blooddb.field.is_nothing(s.of(src)) == flag }),
+        .AnyNull(flag) => any_or_none(src, at, f.stops, !flag, |s: blooddb.payload.Span| -> bool { blooddb.field.has_null(src, s) == flag }),
+        .Empty(flag) => blooddb.payload.any_at(src, at, f.stops, |s: blooddb.payload.Span| -> bool { !blooddb.field.is_nothing(s.of(src)) }) != flag,
+        .Null(flag) => blooddb.payload.any_at(src, at, f.stops, |s: blooddb.payload.Span| -> bool { blooddb.field.has_null(src, s) }) == flag,
+    }
+}
+
+/// Whether `f` says yes to any value, or `without` if there are no values.
+priv fn any_or_none(src: [u8], at: u64, stops: [blooddb.payload.Stop], without: bool, f: |blooddb.payload.Span| -> bool) -> bool {
+    let has_values = false
+    let is_found = blooddb.payload.any_at(src, at, stops, |s: blooddb.payload.Span| -> bool { has_values = true; f(s) })
+    if has_values { is_found } else { without }
+}
+
+priv fn Matcher.any_test(m: Matcher, tests: [Test], text: [u8]) -> bool {
+    for t in tests {
+        match t {
+            .Tokens(asked) => {
+                let hunt = Hunt.new(asked)
+                m.look(mut hunt, asked, text)
+                if hunt.is_found { return true }
+            }
+            _ => if t.holds(text, false) { return true },
+        }
+    }
+    false
+}
+
+/// Shows the tokens of a value to the hunt, if it's a text.
+priv fn Matcher.look(m: Matcher, mut hunt: Hunt, asked: TokenTest, text: [u8]) {
+    if text[0] != '"' { return }
+    let inner = text[1..text.len() - 1]
+    if std.bytes.find_byte_opt(inner, '\\') is .None { look_in(mut hunt, asked, m.splitter(asked.field), inner); return }
+    if blooddb.json.unquote(inner) is .Some(plain) { look_in(mut hunt, asked, m.splitter(asked.field), plain) }
+}
+
+priv fn look_in(mut hunt: Hunt, asked: TokenTest, splitter: blooddb.text.Tokenizer, text: [u8]) {
+    splitter.each(.Document, text, |token: [u8], is_apart: bool| -> () {
+        if is_apart { hunt.gap(asked) }
+        hunt.see(asked, token)
+    })
+}
+
+priv fn Matcher.splitter(m: Matcher, field: Option<u32>) -> view blooddb.text.Tokenizer from { m } {
+    let number = field ?? { return m.plain }
+    for f in m.schema.fields {
+        if f.number != number { continue }
+        match f.kind { .Text { splitter, .. } => return splitter, _ => () }
+    }
+    m.plain
+}
