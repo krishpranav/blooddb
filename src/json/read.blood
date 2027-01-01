@@ -1,0 +1,232 @@
+/// Reading JSON into types.
+namespace blooddb.json
+
+/// What `@Read(..)` and `@Write(..)` can say about a type, a field or a variant.
+pub struct Attrs {
+    /// The name in JSON.
+    pub rename: str = "",
+    /// More names that are read too, with a `|` between them.
+    pub alias: str = "",
+    /// On an enum: `snake_case` or `lowercase` names. Without it, variants are called as they are.
+    pub rename_all: str = "",
+    /// On an enum: the value has no name of its own; the first variant that can be read is it.
+    pub untagged: bool = false,
+    /// On an enum: the field that holds the variant's name.
+    pub tag: str = "",
+    /// On an untagged enum: what to say if no variant fits.
+    pub expecting: str = "",
+    /// On a type: refuse unknown fields.
+    pub strict: bool = false,
+    /// On a type: in Qdrant, some of its fields are in a struct of this name that is flattened into
+    /// it. Mistakes then get the position of the object's end, and this name in front.
+    pub flat: str = "",
+    /// On a field of a type with `flat`: it isn't one of the flattened fields.
+    pub own: bool = false,
+    /// On a type: its name in Qdrant's errors, if it differs.
+    pub called: str = "",
+    /// On a field: leave it out when there is nothing in it. On a type: do so for all fields.
+    pub omit: bool = false,
+}
+
+/// A type that can be read from JSON.
+@deriver(blooddb.json.derive_read, attrs: Attrs, uses: [std.Option])
+pub trait Read {
+    /// Reads one value.
+    fn read(mut r: Reader, src: [u8]) -> Self from {} fails { Bad }
+    /// The value of a field that isn't there. Nothing if it has to be there.
+    fn absent() -> Option<Self> from {}
+}
+
+/// Reads a whole text.
+pub fn parse<T: Read>(src: [u8]) -> T from {} fails { Bad } {
+    let r = Reader.new()
+    let x = Read.read<T>(mut r, src)?
+    r.end(src)?
+    x
+}
+
+/// Reads one value if it is a `T`, and otherwise leaves the reader where it was.
+pub fn attempt<T: Read>(mut r: Reader, src: [u8]) -> Option<T> from {} {
+    let (at, depth, is_fresh) = (r.at, r.depth, r.is_fresh)
+    let was_careful = r.set_careful(true)
+    let got = try Read.read<T>(mut r, src)
+    let _ = r.set_careful(was_careful)
+    match move got {
+        .Ok(x) => .Some(x),
+        .Err(_) => {
+            r.at = at
+            r.depth = depth
+            r.is_fresh = is_fresh
+            .None
+        }
+    }
+}
+
+/// Reads the value of the field `name` into `into`, with the reader at the colon in front of it.
+pub fn fill<T: Read>(mut r: Reader, src: [u8], mut into: Option<T>, name: str) fails { Bad } {
+    if into is .Some(_) { fail bad_value("duplicate field `$name`") }
+    r.take_colon(src)?
+    into = .Some(Read.read<T>(mut r, src)?)
+}
+
+/// The same for a field with `own`.
+pub fn fill_own<T: Read>(mut r: Reader, src: [u8], mut into: Option<T>, name: str) fails { Bad } {
+    try { fill(mut r, src, mut into, name)? } catch { e => {
+        let placed = r.fail_object(src, move e)
+        fail Bad { is_own: true, ..placed }
+    } }
+}
+
+/// What was read for the field `name`.
+pub fn filled<T: Read>(move got: Option<T>, name: str) -> T fails { Bad } {
+    match move got {
+        .Some(x) => x,
+        .None => Read.absent<T>() ?? { fail bad_value("missing field `$name`") },
+    }
+}
+
+/// What was read for a field that has a default.
+pub fn filled_or<T>(move got: Option<T>, move default: T) -> T { move got ?? default }
+
+/// An error inside an object gets the position after the object, as in serde_json.
+@cold
+pub fn Reader.fail_object(mut r: Reader, src: [u8], move b: Bad) -> Bad {
+    if b.is_placed { return b }
+    if r.peek(src) == '}' { r.at = r.at + 1 }
+    r.place(move b)
+}
+
+/// An error inside of an object that started at `start` and has a flattened struct in it. Only
+/// mistakes in the JSON itself keep their position.
+@cold
+pub fn Reader.fail_flat(mut r: Reader, src: [u8], start: u64, depth: u64, move b: Bad) -> Bad {
+    if b.is_own { return b }
+    r.at = start
+    r.depth = depth
+    match try r.skip(src) { .Ok(_) => r.place(bad_value(b.why)), .Err(e) => e }
+}
+
+/// Sets whether unknown fields are checked too, and returns whether they were.
+pub fn Reader.set_careful(mut r: Reader, is_careful: bool) -> bool {
+    let before = r.is_careful
+    r.is_careful = is_careful
+    before
+}
+
+/// How deep in objects and lists the reader is.
+pub fn Reader.level(r: Reader) -> u64 { r.depth }
+
+/// The error of an untagged enum. The value is read to its end first, as serde does.
+@cold
+pub fn Reader.no_variant(mut r: Reader, src: [u8], why: str) -> Bad {
+    match try r.skip(src) { .Ok(_) => bad_value(why), .Err(e) => e }
+}
+
+impl Read for bool {
+    fn read(mut r: Reader, src: [u8]) -> bool fails { Bad } { r.flag(src)? }
+    fn absent() -> Option<bool> { .None }
+}
+
+impl Read for u8 {
+    fn read(mut r: Reader, src: [u8]) -> u8 fails { Bad } { r.whole(src, 255, "u8")?.to_u8() }
+    fn absent() -> Option<u8> { .None }
+}
+
+impl Read for u16 {
+    fn read(mut r: Reader, src: [u8]) -> u16 fails { Bad } { r.whole(src, 65535, "u16")?.to_u16() }
+    fn absent() -> Option<u16> { .None }
+}
+
+impl Read for u32 {
+    fn read(mut r: Reader, src: [u8]) -> u32 fails { Bad } { r.whole(src, std.u32.MAX.to_u64(), "u32")?.to_u32() }
+    fn absent() -> Option<u32> { .None }
+}
+
+impl Read for u64 {
+    fn read(mut r: Reader, src: [u8]) -> u64 fails { Bad } { r.whole(src, std.u64.MAX, "usize")? }
+    fn absent() -> Option<u64> { .None }
+}
+
+impl Read for i64 {
+    fn read(mut r: Reader, src: [u8]) -> i64 fails { Bad } { r.signed(src)? }
+    fn absent() -> Option<i64> { .None }
+}
+
+impl Read for f32 {
+    fn read(mut r: Reader, src: [u8]) -> f32 fails { Bad } {
+        r.float(src)?
+    }
+    fn absent() -> Option<f32> { .None }
+}
+
+impl Read for f64 {
+    fn read(mut r: Reader, src: [u8]) -> f64 fails { Bad } {
+        if !(r.kind(src)? is .Number) { fail r.wrong(src, "f64")? }
+        r.number(src)?
+    }
+    fn absent() -> Option<f64> { .None }
+}
+
+impl Read for str {
+    fn read(mut r: Reader, src: [u8]) -> str fails { Bad } { r.text(src)? }
+    fn absent() -> Option<str> { .None }
+}
+
+impl<T: Read> Read for Option<T> {
+    fn read(mut r: Reader, src: [u8]) -> Option<T> fails { Bad } { if r.is_null(src)? { .None } else { .Some(Read.read<T>(mut r, src)?) } }
+    fn absent() -> Option<Option<T>> { .Some(.None) }
+}
+
+impl<T: Read> Read for Vec<T> {
+    fn read(mut r: Reader, src: [u8]) -> Vec<T> fails { Bad } {
+        r.open_list(src, "a sequence")?
+        let out: Vec<T> = []
+        while r.has_next(src)? { out.push(Read.read<T>(mut r, src)?) }
+        out
+    }
+    fn absent() -> Option<Vec<T>> { .None }
+}
+
+/// An object whose keys are names chosen by the user, in the order they were written.
+@derive(Eq, Show)
+pub struct Named<T> { pub items: Vec<(str, T)> }
+
+pub fn Named.none<T>() -> Named<T> { Named { items: [] } }
+
+/// The value called `name`.
+pub fn Named.get<T>(n: Named<T>, name: str) -> Option<view T> from { n } {
+    for i in 0..n.items.len() { if n.items[i].0 == name { return .Some(n.items[i].1) } }
+    .None
+}
+
+pub fn Named.has<T>(n: Named<T>, name: str) -> bool {
+    for i in 0..n.items.len() { if n.items[i].0 == name { return true } }
+    false
+}
+
+/// Sets the value called `name`, replacing the one it has.
+pub fn Named.set<T>(mut n: Named<T>, name: str, move x: T) {
+    for i in 0..n.items.len() {
+        if n.items[i].0 == name {
+            n.items[i].1 = x
+            return
+        }
+    }
+    n.items.push((name.clone(), x))
+}
+
+impl<T: Read> Read for Named<T> {
+    fn read(mut r: Reader, src: [u8]) -> Named<T> fails { Bad } {
+        r.open_object(src, "a map")?
+        let out = Named.none<T>()
+        try {
+            while r.next_key(src)? is .Some(raw) {
+                let name = unquote(raw) ?? { fail r.bad("invalid unicode code point") }
+                out.set(name, Read.read<T>(mut r, src)?)
+            }
+        } catch { e => fail r.fail_object(src, move e) }
+        r.close_object(src)?
+        out
+    }
+    fn absent() -> Option<Named<T>> { .None }
+}

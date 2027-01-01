@@ -1,0 +1,224 @@
+/// Reading JSON piece by piece, straight from a request's bytes.
+///
+/// The caller says what it expects next, so nothing is built that isn't wanted: a vector goes
+/// straight into its list of numbers. Errors have the words and the position that Qdrant gives
+/// them, which are those of Rust's serde_json: scripts depend on them. `tests/serde` compares the
+/// two.
+namespace blooddb.json
+
+/// Text that isn't JSON, or not the JSON that was expected.
+@derive(Eq, Show)
+pub struct Bad {
+    why: str,
+    /// How many bytes had been read. Only right when `is_placed`: an error about a value as a
+    /// whole gets its position from the object it is in.
+    at: u64,
+    is_placed: bool,
+    /// See [[fill_own]].
+    is_own: bool = false,
+}
+
+/// The kinds of JSON values.
+@derive(Eq, Show, Copy)
+pub enum Kind { Object, List, Text, Number, True, False, Null }
+
+/// Values may be nested this deep.
+priv const DEPTH_MOST: u64 = 128
+
+/// Where a caller is in a text. The text itself is passed along with it: calls through a trait
+/// can't change a value that borrows bytes.
+pub struct Reader {
+    at: u64,
+    priv depth: u64,
+    /// Nothing has been read yet of the object or list that was opened last.
+    priv is_fresh: bool,
+    /// Unknown fields are checked like all others, as serde does where it has to read a value
+    /// before it knows its type.
+    priv is_careful: bool,
+}
+
+pub fn Reader.new() -> Reader { Reader { at: 0, depth: 0, is_fresh: false, is_careful: false } }
+
+/// The error with its line and column, the way serde_json counts them.
+pub fn Bad.describe(b: Bad, src: [u8]) -> str {
+    if !b.is_placed { return b.why.clone() }
+    let line = 1u64
+    let start = 0u64
+    for i in 0..std.num.min<u64>(b.at, src.len()) { if src[i] == '\n' { line = line + 1; start = i + 1 } }
+    "${b.why} at line $line column ${b.at - start}"
+}
+
+/// An error about the byte that was read last.
+@cold
+pub fn Reader.bad(r: Reader, why: str) -> Bad { Bad { why: why.clone(), at: r.at, is_placed: true } }
+
+/// An error about the byte that comes next.
+@cold
+pub fn Reader.bad_next(r: Reader, src: [u8], why: str) -> Bad {
+    Bad { why: why.clone(), at: std.num.min<u64>(r.at + 1, src.len()), is_placed: true }
+}
+
+/// An error about a value as a whole. See [[Bad.is_placed]].
+@cold
+pub fn bad_value(why: str) -> Bad { Bad { why: why.clone(), at: 0, is_placed: false } }
+
+/// Gives an error the reader's position if it has none.
+@cold
+pub fn Reader.place(r: Reader, move b: Bad) -> Bad { if b.is_placed { b } else { Bad { at: r.at, is_placed: true, ..b } } }
+
+/// The next byte that isn't a space, without taking it. 0 at the end.
+@inline
+pub fn Reader.peek(mut r: Reader, src: [u8]) -> u8 {
+    while r.at < src.len() {
+        let b = src[r.at]
+        if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return b }
+        r.at = r.at + 1
+    }
+    0
+}
+
+@inline
+pub fn Reader.is_at_end(r: Reader, src: [u8]) -> bool { r.at >= src.len() }
+
+/// What the next value is.
+pub fn Reader.kind(mut r: Reader, src: [u8]) -> Kind fails { Bad } {
+    match r.peek(src) {
+        '{' => .Object,
+        '[' => .List,
+        '"' => .Text,
+        't' => .True,
+        'f' => .False,
+        'n' => .Null,
+        b => {
+            if b == '-' || is_digit(b) { return .Number }
+            fail r.bad_next(src, if r.is_at_end(src) { "EOF while parsing a value" } else { "expected value" })
+        }
+    }
+}
+
+pub fn Reader.go_deeper(mut r: Reader, src: [u8]) fails { Bad } {
+    r.depth = r.depth + 1
+    if r.depth >= DEPTH_MOST { fail r.bad_next(src, "recursion limit exceeded") }
+    r.at = r.at + 1
+    r.is_fresh = true
+}
+
+/// Enters an object. `expected` is what to say if it's something else.
+pub fn Reader.open_object(mut r: Reader, src: [u8], expected: str) fails { Bad } {
+    if !(r.kind(src)? is .Object) { fail r.wrong(src, expected)? }
+    r.go_deeper(src)?
+}
+
+/// Enters a list. Follow with [[Reader.has_next]] until it is false.
+pub fn Reader.open_list(mut r: Reader, src: [u8], expected: str) fails { Bad } {
+    if !(r.kind(src)? is .List) { fail r.wrong(src, expected)? }
+    r.go_deeper(src)?
+}
+
+/// Whether the list has another item. After the last one, takes the closing bracket.
+pub fn Reader.has_next(mut r: Reader, src: [u8]) -> bool fails { Bad } {
+    let b = r.peek(src)
+    let was_fresh = r.is_fresh
+    r.is_fresh = false
+    if b == ']' {
+        r.at = r.at + 1
+        r.depth = r.depth - 1
+        return false
+    }
+    if r.is_at_end(src) { fail r.bad_next(src, "EOF while parsing a list") }
+    if was_fresh { return true }
+    if b != ',' { fail r.bad_next(src, "expected `,` or `]`") }
+    r.at = r.at + 1
+    if r.peek(src) == ']' { fail r.bad_next(src, "trailing comma") }
+    if r.is_at_end(src) { fail r.bad_next(src, "EOF while parsing a value") }
+    true
+}
+
+/// The next key of an object, as written between its quotes, with the reader at its value.
+/// Nothing before the closing brace, which [[Reader.close_object]] takes.
+pub fn Reader.next_key(mut r: Reader, src: [u8]) -> Option<[u8]> fails { Bad } {
+    let raw = r.next_name(src)?
+    if raw is .Some(_) { r.take_colon(src)? }
+    raw
+}
+
+/// Like [[Reader.next_key]], but with the reader still at the colon.
+pub fn Reader.next_name(mut r: Reader, src: [u8]) -> Option<[u8]> fails { Bad } {
+    let b = r.peek(src)
+    let was_fresh = r.is_fresh
+    r.is_fresh = false
+    if b == '}' { return .None }
+    if r.is_at_end(src) { fail r.bad_next(src, "EOF while parsing an object") }
+    if !was_fresh {
+        if b != ',' { fail r.bad_next(src, "expected `,` or `}`") }
+        r.at = r.at + 1
+        b = r.peek(src)
+        if b == '}' { fail r.bad_next(src, "trailing comma") }
+        if r.is_at_end(src) { fail r.bad_next(src, "EOF while parsing a value") }
+    }
+    if b != '"' { fail r.bad_next(src, "key must be a string") }
+    .Some(r.raw_text(src)?)
+}
+
+pub fn Reader.take_colon(mut r: Reader, src: [u8]) fails { Bad } {
+    if r.peek(src) != ':' { fail r.bad_next(src, if r.is_at_end(src) { "EOF while parsing an object" } else { "expected `:`" }) }
+    r.at = r.at + 1
+}
+
+/// Takes the closing brace of an object.
+pub fn Reader.close_object(mut r: Reader, src: [u8]) fails { Bad } {
+    let b = r.peek(src)
+    if b != '}' {
+        fail r.bad_next(src, if b == ',' { "trailing comma" } else if r.is_at_end(src) { "EOF while parsing an object" } else { "trailing characters" })
+    }
+    r.at = r.at + 1
+    r.depth = r.depth - 1
+}
+
+/// The error for a value that isn't the `expected` one. Reads the value to describe it.
+@cold
+pub fn Reader.wrong(mut r: Reader, src: [u8], expected: str) -> Bad fails { Bad } {
+    let what = match r.kind(src)? {
+        .Object => "map",
+        .List => "sequence",
+        .Null => { r.word(src, "null")?; "null" }
+        .True => { r.word(src, "true")?; "boolean `true`" }
+        .False => { r.word(src, "false")?; "boolean `false`" }
+        .Text => "string ${in_quotes(r.plain_text(src)?)}",
+        .Number => {
+            let from = r.at
+            let x = r.number(src)?
+            number_words(src[from..r.at], x)
+        }
+    }
+    r.bad("invalid type: $what, expected $expected")
+}
+
+pub fn Reader.word(mut r: Reader, src: [u8], wanted: [u8]) fails { Bad } {
+    for b in wanted {
+        if r.is_at_end(src) { fail r.bad("EOF while parsing a value") }
+        r.at = r.at + 1
+        if src[r.at - 1] != b { fail r.bad("expected ident") }
+    }
+}
+
+pub fn Reader.flag(mut r: Reader, src: [u8]) -> bool fails { Bad } {
+    match r.kind(src)? {
+        .True => { r.word(src, "true")?; true },
+        .False => { r.word(src, "false")?; false },
+        _ => fail r.wrong(src, "a boolean")?,
+    }
+}
+
+/// Takes a `null` if there is one.
+pub fn Reader.is_null(mut r: Reader, src: [u8]) -> bool fails { Bad } {
+    if r.peek(src) != 'n' { return false }
+    r.word(src, "null")?
+    true
+}
+
+/// Checks that nothing follows but spaces.
+pub fn Reader.end(mut r: Reader, src: [u8]) fails { Bad } {
+    let _ = r.peek(src)
+    if !r.is_at_end(src) { fail r.bad_next(src, "trailing characters") }
+}

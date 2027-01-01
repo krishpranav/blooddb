@@ -1,0 +1,191 @@
+/// Text in JSON: finding its end, reading its escapes, and quoting it in errors.
+namespace blooddb.json
+
+priv const LONE_HALF: str = "lone leading surrogate in hex escape"
+priv const HALF_MISSING: str = "unexpected end of hex escape"
+priv const NOT_UTF8: str = "invalid unicode code point"
+priv const CONTROL_FOUND: str = "control character (\\u0000-\\u001F) found while parsing a string"
+
+/// The number that the four hex digits at `at` stand for.
+priv fn hex_number(src: [u8], at: u64) -> Option<u32> {
+    if at + 4 > src.len() { return .None }
+    let sum = 0u32
+    for i in at..at + 4 {
+        let b = src[i]
+        let digit = if is_digit(b) { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        sum = sum * 16 + digit.to_u32()
+    }
+    .Some(sum)
+}
+
+/// Skips the text that starts at the reader. Returns whether it has escapes. It isn't checked
+/// whether they make sense together: ignored text needn't.
+pub fn Reader.skip_text(mut r: Reader, src: [u8]) -> bool fails { Bad } {
+    let i = r.at + 1
+    let has_escapes = false
+    loop {
+        i = std.json.find_escape(src, i)
+        if i >= src.len() { break }
+        let b = src[i]
+        if b == '"' {
+            r.at = i + 1
+            return has_escapes
+        }
+        if b != '\\' {
+            r.at = i
+            fail r.bad(CONTROL_FOUND)
+        }
+        has_escapes = true
+        i = r.skip_escape(src, i)?
+    }
+    r.at = src.len()
+    fail r.bad("EOF while parsing a string")
+}
+
+/// The place after the escape at `at`.
+priv fn Reader.skip_escape(mut r: Reader, src: [u8], at: u64) -> u64 fails { Bad } {
+    if at + 1 >= src.len() { return src.len() }
+    let kind = src[at + 1]
+    if any_byte("\"\\/bfnrt", kind) { return at + 2 }
+    if kind == 'u' {
+        if at + 6 > src.len() { return src.len() }
+        if hex_number(src, at + 2) is .Some(_) { return at + 6 }
+    }
+    r.at = at + if kind == 'u' { 6 } else { 2 }
+    fail r.bad("invalid escape")
+}
+
+@inline
+priv fn any_byte(set: [u8], b: u8) -> bool {
+    for x in set { if x == b { return true } }
+    false
+}
+
+/// An escape that can't be text: how far it was read, and why.
+priv struct Flaw { at: u64, why: str }
+
+/// The character that the `\u` escape at `at` stands for. Those outside of the first 65,536 are
+/// written as two halves.
+priv fn read_character(raw: [u8], mut at: u64) -> u32 fails { Flaw } {
+    let first = hex_number(raw, at + 2) ?? 0
+    at = at + 6
+    if first >= 0xDC00 && first <= 0xDFFF { fail Flaw { at, why: LONE_HALF } }
+    if first < 0xD800 || first > 0xDBFF { return first }
+    if at >= raw.len() || raw[at] != '\\' { fail Flaw { at: at + 1, why: HALF_MISSING } }
+    if at + 1 >= raw.len() || raw[at + 1] != 'u' { fail Flaw { at: at + 2, why: HALF_MISSING } }
+    // Digits that aren't are found by [[Reader.skip_text]].
+    let second = hex_number(raw, at + 2) ?? { return 0 }
+    at = at + 6
+    if second < 0xDC00 || second > 0xDFFF { fail Flaw { at, why: LONE_HALF } }
+    0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00)
+}
+
+/// Adds the text of `raw`, which stood between quotes, to `out`.
+priv fn unescape(raw: [u8], mut out: std.bytes.Bytes) fails { Flaw } {
+    let i = 0u64
+    while i < raw.len() {
+        let stop = std.json.find_escape(raw, i)
+        out.push_bytes(raw[i..stop])
+        if stop + 1 >= raw.len() || raw[stop] != '\\' { return }
+        i = stop + 2
+        match raw[stop + 1] {
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte('\n'),
+            'r' => out.push_byte('\r'),
+            't' => out.push_byte('\t'),
+            'u' => {
+                i = stop
+                let character = read_character(raw, mut i)?
+                let _ = out.push_scalar(character)
+            }
+            b => out.push_byte(b),
+        }
+    }
+}
+
+/// The text of a raw key or of raw text between quotes. Nothing if it isn't text.
+pub fn unquote(raw: [u8]) -> Option<str> {
+    if std.bytes.find_byte_opt(raw, '\\') is .None { return (try std.bytes.to_str(raw)).ok() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    if (try unescape(raw, mut out)) is .Err(_) { return .None }
+    (try out.into_str()).ok()
+}
+
+/// Finds the end of the text at the reader. Returns what is between the quotes, and whether it has
+/// escapes. Of two mistakes in it, the first one is reported.
+priv fn Reader.find_text(mut r: Reader, src: [u8]) -> ([u8], bool) fails { Bad } {
+    let from = r.at + 1
+    let has_escapes = try { r.skip_text(src)? } catch { e => {
+        let unused = std.bytes.Bytes.new()
+        try { unescape(src[from..r.at], mut unused)? } catch { flaw => {
+            if from + flaw.at <= std.num.min<u64>(r.at + 1, src.len()) { fail flaw_at(from, flaw) }
+        } }
+        // Where the text matters, serde_json counts the control character too.
+        fail if e.why == CONTROL_FOUND { flaw_at(e.at, Flaw { at: 1, why: CONTROL_FOUND }) } else { e }
+    } }
+    (src[from..r.at - 1], has_escapes)
+}
+
+@cold
+priv fn flaw_at(from: u64, flaw: Flaw) -> Bad { Bad { why: flaw.why.clone(), at: from + flaw.at, is_placed: true } }
+
+/// Reads the text at the reader and adds it to `out` without its quotes.
+priv fn Reader.text_into(mut r: Reader, src: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    let from = r.at + 1
+    let (raw, has_escapes) = r.find_text(src)?
+    if !has_escapes { out.push_bytes(raw) }
+    else { try { unescape(raw, mut out)? } catch { flaw => fail flaw_at(from, flaw) } }
+    if !std.bytes.is_valid_utf8(raw) { fail r.bad(NOT_UTF8) }
+}
+
+/// Reads the text at the reader and returns it as written between its quotes.
+pub fn Reader.raw_text(mut r: Reader, src: [u8]) -> [u8] fails { Bad } {
+    let from = r.at + 1
+    let (raw, has_escapes) = r.find_text(src)?
+    if has_escapes {
+        let unused = std.bytes.Bytes.new()
+        try { unescape(raw, mut unused)? } catch { flaw => fail flaw_at(from, flaw) }
+    }
+    if !std.bytes.is_valid_utf8(raw) { fail r.bad(NOT_UTF8) }
+    raw
+}
+
+/// The next value, which must be text.
+pub fn Reader.text(mut r: Reader, src: [u8]) -> str fails { Bad } {
+    if !(r.kind(src)? is .Text) { fail r.wrong(src, "a string")? }
+    r.plain_text(src)?
+}
+
+pub fn Reader.plain_text(mut r: Reader, src: [u8]) -> str fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    r.text_into(src, mut out)?
+    out.into_str() ?? { fail r.bad(NOT_UTF8) }
+}
+
+/// `text` between quotes, the way Rust prints it.
+pub fn in_quotes(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    let plain: [u8] = text
+    out.push_byte('"')
+    for b in plain {
+        match b {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            _ => if b < ' ' || b == 127 {
+                out.push_str("\\u{")
+                out.push_hex(b.to_u64(), if b < 16 { 1 } else { 2 }, .Lower)
+                out.push_byte('}')
+            } else { out.push_byte(b) },
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}

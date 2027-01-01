@@ -1,0 +1,124 @@
+/// Writing types as JSON.
+namespace blooddb.json
+
+/// A type that can be written as JSON.
+@deriver(blooddb.json.derive_write, attr_owner: blooddb.json.Read)
+pub trait Write {
+    fn write_to(x: Self, mut out: std.bytes.Bytes)
+    /// Whether a field with `omit` is left out.
+    fn is_nothing(x: Self) -> bool
+}
+
+/// Adds `x` to `out`.
+@inline
+pub fn write<T: Write>(mut out: std.bytes.Bytes, x: T) { Write.write_to<T>(x, mut out) }
+
+/// `x` as JSON text.
+pub fn to_text<T: Write>(x: T) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    write(mut out, x)
+    out.into_str() ?? ""
+}
+
+/// Adds a comma unless `out` ends with an opening brace or bracket.
+@inline
+pub fn separate(mut out: std.bytes.Bytes) {
+    let n = out.len()
+    if n == 0 { return }
+    let last = out.view_of()[n - 1]
+    if last != '{' && last != '[' && last != ':' { out.push_byte(',') }
+}
+
+/// Adds one field of an object. `key` has its quotes and its colon.
+pub fn write_field<T: Write>(mut out: std.bytes.Bytes, key: str, x: T, omit: bool) {
+    if omit && Write.is_nothing<T>(x) { return }
+    separate(mut out)
+    out.push_str(key)
+    write(mut out, x)
+}
+
+/// Adds a number the way serde_json writes it: the fewest digits that read back as the same
+/// number. JSON has no name for numbers that aren't finite, so those become `null`.
+pub fn write_f64(mut out: std.bytes.Bytes, x: f64) {
+    if !x.is_finite() { out.push_str("null") } else { out.push_str(std.json.encode(x)) }
+}
+
+pub fn write_f32(mut out: std.bytes.Bytes, x: f32) {
+    if !x.is_finite() { out.push_str("null") } else { out.push_str(std.json.encode(x)) }
+}
+
+impl Write for bool {
+    fn write_to(x: bool, mut out: std.bytes.Bytes) { out.push_str(if x { "true" } else { "false" }) }
+    fn is_nothing(_x: bool) -> bool { false }
+}
+
+impl Write for u8 {
+    fn write_to(x: u8, mut out: std.bytes.Bytes) { out.push_u64(x.to_u64()) }
+    fn is_nothing(_x: u8) -> bool { false }
+}
+
+impl Write for u16 {
+    fn write_to(x: u16, mut out: std.bytes.Bytes) { out.push_u64(x.to_u64()) }
+    fn is_nothing(_x: u16) -> bool { false }
+}
+
+impl Write for u32 {
+    fn write_to(x: u32, mut out: std.bytes.Bytes) { out.push_u64(x.to_u64()) }
+    fn is_nothing(_x: u32) -> bool { false }
+}
+
+impl Write for u64 {
+    fn write_to(x: u64, mut out: std.bytes.Bytes) { out.push_u64(x) }
+    fn is_nothing(_x: u64) -> bool { false }
+}
+
+impl Write for i64 {
+    fn write_to(x: i64, mut out: std.bytes.Bytes) { out.push_i64(x) }
+    fn is_nothing(_x: i64) -> bool { false }
+}
+
+impl Write for f32 {
+    fn write_to(x: f32, mut out: std.bytes.Bytes) { write_f32(mut out, x) }
+    fn is_nothing(_x: f32) -> bool { false }
+}
+
+impl Write for f64 {
+    fn write_to(x: f64, mut out: std.bytes.Bytes) { write_f64(mut out, x) }
+    fn is_nothing(_x: f64) -> bool { false }
+}
+
+impl Write for str {
+    fn write_to(x: str, mut out: std.bytes.Bytes) { std.json.push_str(mut out, x) }
+    fn is_nothing(_x: str) -> bool { false }
+}
+
+impl<T: Write> Write for Option<T> {
+    fn write_to(x: Option<T>, mut out: std.bytes.Bytes) { if x is .Some(v) { write(mut out, v) } else { out.push_str("null") } }
+    fn is_nothing(x: Option<T>) -> bool { x is .None }
+}
+
+impl<T: Write> Write for Vec<T> {
+    fn write_to(x: Vec<T>, mut out: std.bytes.Bytes) {
+        out.push_byte('[')
+        for i in 0..x.len() {
+            if i > 0 { out.push_byte(',') }
+            write(mut out, x[i])
+        }
+        out.push_byte(']')
+    }
+    fn is_nothing(x: Vec<T>) -> bool { x.len() == 0 }
+}
+
+impl<T: Write> Write for Named<T> {
+    fn write_to(x: Named<T>, mut out: std.bytes.Bytes) {
+        out.push_byte('{')
+        for i in 0..x.items.len() {
+            if i > 0 { out.push_byte(',') }
+            write(mut out, x.items[i].0)
+            out.push_byte(':')
+            write(mut out, x.items[i].1)
+        }
+        out.push_byte('}')
+    }
+    fn is_nothing(x: Named<T>) -> bool { x.items.len() == 0 }
+}

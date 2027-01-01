@@ -1,0 +1,165 @@
+/// Copying values in their shortest form, and skipping those that nobody asked for.
+namespace blooddb.json
+
+/// Adds the next value to `out` the way serde_json would write it again: without spaces, with only
+/// the escapes that are needed, and with every number in its shortest form. If a key comes twice,
+/// the later value takes the place of the first one.
+pub fn Reader.copy_to(mut r: Reader, src: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    match r.kind(src)? {
+        .Text => r.copy_text(src, mut out)?,
+        .Number => r.copy_number(src, mut out)?,
+        .True => { r.word(src, "true")?; out.push_str("true") }
+        .False => { r.word(src, "false")?; out.push_str("false") }
+        .Null => { r.word(src, "null")?; out.push_str("null") }
+        .Object => r.copy_object(src, mut out)?,
+        .List => r.copy_list(src, mut out)?,
+    }
+}
+
+priv fn Reader.copy_text(mut r: Reader, src: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    let raw = r.raw_text(src)?
+    write_raw(mut out, raw)
+}
+
+priv fn Reader.copy_number(mut r: Reader, src: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    let from = r.at
+    let x = r.number(src)?
+    let raw = src[from..r.at]
+    if is_integer(raw) { out.push_bytes(raw) } else { write_f64(mut out, x) }
+}
+
+priv fn Reader.copy_list(mut r: Reader, src: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    r.go_deeper(src)?
+    out.push_byte('[')
+    let is_first = true
+    while r.has_next(src)? {
+        if !is_first { out.push_byte(',') }
+        is_first = false
+        r.copy_to(src, mut out)?
+    }
+    out.push_byte(']')
+}
+
+/// Where a pair of an object is in the copy: from its key to the comma, the brace or the end.
+priv struct Pair { hash: u64, from: u64, colon: u64 }
+
+priv fn Reader.copy_object(mut r: Reader, src: [u8], mut out: std.bytes.Bytes) fails { Bad } {
+    r.go_deeper(src)?
+    out.push_byte('{')
+    let pairs: Vec<Pair> = []
+    while r.next_key(src)? is .Some(raw) {
+        if pairs.len() > 0 { out.push_byte(',') }
+        let from = out.len()
+        write_raw(mut out, raw)
+        let hash = std.hash.wyhash(out.view_of()[from..], 0)
+        let colon = out.len()
+        out.push_byte(':')
+        r.copy_to(src, mut out)?
+        let earlier = pair_of(pairs, out.view_of(), hash, from, colon)
+        if earlier < pairs.len() { move_pair_back(mut out, mut pairs, earlier, from, colon) }
+        else { pairs.push(Pair { hash, from, colon }) }
+    }
+    r.close_object(src)?
+    out.push_byte('}')
+}
+
+/// Adds text that is written between quotes in JSON, with its quotes and in its shortest form.
+priv fn write_raw(mut out: std.bytes.Bytes, raw: [u8]) {
+    if std.bytes.find_byte_opt(raw, '\\') is .Some(_) {
+        std.json.push_str(mut out, unquote(raw) ?? "")
+        return
+    }
+    out.push_byte('"')
+    out.push_bytes(raw)
+    out.push_byte('"')
+}
+
+/// The pair with the key that is written from `from` to `colon`. The number of pairs if it is new.
+priv fn pair_of(pairs: Vec<Pair>, text: [u8], hash: u64, from: u64, colon: u64) -> u64 {
+    for i in 0..pairs.len() {
+        let p = pairs[i]
+        if p.hash == hash && text[p.from..p.colon] == text[from..colon] { return i }
+    }
+    pairs.len()
+}
+
+/// Replaces the value of the pair `earlier` with the one of the pair at the end of `out`, which
+/// starts at `from`, and drops that pair.
+priv fn move_pair_back(mut out: std.bytes.Bytes, mut pairs: Vec<Pair>, earlier: u64, from: u64, colon: u64) {
+    let value = out.view_of()[colon..].to_vec()
+    let is_last = earlier + 1 == pairs.len()
+    let old_end = if is_last { from - 1 } else { pairs[earlier + 1].from - 1 }
+    let rest = out.view_of()[old_end..from - 1].to_vec()
+    let start = pairs[earlier].colon
+    out.truncate(start)
+    out.push_bytes(value)
+    let new_end = out.len()
+    out.push_bytes(rest)
+    for i in earlier + 1..pairs.len() {
+        pairs[i].from = pairs[i].from - old_end + new_end
+        pairs[i].colon = pairs[i].colon - old_end + new_end
+    }
+}
+
+/// Reads one value of any kind without keeping it.
+pub fn Reader.skip(mut r: Reader, src: [u8]) fails { Bad } {
+    let unused = std.bytes.Bytes.new()
+    r.copy_to(src, mut unused)?
+}
+
+/// Skips the value of an unknown field. Like serde_json, it checks no more than is needed to find
+/// the end of the value, and says less about mistakes.
+pub fn Reader.ignore(mut r: Reader, src: [u8]) fails { Bad } {
+    // The opening brackets of what the reader is in.
+    let open: Vec<u8> = []
+    loop {
+        let is_opened = r.ignore_start(src, mut open)?
+        if r.ignore_ends(src, mut open, !is_opened)? { return }
+        if open[open.len() - 1] == '{' { r.ignore_key(src)? }
+    }
+}
+
+/// Skips a value, or only the bracket it starts with. Returns whether it was a bracket.
+priv fn Reader.ignore_start(mut r: Reader, src: [u8], mut open: Vec<u8>) -> bool fails { Bad } {
+    match r.kind(src)? {
+        .Text => { let _ = r.skip_text(src)? }
+        .Number => if read_number(src, mut r.at) is .None { fail r.bad_next(src, "invalid number") }
+        .True => r.word(src, "true")?,
+        .False => r.word(src, "false")?,
+        .Null => r.word(src, "null")?,
+        .Object | .List => {
+            open.push(src[r.at])
+            r.at = r.at + 1
+            return true
+        }
+    }
+    false
+}
+
+/// Takes the closing brackets that follow, or a comma. Returns whether everything is closed.
+priv fn Reader.ignore_ends(mut r: Reader, src: [u8], mut open: Vec<u8>, is_after_value: bool) -> bool fails { Bad } {
+    let is_after = is_after_value
+    while open.len() > 0 {
+        let is_object = open[open.len() - 1] == '{'
+        let b = r.peek(src)
+        if r.is_at_end(src) { fail r.bad_next(src, if is_object { "EOF while parsing an object" } else { "EOF while parsing a list" }) }
+        if is_after && b == ',' {
+            r.at = r.at + 1
+            return false
+        }
+        if b != (if is_object { '}' } else { ']' }) {
+            if is_after { fail r.bad_next(src, if is_object { "expected `,` or `}`" } else { "expected `,` or `]`" }) }
+            return false
+        }
+        r.at = r.at + 1
+        open.truncate(open.len() - 1)
+        is_after = true
+    }
+    true
+}
+
+priv fn Reader.ignore_key(mut r: Reader, src: [u8]) fails { Bad } {
+    if r.peek(src) != '"' { fail r.bad_next(src, if r.is_at_end(src) { "EOF while parsing an object" } else { "key must be a string" }) }
+    let _ = r.skip_text(src)?
+    r.take_colon(src)?
+}

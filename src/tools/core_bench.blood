@@ -9,7 +9,7 @@ priv const ROUNDS: u64 = 5
 priv const QUERIES_PER_TASK: u64 = 25
 priv const NS_PER_SEC: f64 = 1000000000.0
 
-priv fn argument(i: u64, otherwise: str) -> str needs { std.sys.Env } {
+pub fn argument(i: u64, otherwise: str) -> str needs { std.sys.Env } {
     match std.sys.Env.arg(i) { .Some(text) => text, .None => otherwise }
 }
 

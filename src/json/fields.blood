@@ -1,0 +1,90 @@
+/// Finding out which field or variant a name stands for.
+namespace blooddb.json
+
+/// What [[Reader.next_field]] returns after the last field.
+pub const NO_FIELD: u64 = 0xFFFF_FFFF
+
+/// The place in `fields` of the next known field, with the reader at the colon after its name.
+/// [[NO_FIELD]] when there are no more. `fields` holds the names with a comma after each; other
+/// names of the same field follow it with a `|` in front.
+///
+/// Unknown fields are skipped, or refused if `is_strict`.
+pub fn Reader.next_field(mut r: Reader, src: [u8], fields: str, is_strict: bool) -> u64 fails { Bad } {
+    while r.next_name(src)? is .Some(raw) {
+        let place = place_of(fields, raw)
+        if place != NO_FIELD { return place }
+        if is_strict { fail bad_value("unknown field `${unquote(raw) ?? ""}`, expected ${choices(fields)}") }
+        r.take_colon(src)?
+        if r.is_careful { r.skip(src)? } else { r.ignore(src)? }
+    }
+    NO_FIELD
+}
+
+/// The place of `raw` in a list of names like the one of [[Reader.next_field]].
+priv fn place_of(names: [u8], raw: [u8]) -> u64 {
+    if std.bytes.find_byte_opt(raw, '\\') is .None { return place_of_plain(names, raw) }
+    let plain = unquote(raw) ?? { return NO_FIELD }
+    place_of_plain(names, plain)
+}
+
+priv fn place_of_plain(names: [u8], name: [u8]) -> u64 {
+    let place = 0u64
+    let from = 0u64
+    while from < names.len() {
+        let to = from
+        while names[to] != ',' && names[to] != '|' { to = to + 1 }
+        if to - from == name.len() && names[from..to] == name { return place }
+        if names[to] == ',' { place = place + 1 }
+        from = to + 1
+    }
+    NO_FIELD
+}
+
+/// A list of names, worded as in serde's errors.
+priv fn choices(names: str) -> str {
+    let out: Vec<str> = []
+    for group in names.split(",") {
+        if group.len() == 0 { continue }
+        for name in group.split("|") { out.push("`$name`") }
+    }
+    match out.len() {
+        1 => out[0].clone(),
+        2 => "${out[0]} or ${out[1]}",
+        _ => "one of ${std.text.join(out, ", ")}",
+    }
+}
+
+/// The place in `names` of the text that comes next. Like serde, it takes `{"name": null}` too.
+pub fn Reader.choice(mut r: Reader, src: [u8], names: str) -> u64 fails { Bad } {
+    let is_wrapped = r.kind(src)? is .Object
+    if is_wrapped {
+        r.go_deeper(src)?
+        r.is_fresh = false
+    }
+    let b = r.peek(src)
+    if b != '"' {
+        let is_end = r.is_at_end(src)
+        fail r.bad_next(src, if !is_wrapped { "expected value" }
+            else if is_end { "EOF while parsing an object" }
+            else if b == '}' { "expected value" }
+            else { "key must be a string" })
+    }
+    let name = r.plain_text(src)?
+    let place = place_of_plain(names, name)
+    if place == NO_FIELD { fail r.bad("unknown variant `$name`, expected ${choices(names)}") }
+    if !is_wrapped { return place }
+    r.take_colon(src)?
+    if !r.is_null(src)? { fail r.wrong(src, "unit")? }
+    if r.peek(src) != '}' { fail r.bad(if r.is_at_end(src) { "EOF while parsing an object" } else { "expected value" }) }
+    r.close_object(src)?
+    place
+}
+
+/// Whether the raw key `raw` is `wanted`.
+@inline
+pub fn is_key(raw: [u8], wanted: str) -> bool {
+    let plain: [u8] = wanted
+    if raw == plain { return true }
+    if std.bytes.find_byte_opt(raw, '\\') is .None { return false }
+    (unquote(raw) ?? "") == wanted
+}

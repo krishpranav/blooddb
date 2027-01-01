@@ -1,0 +1,68 @@
+namespace blooddb.json
+
+@derive(Read, Write, Eq, Show)
+@Read(rename_all: "snake_case")
+enum Shade { DarkRed, Blue, @Read(rename: "very-green", alias: "vg|vgreen") Green }
+
+@derive(Read, Write, Eq, Show)
+struct Small { size: u64, shade: Option<Shade> }
+
+@derive(Read, Write, Eq, Show)
+@Read(untagged: true)
+enum Either { Number(u64), Text(str), Small(Small), List(Vec<Either>) }
+
+@derive(Read, Write, Eq, Show)
+struct Big {
+    @Read(alias: "with_names") names: Vec<str>,
+    limit: u64 = 10,
+    @Read(omit: true) small: Option<Small>,
+    either: Option<Either>,
+    is_on: bool = true,
+}
+
+@derive(Read, Write, Eq, Show)
+@Read(strict: true, omit: true)
+struct Strict { a: Option<u32>, b: Option<f32> }
+
+@derive(Write)
+@Read(tag: "status", rename_all: "snake_case")
+enum Tagged { Disabled, Enabled { peer: u64, name: Option<str> } }
+
+priv fn error_of<T: Read>(text: str) -> str { match try parse<T>(text) { .Ok(_) => "", .Err(e) => e.describe(text) } }
+
+test "a struct is read with its defaults and written again" {
+    let x = parse<Big>(r#" {"names": ["a", "b\n"], "extra": [{}], "small": {"size": 3, "shade": "vg"}, "either": [1, "x", {"size": 2}]} "#)?
+    assert x.names == ["a", "b\n"]
+    assert x.limit == 10 && x.is_on
+    assert x.small == .Some(Small { size: 3, shade: .Some(.Green) })
+    assert to_text(x) == r#"{"names":["a","b\n"],"limit":10,"small":{"size":3,"shade":"very-green"},"either":[1,"x",{"size":2,"shade":null}],"is_on":true}"#
+    let y = parse<Big>(r#"{"with_names":[],"limit":3,"small":null,"is_on":false}"#)?
+    assert to_text(y) == r#"{"names":[],"limit":3,"either":null,"is_on":false}"#
+    assert to_text(parse<Strict>("{}")?) == "{}"
+    assert to_text(Tagged.Disabled) == r#"{"status":"disabled"}"#
+    assert to_text(Tagged.Enabled { peer: 4, name: .Some("n") }) == r#"{"status":"enabled","peer":4,"name":"n"}"#
+}
+
+// The wanted texts are what serde_json 1.0.157 says about the same mistakes.
+test "mistakes are described as serde_json describes them" {
+    assert error_of<Big>(r#"{"limit":3}"#) == "missing field `names` at line 1 column 11"
+    assert error_of<Big>(r#"{"names":[],"limit":"a"}"#) == "invalid type: string \"a\", expected usize at line 1 column 23"
+    assert error_of<Big>(r#"{"names":[],"limit":-1}"#) == "invalid value: integer `-1`, expected usize at line 1 column 22"
+    assert error_of<Big>(r#"{"names":[],"limit":1.5}"#) == "invalid type: floating point `1.5`, expected usize at line 1 column 23"
+    assert error_of<Big>(r#"{"names":[],"limit":null}"#) == "invalid type: null, expected usize at line 1 column 24"
+    assert error_of<Big>(r#"{"names":{}}"#) == "invalid type: map, expected a sequence at line 1 column 9"
+    assert error_of<Big>(r#"{"names":[1]}"#) == "invalid type: integer `1`, expected a string at line 1 column 11"
+    assert error_of<Big>(r#"{"names":[],"small":{"size":1,"shade":"pink"}}"#) == "unknown variant `pink`, expected one of `dark_red`, `blue`, `very-green`, `vg`, `vgreen` at line 1 column 44"
+    assert error_of<Big>(r#"{"names":[],"either":true}"#) == "data did not match any variant of untagged enum Either at line 1 column 26"
+    assert error_of<Big>(r#"{"either":true,"names":[]}"#) == "data did not match any variant of untagged enum Either at line 1 column 14"
+    assert error_of<Big>(r#"{"names":[],"names":[]}"#) == "duplicate field `names` at line 1 column 19"
+    assert error_of<Strict>(r#"{"a":1,"c":2}"#) == "unknown field `c`, expected `a` or `b` at line 1 column 10"
+    assert error_of<Strict>(r#"{"a":4294967296}"#) == "invalid value: integer `4294967296`, expected u32 at line 1 column 15"
+    assert error_of<Strict>("[") == "invalid type: sequence, expected struct Strict at line 1 column 0"
+    assert error_of<Strict>("5") == "invalid type: integer `5`, expected struct Strict at line 1 column 1"
+    assert error_of<Strict>("") == "EOF while parsing a value at line 1 column 0"
+    assert error_of<Strict>("{\"a\":1,\n}") == "trailing comma at line 2 column 1"
+    assert error_of<Strict>("{\"a\" 1}") == "expected `:` at line 1 column 6"
+    assert error_of<Strict>("{\"a\":1} x") == "trailing characters at line 1 column 9"
+    assert error_of<Strict>("{\"a\":tru}") == "expected ident at line 1 column 9"
+}
