@@ -26,6 +26,8 @@ pub struct Built {
     pub upper: Vec<BuiltLayer>,
     /// Where searches start: a place in the smallest layer.
     pub entry: u32,
+    /// The score of the vectors with themselves. For `Dot`, of the longest one.
+    pub top: f32,
 }
 
 /// The ids of the nodes of upper layer `level`.

@@ -71,10 +71,12 @@ priv fn compare_blocks(a: Group, x: u64, b: Group, y: u64, mut out: [f32]) {
             four_by_four(rows[i * n..(i + SIDE) * n], others[j * n..(j + SIDE) * n], n, mut sums)
             let units = std.simd.f32x4.load_slice(b.units, y * BLOCK + j)
             let offsets = std.simd.f32x4.load_slice(b.offsets, y * BLOCK + j)
+            let extras = std.simd.f32x4.load_slice(b.extras, y * BLOCK + j)
             for r in 0..SIDE {
                 let row = x * BLOCK + i + r
                 let dots = std.simd.i32x4.to_f32(std.simd.i32x4.load_slice(sums, r * SIDE))
-                let scores = dots * units * std.simd.f32x4.splat(a.units[row]) + offsets + std.simd.f32x4.splat(a.offsets[row])
+                let own = offsets + std.simd.f32x4.splat(a.offsets[row]) + extras * std.simd.f32x4.splat(a.extras[row])
+                let scores = dots * units * std.simd.f32x4.splat(a.units[row]) + own
                 std.simd.f32x4.store_slice(scores, mut out, (i + r) * BLOCK + j)
             }
             j = j + SIDE
@@ -201,9 +203,9 @@ pub fn Codes.score_eight(c: Codes, id: u32, others: [u32], mut out: [f32]) requi
         std.simd.i32x4.reduce_add(s4), std.simd.i32x4.reduce_add(s5),
         std.simd.i32x4.reduce_add(s6), std.simd.i32x4.reduce_add(s7),
     ]
-    let (unit, offset) = (c.units[id.to_u64()], c.offsets[id.to_u64()])
+    let (unit, offset, extra) = (c.units[id.to_u64()], c.offsets[id.to_u64()], c.extras[id.to_u64()])
     for k in 0..others.len() {
         let other = others[k].to_u64()
-        out[k] = sums[k].to_f32() * unit * c.units[other] + offset + c.offsets[other]
+        out[k] = sums[k].to_f32() * unit * c.units[other] + offset + c.offsets[other] + extra * c.extras[other]
     }
 }

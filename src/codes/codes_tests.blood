@@ -16,9 +16,23 @@ priv fn codes_of(floats: [f32], dim: u64, metric: blooddb.math.Metric) -> Codes 
     Codes.from_rows(blooddb.math.Rows { bytes: stored(floats), dim, number: .F32 }, metric)
 }
 
-/// The score of two rows by the definition, in the form the engine uses: higher is nearer.
-priv fn true_score(rows: [f32], dim: u64, metric: blooddb.math.Metric, a: u64, b: u64) -> f32 {
+priv fn square_of(rows: [f32], dim: u64, a: u64) -> f64 {
     let sum = 0.0f64
+    for x in rows[a * dim..(a + 1) * dim] { sum = sum + x.to_f64() * x.to_f64() }
+    sum
+}
+
+/// The number that a row needs to be as long as the longest one.
+priv fn extra_of(rows: [f32], dim: u64, a: u64) -> f64 {
+    let most = 0.0f64
+    for i in 0..rows.len() / dim { most = std.num.max<f64>(most, square_of(rows, dim, i)) }
+    (most - square_of(rows, dim, a)).sqrt()
+}
+
+/// The score of two rows by the definition, in the form the engine uses: higher is nearer. For
+/// `Dot`, with their extra numbers.
+priv fn true_score(rows: [f32], dim: u64, metric: blooddb.math.Metric, a: u64, b: u64) -> f32 {
+    let sum = if metric == .Dot { extra_of(rows, dim, a) * extra_of(rows, dim, b) } else { 0.0f64 }
     for i in 0..dim {
         let (x, y) = (rows[a * dim + i].to_f64(), rows[b * dim + i].to_f64())
         sum = sum + if metric == .Dot { x * y } else { -0.5f64 * (x - y) * (x - y) }
