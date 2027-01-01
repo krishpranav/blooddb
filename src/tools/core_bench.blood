@@ -1,0 +1,94 @@
+/// Times the search core on its own: no network, no JSON, one search per processor at a time.
+///
+///     core_bench FOLDER [DEGREE FIRST SECOND NEAR RESERVE SLACK]
+namespace blooddb.tools
+
+priv const LIMIT: u64 = 10
+priv const TRUTH_WIDTH: u64 = 100
+priv const ROUNDS: u64 = 5
+priv const QUERIES_PER_TASK: u64 = 25
+priv const NS_PER_SEC: f64 = 1000000000.0
+
+priv fn argument(i: u64, otherwise: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.arg(i) { .Some(text) => text, .None => otherwise }
+}
+
+priv fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / NS_PER_SEC }
+
+/// Test vectors, queries, and the true nearest vectors of each query.
+priv struct Data { dim: u64, rows: Vec<f32>, queries: Vec<f32>, truth: Vec<u32> }
+
+priv fn Data.count(d: Data) -> u64 { d.truth.len() / TRUTH_WIDTH }
+priv fn Data.query(d: Data, i: u64) -> [f32] { d.queries[i * d.dim..(i + 1) * d.dim] }
+
+priv fn read_data(folder: str) -> Data needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let rows = read_floats("$folder/base.f32")?
+    let queries = read_floats("$folder/query.f32")?
+    let truth = read_ids("$folder/truth.u32")?
+    let dim = queries.len() / (truth.len() / TRUTH_WIDTH)
+    std.tasks.par_for_chunks_mut(mut rows.view_of_mut(), dim, |_: u64, mut v: [f32]| -> () { blooddb.math.normalize(mut v) })
+    std.tasks.par_for_chunks_mut(mut queries.view_of_mut(), dim, |_: u64, mut v: [f32]| -> () { blooddb.math.normalize(mut v) })
+    Data { dim, rows, queries, truth }
+}
+
+/// The share of the true best ten in the answers to the first queries.
+priv fn recall(d: Data, answers: [Vec<blooddb.graph.Hit>]) -> f64 {
+    let found = 0u64
+    for q in 0..answers.len() {
+        let want = d.truth[q * TRUTH_WIDTH..q * TRUTH_WIDTH + LIMIT].to_vec()
+        for hit in answers[q] { if want.contains(hit.id) { found = found + 1 } }
+    }
+    found.to_f64() / (answers.len() * LIMIT).to_f64()
+}
+
+priv fn describe(layer: blooddb.graph.Layer, start: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cut_off = 0u64
+    for is_met in layer.reachable(start) { if !is_met { cut_off = cut_off + 1 } }
+    std.sys.Stdio.write_out("layer of ${layer.len()}: ${layer.mean_links()} links each, $cut_off not reachable\n")?
+}
+
+/// Runs every query at one effort, first on all processors and then one by one.
+priv fn measure(d: Data, x: blooddb.graph.Index, effort: blooddb.graph.Effort) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count = d.count()
+    let nodes = d.rows.len() / d.dim
+    let parts: Vec<u64> = [i * QUERIES_PER_TASK for i in 0..count * ROUNDS / QUERIES_PER_TASK]
+    let began = std.perf.now_ns()
+    let answers = std.tasks.par_map_dynamic(parts, 1, |from: u64| -> Vec<Vec<blooddb.graph.Hit>> {
+        let walker = blooddb.graph.Walker.new(nodes)
+        [x.find(mut walker, d.rows, d.query(i % count), LIMIT, effort) for i in from..from + QUERIES_PER_TASK]
+    })
+    let busy = seconds_since(began)
+    let first: Vec<Vec<blooddb.graph.Hit>> = []
+    for part in move answers { for a in move part { if first.len() < count { first.push(a) } } }
+    let walker = blooddb.graph.Walker.new(nodes)
+    let scored = 0u64
+    let alone = std.perf.now_ns()
+    for i in 0..count {
+        let _ = x.find(mut walker, d.rows, d.query(i), LIMIT, effort)
+        scored = scored + walker.scored()
+    }
+    let each = seconds_since(alone) * 1000000.0 / count.to_f64()
+    std.sys.Stdio.write_out("walk=${effort.walk} check=${effort.check} reach=${effort.reach} recall=${recall(d, first)} qps=${((count * ROUNDS).to_f64() / busy).to_u64()} alone=${each.to_u64()}us scored=${scored / count}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let usual = blooddb.graph.BuildOptions {}
+    let options = blooddb.graph.BuildOptions {
+        degree: std.num.parse_u64(argument(1, "${usual.degree}"))?,
+        first_spread: std.num.parse_u64(argument(2, "${usual.first_spread}"))?,
+        second_spread: std.num.parse_u64(argument(3, "${usual.second_spread}"))?,
+        near: std.num.parse_u64(argument(4, "${usual.near}"))?,
+        reserve: std.num.parse_u64(argument(5, "${usual.reserve}"))?,
+        slack: std.num.parse_f64(argument(6, "${usual.slack}"))?.to_f32(),
+    }
+    provide { std.tasks.PoolTasks } {
+        let d = read_data(argument(0, ".data/cohere100k"))?
+        let start = std.perf.now_ns()
+        let x = blooddb.graph.Index.build(d.rows, d.dim, .Dot, true, options)
+        std.sys.Stdio.write_out("${d.rows.len() / d.dim} vectors, ${d.dim} numbers: built in ${seconds_since(start)}s\n")?
+        describe(x.graph().bottom(), x.graph().entry_id())?
+        for reach in [1.05f32, 1.08f32, 1.1f32, 1.12f32, 1.14f32, 1.16f32, 1.2f32, 1.25f32, 1.3f32] {
+            measure(d, x, blooddb.graph.Effort { walk: 400, check: 100, reach })?
+        }
+    }
+}

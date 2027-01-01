@@ -1,0 +1,7 @@
+namespace blooddb.math
+
+/// How two vectors are compared. Cosine similarity is `Dot` over vectors scaled to length 1.
+///
+/// Inside the search engine a higher score is always nearer, so distances are made negative.
+@derive(Eq, Show, Copy)
+pub enum Metric { Dot, Euclid, Manhattan }

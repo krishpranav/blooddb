@@ -1,0 +1,21 @@
+namespace blooddb.math
+
+test "ranks order scores like the scores themselves, and turn back into them" {
+    let scores = [LOWEST_SCORE, -2.5f32, -1.0f32, -0.25f32, 0.0f32, 0.1f32, 0.9f32, 1.0f32, 7.0f32]
+    for i in 0..scores.len() {
+        assert score_of(rank_of(scores[i])) == scores[i]
+        if i > 0 { assert rank_of(scores[i - 1]) < rank_of(scores[i]) }
+    }
+}
+
+test "both zeros are the same score" { assert rank_of(-0.0f32) == rank_of(0.0f32) }
+
+test "a better score wins, then the lower id" {
+    assert pack(9, 0.5f32) > pack(1, 0.4f32)
+    assert pack(1, 0.5f32) > pack(2, 0.5f32)
+    for id in [0u32, 1, 77, 0xFFFF_FFFE] {
+        assert packed_id(pack(id, -0.25f32)) == id
+        assert packed_score(pack(id, -0.25f32)) == -0.25f32
+        assert pack(id, LOWEST_SCORE) != 0
+    }
+}

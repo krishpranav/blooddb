@@ -1,0 +1,209 @@
+/// Comparing groups of rounded vectors, every row with every row.
+///
+/// Rows are compared in blocks that fit into the processor's nearest cache, sixteen pairs at a
+/// time, so nearly all the time goes into multiplying rather than waiting for memory.
+namespace blooddb.codes
+
+/// Rows per block.
+priv const BLOCK: u64 = 32
+priv const SIDE: u64 = 4
+priv const LANES: u64 = 8
+
+/// The dot products of four rows of `n` bytes in `a` with four in `b`, row by row.
+@overflow(wrap)
+priv fn four_by_four(a: [u8], b: [u8], n: u64, mut out: [i32]) {
+    let (a0, a1, a2, a3) = (a[0..n], a[n..2 * n], a[2 * n..3 * n], a[3 * n..4 * n])
+    let (b0, b1, b2, b3) = (b[0..n], b[n..2 * n], b[2 * n..3 * n], b[3 * n..4 * n])
+    let zero = std.simd.i32x4.splat(0i32)
+    let (s00, s01, s02, s03) = (zero, zero, zero, zero)
+    let (s10, s11, s12, s13) = (zero, zero, zero, zero)
+    let (s20, s21, s22, s23) = (zero, zero, zero, zero)
+    let (s30, s31, s32, s33) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + STEP <= n {
+        let (x0, x1) = (std.simd.i8x16.load(a0, i), std.simd.i8x16.load(a1, i))
+        let (x2, x3) = (std.simd.i8x16.load(a2, i), std.simd.i8x16.load(a3, i))
+        let (y0, y1) = (std.simd.i8x16.load(b0, i), std.simd.i8x16.load(b1, i))
+        let (y2, y3) = (std.simd.i8x16.load(b2, i), std.simd.i8x16.load(b3, i))
+        s00 = std.simd.i8x16.sdot(s00, x0, y0)
+        s01 = std.simd.i8x16.sdot(s01, x0, y1)
+        s02 = std.simd.i8x16.sdot(s02, x0, y2)
+        s03 = std.simd.i8x16.sdot(s03, x0, y3)
+        s10 = std.simd.i8x16.sdot(s10, x1, y0)
+        s11 = std.simd.i8x16.sdot(s11, x1, y1)
+        s12 = std.simd.i8x16.sdot(s12, x1, y2)
+        s13 = std.simd.i8x16.sdot(s13, x1, y3)
+        s20 = std.simd.i8x16.sdot(s20, x2, y0)
+        s21 = std.simd.i8x16.sdot(s21, x2, y1)
+        s22 = std.simd.i8x16.sdot(s22, x2, y2)
+        s23 = std.simd.i8x16.sdot(s23, x2, y3)
+        s30 = std.simd.i8x16.sdot(s30, x3, y0)
+        s31 = std.simd.i8x16.sdot(s31, x3, y1)
+        s32 = std.simd.i8x16.sdot(s32, x3, y2)
+        s33 = std.simd.i8x16.sdot(s33, x3, y3)
+        i = i + STEP
+    }
+    store_sums(s00, s01, s02, s03, mut out, 0)
+    store_sums(s10, s11, s12, s13, mut out, 4)
+    store_sums(s20, s21, s22, s23, mut out, 8)
+    store_sums(s30, s31, s32, s33, mut out, 12)
+}
+
+@inline
+priv fn store_sums(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>, mut out: [i32], at: u64) {
+    out[at] = std.simd.i32x4.reduce_add(a)
+    out[at + 1] = std.simd.i32x4.reduce_add(b)
+    out[at + 2] = std.simd.i32x4.reduce_add(c)
+    out[at + 3] = std.simd.i32x4.reduce_add(d)
+}
+
+/// Scores every row of block `x` of `a` against every row of block `y` of `b`: the score of the
+/// `i`-th and the `j`-th goes to `out[i * BLOCK + j]`.
+priv fn compare_blocks(a: Group, x: u64, b: Group, y: u64, mut out: [f32]) {
+    let n = a.stride
+    let rows = a.numbers[x * BLOCK * n..(x + 1) * BLOCK * n]
+    let others = b.numbers[y * BLOCK * n..(y + 1) * BLOCK * n]
+    let sums = Vec.filled<i32>(SIDE * SIDE, 0i32)
+    let i = 0u64
+    while i < BLOCK {
+        let j = 0u64
+        while j < BLOCK {
+            four_by_four(rows[i * n..(i + SIDE) * n], others[j * n..(j + SIDE) * n], n, mut sums)
+            let units = std.simd.f32x4.load_slice(b.units, y * BLOCK + j)
+            let offsets = std.simd.f32x4.load_slice(b.offsets, y * BLOCK + j)
+            for r in 0..SIDE {
+                let row = x * BLOCK + i + r
+                let dots = std.simd.i32x4.to_f32(std.simd.i32x4.load_slice(sums, r * SIDE))
+                let scores = dots * units * std.simd.f32x4.splat(a.units[row]) + offsets + std.simd.f32x4.splat(a.offsets[row])
+                std.simd.f32x4.store_slice(scores, mut out, (i + r) * BLOCK + j)
+            }
+            j = j + SIDE
+        }
+        i = i + SIDE
+    }
+}
+
+/// The best few others of every row, found so far.
+priv struct Best {
+    k: u64,
+    /// `k` packed candidates per row, best first. 0 marks a free place.
+    items: Vec<u64>,
+    /// The score a new candidate of each row must beat.
+    limits: Vec<f32>,
+}
+
+priv fn Best.new(rows: u64, k: u64) -> Best {
+    Best { k, items: Vec.filled<u64>(rows * k, 0u64), limits: Vec.filled<f32>(rows, blooddb.math.LOWEST_SCORE) }
+}
+
+/// Puts a candidate that beats the last one into its place among the candidates of `row`.
+priv fn insert(mut best: Best, row: u64, item: u64) {
+    let from = row * best.k
+    let i = from + best.k - 1
+    while i > from && best.items[i - 1] < item {
+        best.items[i] = best.items[i - 1]
+        i = i - 1
+    }
+    best.items[i] = item
+    let last = best.items[from + best.k - 1]
+    if last != 0 { best.limits[row] = blooddb.math.packed_score(last) }
+}
+
+/// Offers a block of scores: those of the rows from `first_row` against the others from
+/// `first_other`. Others come in rising order, so the lower one wins when scores are equal.
+priv fn keep_best(mut best: Best, scores: [f32], first_row: u64, first_other: u64) {
+    for i in 0..BLOCK {
+        let row = first_row + i
+        let line = scores[i * BLOCK..(i + 1) * BLOCK]
+        let j = 0u64
+        while j < BLOCK {
+            let better = std.simd.f32x8.load_slice(line, j) > std.simd.f32x8.splat(best.limits[row])
+            let mask = std.simd.boolx8.bitmask(better)
+            while mask != 0 {
+                let at = j + mask.trailing_zeros().to_u64()
+                mask = mask & (mask - 1)
+                if line[at] > best.limits[row] {
+                    insert(mut best, row, blooddb.math.pack((first_other + at).to_u32(), line[at]))
+                }
+            }
+            j = j + LANES
+        }
+    }
+}
+
+/// For every row of `g`, its `k` best others in `g`: packed candidates, best first, whose ids are
+/// places in the group. 0 fills the places of a row with fewer than `k` others.
+pub fn nearest_within(g: Group, k: u64) -> Vec<u64> requires k > 0 {
+    let blocks = (g.len + BLOCK - 1) / BLOCK
+    let best = Best.new(blocks * BLOCK, k)
+    let scores = Vec.filled<f32>(BLOCK * BLOCK, 0.0f32)
+    let turned = Vec.filled<f32>(BLOCK * BLOCK, 0.0f32)
+    for x in 0..blocks {
+        for y in x..blocks {
+            compare_blocks(g, x, g, y, mut scores)
+            if x == y {
+                for i in 0..BLOCK { scores[i * BLOCK + i] = blooddb.math.LOWEST_SCORE }
+                keep_best(mut best, scores, x * BLOCK, x * BLOCK)
+                continue
+            }
+            keep_best(mut best, scores, x * BLOCK, y * BLOCK)
+            for i in 0..BLOCK { for j in 0..BLOCK { turned[j * BLOCK + i] = scores[i * BLOCK + j] } }
+            keep_best(mut best, turned, y * BLOCK, x * BLOCK)
+        }
+    }
+    best.items.truncate(g.len * k)
+    best.items
+}
+
+/// For every row of `g`, the `k` best rows of `others`, in the same form.
+pub fn nearest_among(g: Group, others: Group, k: u64) -> Vec<u64> requires k > 0 && g.stride == others.stride {
+    let blocks = (g.len + BLOCK - 1) / BLOCK
+    let best = Best.new(blocks * BLOCK, k)
+    let scores = Vec.filled<f32>(BLOCK * BLOCK, 0.0f32)
+    for x in 0..blocks {
+        for y in 0..(others.len + BLOCK - 1) / BLOCK {
+            compare_blocks(g, x, others, y, mut scores)
+            keep_best(mut best, scores, x * BLOCK, y * BLOCK)
+        }
+    }
+    best.items.truncate(g.len * k)
+    best.items
+}
+
+/// The scores of row `id` with up to eight others, written to the front of `out`.
+@overflow(wrap)
+pub fn Codes.score_eight(c: Codes, id: u32, others: [u32], mut out: [f32]) requires others.len() <= 8 && out.len() >= 8 {
+    let n = c.stride
+    let a = c.row(id)
+    let ids = [id, id, id, id, id, id, id, id]
+    for i in 0..others.len() { ids[i] = others[i] }
+    let (b0, b1, b2, b3) = (c.row(ids[0]), c.row(ids[1]), c.row(ids[2]), c.row(ids[3]))
+    let (b4, b5, b6, b7) = (c.row(ids[4]), c.row(ids[5]), c.row(ids[6]), c.row(ids[7]))
+    let zero = std.simd.i32x4.splat(0i32)
+    let (s0, s1, s2, s3) = (zero, zero, zero, zero)
+    let (s4, s5, s6, s7) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + STEP <= n {
+        let x = std.simd.i8x16.load(a, i)
+        s0 = std.simd.i8x16.sdot(s0, x, std.simd.i8x16.load(b0, i))
+        s1 = std.simd.i8x16.sdot(s1, x, std.simd.i8x16.load(b1, i))
+        s2 = std.simd.i8x16.sdot(s2, x, std.simd.i8x16.load(b2, i))
+        s3 = std.simd.i8x16.sdot(s3, x, std.simd.i8x16.load(b3, i))
+        s4 = std.simd.i8x16.sdot(s4, x, std.simd.i8x16.load(b4, i))
+        s5 = std.simd.i8x16.sdot(s5, x, std.simd.i8x16.load(b5, i))
+        s6 = std.simd.i8x16.sdot(s6, x, std.simd.i8x16.load(b6, i))
+        s7 = std.simd.i8x16.sdot(s7, x, std.simd.i8x16.load(b7, i))
+        i = i + STEP
+    }
+    let sums = [
+        std.simd.i32x4.reduce_add(s0), std.simd.i32x4.reduce_add(s1),
+        std.simd.i32x4.reduce_add(s2), std.simd.i32x4.reduce_add(s3),
+        std.simd.i32x4.reduce_add(s4), std.simd.i32x4.reduce_add(s5),
+        std.simd.i32x4.reduce_add(s6), std.simd.i32x4.reduce_add(s7),
+    ]
+    let (unit, offset) = (c.units[id.to_u64()], c.offsets[id.to_u64()])
+    for k in 0..others.len() {
+        let other = others[k].to_u64()
+        out[k] = sums[k].to_f32() * unit * c.units[other] + offset + c.offsets[other]
+    }
+}

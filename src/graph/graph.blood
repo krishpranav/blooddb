@@ -1,0 +1,83 @@
+/// The search graph: every vector is linked to some of its near neighbours, and a search walks
+/// from neighbour to neighbour towards the query.
+namespace blooddb.graph
+
+/// Marks an unused link. Real ids are smaller than this.
+pub const NO_LINK: u32 = 0xFFFF_FFFF
+/// The largest number of vectors in one graph: ids share 32 bits with a flag while searching.
+pub const MAX_NODES: u64 = 0x7FFF_FFFF
+
+/// Links between some of the vectors, which this layer knows by their place in it.
+pub struct Layer {
+    /// The most links a node has.
+    priv degree: u64,
+    /// `degree` links per node, one node after another. A node's used links come first.
+    priv links: Vec<u32>,
+    /// The place of each node in the next lower layer. Empty for the bottom layer.
+    priv below: Vec<u32>,
+}
+
+/// Layers of links. The bottom one holds every vector, and a node's place in it is its id. Each
+/// layer above holds a random part of the one below: fewer nodes means longer links, so a search
+/// crosses the data in a few steps before it looks closely.
+pub struct Graph {
+    priv bottom: Layer,
+    /// The layers above the bottom one, the smallest first.
+    priv upper: Vec<Layer>,
+    /// Where searches start: a place in the smallest layer.
+    priv entry: u32,
+}
+
+pub fn Layer.len(l: Layer) -> u64 { if l.degree == 0 { 0u64 } else { l.links.len() / l.degree } }
+pub fn Layer.degree(l: Layer) -> u64 { l.degree }
+pub fn Layer.links(l: Layer) -> [u32] { l.links }
+pub fn Layer.below(l: Layer) -> [u32] { l.below }
+
+/// The neighbours of the node in place `id`.
+@inline
+pub fn Layer.neighbours(l: Layer, id: u32) -> [u32] {
+    let from = id.to_u64() * l.degree
+    let all = l.links[from..from + l.degree]
+    // Most nodes are full, so look from the end.
+    let used = l.degree
+    while used > 0 && all[used - 1] == NO_LINK { used = used - 1 }
+    all[0..used]
+}
+
+/// How many links the nodes have on average.
+pub fn Layer.mean_links(l: Layer) -> f64 {
+    let used = 0u64
+    for n in l.links { if n != NO_LINK { used = used + 1 } }
+    used.to_f64() / std.num.max<u64>(l.len(), 1).to_f64()
+}
+
+/// Which nodes some path from `start` leads to.
+pub fn Layer.reachable(l: Layer, start: u32) -> Vec<bool> {
+    let met = Vec.filled<bool>(l.len(), false)
+    if l.len() == 0 { return met }
+    let queue: Vec<u32> = [start]
+    met[start.to_u64()] = true
+    let at = 0u64
+    while at < queue.len() {
+        for n in l.neighbours(queue[at]) {
+            if !met[n.to_u64()] {
+                met[n.to_u64()] = true
+                queue.push(n)
+            }
+        }
+        at = at + 1
+    }
+    met
+}
+
+pub fn Graph.len(g: Graph) -> u64 { g.bottom.len() }
+pub fn Graph.bottom(g: Graph) -> view Layer { g.bottom }
+pub fn Graph.upper(g: Graph) -> [Layer] { g.upper }
+pub fn Graph.entry(g: Graph) -> u32 { g.entry }
+
+/// The id in the bottom layer of the node where searches start.
+pub fn Graph.entry_id(g: Graph) -> u32 {
+    let id = g.entry
+    for layer in g.upper { id = layer.below[id.to_u64()] }
+    id
+}

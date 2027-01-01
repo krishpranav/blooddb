@@ -1,0 +1,91 @@
+/// Choosing each vector's links from its candidates.
+namespace blooddb.graph
+
+/// Backlinks are added to this many ranges of vectors at once.
+priv const BACKLINK_TASKS: u64 = 24
+
+/// Picks at most `degree` of the sorted `candidates` as links of one vector and writes them to the
+/// front of `out`. A candidate is passed over if a link already chosen leads towards it: that link
+/// is nearer to the candidate, by a factor of `slack`, than the vector itself is.
+priv fn choose(codes: blooddb.codes.Codes, ids: [u32], candidates: [u64], slack: f32, top: f32, mut out: [u32]) -> u64 {
+    let chosen: Vec<u32> = Vec.with_capacity<u32>(out.len())
+    let scores = Vec.filled<f32>(8, 0.0f32)
+    for item in candidates {
+        if chosen.len() == out.len() { break }
+        let place = blooddb.math.packed_id(item)
+        let id = ids[place.to_u64()]
+        let limit = top - blooddb.math.packed_score(item)
+        let is_covered = false
+        let at = 0u64
+        while at < chosen.len() && !is_covered {
+            let end = std.num.min<u64>(at + 8, chosen.len())
+            codes.score_eight(id, chosen[at..end], mut scores)
+            for i in 0..end - at { if slack * (top - scores[i]) < limit { is_covered = true } }
+            at = end
+        }
+        if is_covered { continue }
+        out[chosen.len()] = place
+        chosen.push(id)
+    }
+    chosen.len()
+}
+
+/// The links of every place, `degree` each.
+priv fn choose_all(codes: blooddb.codes.Codes, ids: [u32], shelves: [Shelf], degree: u64, slack: f32, top: f32) -> Vec<u32> needs { std.tasks.Tasks } {
+    let links = Vec.filled<u32>(ids.len() * degree, NO_LINK)
+    std.tasks.par_for_chunks_mut(mut links.view_of_mut(), PRUNED_PER_TASK * degree, |task: u64, mut part: [u32]| -> () {
+        for i in 0..part.len() / degree {
+            let place = task * PRUNED_PER_TASK + i
+            let candidates = best_first(shelves[place / SHELF], place % SHELF)
+            let _ = choose(codes, ids, candidates, slack, top, mut part[i * degree..(i + 1) * degree])
+        }
+    })
+    links
+}
+
+/// Vectors whose links one task chooses.
+priv const PRUNED_PER_TASK: u64 = 256
+
+@inline
+priv fn has(list: [u32], wanted: u32) -> bool {
+    for x in list { if x == wanted { return true } }
+    false
+}
+
+/// Fills the free links of every node with nodes that link to it, the lowest place first.
+priv fn add_backlinks(links: Vec<u32>, degree: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let count = links.len() / degree
+    let out = links.clone()
+    let size = count / BACKLINK_TASKS + 1
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), size * degree, |task: u64, mut part: [u32]| -> () {
+        let first = task * size
+        let mine = part.len() / degree
+        let used = Vec.filled<u64>(mine, 0u64)
+        for i in 0..mine { while used[i] < degree && part[i * degree + used[i]] != NO_LINK { used[i] = used[i] + 1 } }
+        for from in 0..count {
+            for n in links[from * degree..(from + 1) * degree] {
+                if n == NO_LINK { break }
+                let i = n.to_u64().wrapping_sub(first)
+                if i >= mine || used[i] == degree { continue }
+                let list = part[i * degree..i * degree + used[i]]
+                if has(list, from.to_u32()) { continue }
+                part[i * degree + used[i]] = from.to_u32()
+                used[i] = used[i] + 1
+            }
+        }
+    })
+    out
+}
+
+/// Gives every node without links one to the next node that has some, or to the next node. A walk
+/// that starts at a node without links would end there.
+priv fn link_strays(mut links: Vec<u32>, degree: u64) {
+    let count = links.len() / degree
+    if count < 2 { return }
+    for i in 0..count {
+        if links[i * degree] != NO_LINK { continue }
+        let next = (i + 1) % count
+        while next != i && links[next * degree] == NO_LINK { next = (next + 1) % count }
+        links[i * degree] = if next == i { ((i + 1) % count).to_u32() } else { next.to_u32() }
+    }
+}

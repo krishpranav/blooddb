@@ -1,0 +1,8 @@
+/// A vector database that speaks Qdrant's API, written in Blood.
+Package {
+    name: "blooddb"
+    version: "0.1.0"
+    src: "src"
+    entry: "blooddb.main"
+    toolchain: "0.0.28"
+}

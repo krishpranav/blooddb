@@ -1,0 +1,188 @@
+/// Splitting vectors into small overlapping groups of near neighbours.
+///
+/// Neighbours are then found by comparing every pair within each group, without searching. Some
+/// vectors are picked at random as leaders, every vector joins the groups of its nearest few, and
+/// groups that are still too large are split again. The method is that of PiPNN (arXiv:2602.21247)
+/// as Qdrant uses it.
+namespace blooddb.graph
+
+/// The most vectors in a finished group.
+priv const GROUP_MOST: u64 = 1024
+/// Groups with fewer are joined with others at random, so that every vector meets enough others.
+priv const GROUP_LEAST: u64 = 256
+/// One vector in this many leads a group.
+priv const LEADER_SHARE: u64 = 100
+priv const LEADERS_MOST: u64 = 1000
+/// Groups still too large after this many splits are cut at random.
+priv const DEPTH_MOST: u64 = 16
+/// A split has failed if a group keeps this many tenths of its vectors, and after this many failed
+/// splits in a row a group is cut at random: vectors that all look the same can't be separated.
+priv const STALL_TENTHS: u64 = 9
+priv const STALLS_MOST: u64 = 2
+/// Vectors compared with the leaders by one task.
+priv const ROWS_PER_TASK: u64 = 512
+
+/// A group that is still too large.
+priv struct Part {
+    places: Vec<u32>,
+    depth: u64,
+    seed: u64,
+    /// Failed splits in a row.
+    stalls: u64,
+}
+
+/// What splitting a part gives.
+priv struct Split { groups: Vec<Vec<u32>>, parts: Vec<Part> }
+
+/// Some rows of one part, to be compared with the part's leaders.
+@derive(Copy)
+priv struct Job { part: u64, from: u64, to: u64 }
+
+/// How many leaders each vector follows at this depth.
+priv fn followed(spread: [u64], depth: u64, leaders: u64) -> u64 {
+    let wanted = if depth < spread.len() { spread[depth] } else { 1u64 }
+    std.num.clamp<u64>(wanted, 1, leaders)
+}
+
+/// The leaders of a part: one from each of as many equal runs of its vectors.
+priv fn pick_leaders(places: [u32], mut random: std.rand.Rng) -> Vec<u32> {
+    let count = std.num.clamp<u64>((places.len() + LEADER_SHARE - 1) / LEADER_SHARE, 2, LEADERS_MOST)
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        let (from, to) = (places.len() * i / count, places.len() * (i + 1) / count)
+        out.push(places[from + random.below(to - from)])
+    }
+    out
+}
+
+/// Cuts `places` at random into as few groups of at most `GROUP_MOST` as possible.
+priv fn cut(move places: Vec<u32>, mut random: std.rand.Rng, mut out: Vec<Vec<u32>>) {
+    random.shuffle(mut places.view_of_mut())
+    let count = (places.len() + GROUP_MOST - 1) / GROUP_MOST
+    for i in 0..count {
+        let piece = places[places.len() * i / count..places.len() * (i + 1) / count].to_vec()
+        piece.sort()
+        out.push(piece)
+    }
+}
+
+/// Joins small groups at random into groups of at most `GROUP_MOST`, dropping repeats.
+priv fn join_small(move small: Vec<Vec<u32>>, mut random: std.rand.Rng, mut out: Vec<Vec<u32>>) {
+    random.shuffle(mut small.view_of_mut())
+    let joined: Vec<u32> = []
+    for group in small {
+        if joined.len() + group.len() > GROUP_MOST {
+            joined.sort()
+            joined.dedup()
+            out.push(joined)
+            joined = []
+        }
+        for place in group { joined.push(place) }
+    }
+    if joined.len() > 0 {
+        joined.sort()
+        joined.dedup()
+        out.push(joined)
+    }
+}
+
+/// Splits `p` by the leaders its vectors follow: `nearest` holds `follow` packed leaders per vector.
+priv fn split(p: Part, nearest: [u16], follow: u64, leaders: u64, mut random: std.rand.Rng) -> Split {
+    let sizes = Vec.filled<u64>(leaders, 0u64)
+    for l in nearest { if l != NO_LEADER { sizes[l.to_u64()] = sizes[l.to_u64()] + 1 } }
+    let clusters: Vec<Vec<u32>> = [Vec.with_capacity<u32>(n) for n in sizes]
+    let strays: Vec<u32> = []
+    for i in 0..p.places.len() {
+        let found = false
+        for l in nearest[i * follow..(i + 1) * follow] {
+            if l == NO_LEADER { break }
+            clusters[l.to_u64()].push(p.places[i])
+            found = true
+        }
+        if !found { strays.push(p.places[i]) }
+    }
+    let out = Split { groups: [], parts: [] }
+    let small: Vec<Vec<u32>> = []
+    for cluster in move clusters {
+        if cluster.len() == 0 { continue }
+        if cluster.len() < GROUP_LEAST { small.push(cluster) }
+        else if cluster.len() <= GROUP_MOST { out.groups.push(cluster) }
+        else {
+            let is_stalled = cluster.len() * 10 >= p.places.len() * STALL_TENTHS
+            let stalls = if is_stalled { p.stalls + 1 } else { 0u64 }
+            if p.depth + 1 >= DEPTH_MOST || stalls >= STALLS_MOST { cut(move cluster, mut random, mut out.groups) }
+            else { out.parts.push(Part { places: cluster, depth: p.depth + 1, seed: random.next(), stalls }) }
+        }
+    }
+    if strays.len() > 0 { cut(move strays, mut random, mut out.groups) }
+    join_small(move small, mut random, mut out.groups)
+    out
+}
+
+/// No leader: every score was unusable.
+priv const NO_LEADER: u16 = 0xFFFF
+
+/// The leaders the rows of `job` follow, nearest first, `follow` for each.
+priv fn follow_leaders(codes: blooddb.codes.Codes, ids: [u32], leaders: blooddb.codes.Group, follow: u64) -> Vec<u16> {
+    let rows = blooddb.codes.Group.new(codes.stride())
+    rows.fill(codes, ids)
+    [
+        if item == 0 { NO_LEADER } else { blooddb.math.packed_id(item).to_u16() }
+        for item in blooddb.codes.nearest_among(rows, leaders, follow)
+    ]
+}
+
+/// Splits the places of `ids`, which are rows of `codes`, into overlapping groups of at most
+/// `GROUP_MOST` places, each in rising order. Every place is in at least one. `spread` is how many
+/// leaders a vector follows in the first split, the second and so on, and 1 after that.
+priv fn split_into_groups(codes: blooddb.codes.Codes, ids: [u32], spread: [u64], seed: u64) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let all: Vec<u32> = [i.to_u32() for i in 0..ids.len()]
+    if ids.len() <= GROUP_MOST { return [all] }
+    let groups: Vec<Vec<u32>> = []
+    let parts: Vec<Part> = [Part { places: all, depth: 0, seed, stalls: 0 }]
+    while parts.len() > 0 {
+        let now: view Vec<Part> = parts
+        let numbers: Vec<u64> = [i for i in 0..now.len()]
+        let leaders = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> blooddb.codes.Group {
+            let random = std.rand.seeded(now[i].seed)
+            let chosen: Vec<u32> = [ids[place.to_u64()] for place in pick_leaders(now[i].places, mut random)]
+            let g = blooddb.codes.Group.new(codes.stride())
+            g.fill(codes, chosen)
+            g
+        })
+        let jobs: Vec<Job> = []
+        for i in 0..now.len() {
+            for r in ranges(now[i].places.len(), ROWS_PER_TASK) { jobs.push(Job { part: i, from: r.0, to: r.1 }) }
+        }
+        let nearest = std.tasks.par_map_dynamic(jobs, 1, |job: Job| -> Vec<u16> {
+            let p: view Part = now[job.part]
+            let rows: Vec<u32> = [ids[place.to_u64()] for place in p.places[job.from..job.to]]
+            follow_leaders(codes, rows, leaders[job.part], followed(spread, p.depth, leaders[job.part].len()))
+        })
+        let first_job: Vec<u64> = [0]
+        for i in 0..now.len() { first_job.push(first_job[i] + (now[i].places.len() + ROWS_PER_TASK - 1) / ROWS_PER_TASK) }
+        let splits = std.tasks.par_map_dynamic(numbers, 1, |i: u64| -> Split {
+            let p: view Part = now[i]
+            let follow = followed(spread, p.depth, leaders[i].len())
+            let slots: Vec<u16> = Vec.with_capacity<u16>(p.places.len() * follow)
+            for j in first_job[i]..first_job[i + 1] { for l in nearest[j] { slots.push(l) } }
+            let random = std.rand.seeded(p.seed)
+            // The leaders used the first draws.
+            let _ = pick_leaders(p.places, mut random)
+            split(p, slots, follow, leaders[i].len(), mut random)
+        })
+        let next: Vec<Part> = []
+        for s in move splits {
+            let Split { groups: finished, parts: rest } = move s
+            groups.append_move(move finished)
+            next.append_move(move rest)
+        }
+        parts = next
+    }
+    groups
+}
+
+/// Splits `count` items into ranges of at most `size`.
+priv fn ranges(count: u64, size: u64) -> Vec<(u64, u64)> {
+    [(i * size, std.num.min<u64>((i + 1) * size, count)) for i in 0..(count + size - 1) / size]
+}

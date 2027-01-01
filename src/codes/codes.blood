@@ -1,0 +1,121 @@
+/// Vectors rounded to 8-bit numbers, for building graphs.
+///
+/// Building compares every vector with thousands of others. Rounded vectors take a quarter of the
+/// memory and the processor multiplies four times as many of their numbers at once, while a score
+/// stays within about a thousandth of the true one: close enough to choose neighbours by.
+namespace blooddb.codes
+
+/// Bytes handled by one step of the comparing loops. Rows are padded with zeros to a multiple.
+priv const STEP: u64 = 16
+/// The largest rounded number.
+priv const TOP: f32 = 127.0
+/// Rows handled by one task.
+priv const TASK_ROWS: u64 = 1024
+
+/// The rounded vectors. The score of rows `a` and `b` is
+/// `unit[a] * unit[b] * (numbers[a] . numbers[b]) + offset[a] + offset[b]`.
+pub struct Codes {
+    priv dim: u64,
+    /// Bytes per row.
+    priv stride: u64,
+    /// Signed 8-bit numbers.
+    priv numbers: Vec<u8>,
+    /// What one step of a row's numbers is worth.
+    priv units: Vec<f32>,
+    priv offsets: Vec<f32>,
+}
+
+pub fn Codes.len(c: Codes) -> u64 { c.units.len() }
+pub fn Codes.stride(c: Codes) -> u64 { c.stride }
+
+/// The bytes of row `id`.
+@inline
+pub fn Codes.row(c: Codes, id: u32) -> [u8] {
+    let at = id.to_u64() * c.stride
+    c.numbers[at..at + c.stride]
+}
+
+/// The largest size of a number in `v`, or 0 if `v` has no usable direction.
+priv fn reach(v: [f32]) -> f32 {
+    let top = 0.0f32
+    for x in v { if x.abs() > top { top = x.abs() } }
+    if top < std.f32.from_bits(0x7F80_0000) { top } else { 0.0f32 }
+}
+
+/// Writes `v` as whole steps of `unit`. The rest of `out` stays zero.
+priv fn round_into(v: [f32], unit: f32, mut out: [u8]) {
+    if !(unit > 0.0f32) { return }
+    let per_step = 1.0f32 / unit
+    for i in 0..v.len() {
+        let steps = v[i] * per_step
+        out[i] = (steps + if steps < 0.0f32 { -0.5f32 } else { 0.5f32 }).to_i8().to_u8()
+    }
+}
+
+/// Rounds `rows`, each `dim` floats. For `Manhattan` the scores are those of `Euclid`, which ranks
+/// neighbours almost the same way.
+pub fn Codes.from_rows(rows: [f32], dim: u64, metric: blooddb.math.Metric) -> Codes needs { std.tasks.Tasks }
+    requires dim > 0 && rows.len() % dim == 0 {
+    let count = rows.len() / dim
+    let stride = (dim + STEP - 1) / STEP * STEP
+    let units = Vec.filled<f32>(count, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut units.view_of_mut(), TASK_ROWS, |task: u64, mut part: [f32]| -> () {
+        for i in 0..part.len() {
+            let at = (task * TASK_ROWS + i) * dim
+            part[i] = reach(rows[at..at + dim]) / TOP
+        }
+    })
+    let steps: view Vec<f32> = units
+    let numbers = Vec.filled<u8>(count * stride, 0u8)
+    std.tasks.par_for_chunks_mut(mut numbers.view_of_mut(), TASK_ROWS * stride, |task: u64, mut part: [u8]| -> () {
+        for i in 0..part.len() / stride {
+            let id = task * TASK_ROWS + i
+            round_into(rows[id * dim..(id + 1) * dim], steps[id], mut part[i * stride..(i + 1) * stride])
+        }
+    })
+    let offsets = Vec.filled<f32>(count, 0.0f32)
+    if metric != .Dot {
+        std.tasks.par_for_chunks_mut(mut offsets.view_of_mut(), TASK_ROWS, |task: u64, mut part: [f32]| -> () {
+            for i in 0..part.len() {
+                let at = (task * TASK_ROWS + i) * dim
+                part[i] = -0.5f32 * blooddb.math.dot(rows[at..at + dim], rows[at..at + dim])
+            }
+        })
+    }
+    Codes { dim, stride, numbers, units, offsets }
+}
+
+/// Some of the rows, copied next to one another: comparing them with each other then reads memory
+/// in order. Padded with rows that never win to a whole number of blocks.
+pub struct Group {
+    priv stride: u64,
+    priv len: u64,
+    priv numbers: Vec<u8>,
+    priv units: Vec<f32>,
+    priv offsets: Vec<f32>,
+}
+
+/// An empty group for rows of `stride` bytes.
+pub fn Group.new(stride: u64) -> Group { Group { stride, len: 0, numbers: [], units: [], offsets: [] } }
+pub fn Group.len(g: Group) -> u64 { g.len }
+
+/// Replaces the group's rows with the rows `ids` of `c`.
+pub fn Group.fill(mut g: Group, c: Codes, ids: [u32]) requires g.stride == c.stride {
+    let room = (ids.len() + BLOCK - 1) / BLOCK * BLOCK
+    if g.units.len() < room {
+        g.numbers = Vec.filled<u8>(room * g.stride, 0u8)
+        g.units = Vec.filled<f32>(room, 0.0f32)
+        g.offsets = Vec.filled<f32>(room, blooddb.math.LOWEST_SCORE)
+    }
+    g.len = ids.len()
+    for i in 0..ids.len() {
+        let id = ids[i].to_u64()
+        let _ = std.slice.copy_bytes(mut g.numbers[i * g.stride..(i + 1) * g.stride], c.row(ids[i]))
+        g.units[i] = c.units[id]
+        g.offsets[i] = c.offsets[id]
+    }
+    for i in ids.len()..room {
+        g.units[i] = 0.0f32
+        g.offsets[i] = blooddb.math.LOWEST_SCORE
+    }
+}

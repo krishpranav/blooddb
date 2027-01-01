@@ -1,0 +1,109 @@
+namespace blooddb.sketch
+
+priv fn noise(seed: u64, count: u64) -> Vec<f32> {
+    let random = std.rand.seeded(seed)
+    [((random.next() >> 40).to_f64() / 8388608.0f64 - 1.0f64).to_f32() for _ in 0..count]
+}
+
+/// `count` unit vectors scattered around one shared direction, as embeddings are.
+priv fn embeddings(seed: u64, count: u64, dim: u64) -> Vec<f32> {
+    let shared = noise(seed + 1000, dim)
+    let rows = noise(seed, count * dim)
+    for r in 0..count {
+        for i in 0..dim { rows[r * dim + i] = rows[r * dim + i] + shared[i] }
+        blooddb.math.normalize(mut rows[r * dim..(r + 1) * dim])
+    }
+    rows
+}
+
+test "a rotation keeps lengths and angles, whatever the size" (seed: u64) {
+    for size in [8u64, 16, 512, 640, 768, 1024, 1536, 3072] {
+        let r = Rotation.new(size, seed)
+        let a = noise(seed + 1, size)
+        let b = noise(seed + 2, size)
+        let before = blooddb.math.dot(a, b)
+        let length = blooddb.math.dot(a, a)
+        r.apply(mut a)
+        r.apply(mut b)
+        assert (blooddb.math.dot(a, b) - before).abs() < 0.01f32
+        assert (blooddb.math.dot(a, a) - length).abs() < 0.01f32
+    }
+}
+
+test "a rotation spreads a single spike over every number" {
+    let r = Rotation.new(768, 7)
+    let spike = Vec.filled<f32>(768, 0.0f32)
+    spike[3] = 1.0f32
+    r.apply(mut spike)
+    for x in spike { assert x.abs() < 0.25f32 }
+}
+
+test "centre_of is the average, and zero for no rows" {
+    let c = centre_of([1.0f32, 2.0f32, 3.0f32, 6.0f32], 2)
+    assert c[0] == 2.0f32 && c[1] == 4.0f32
+    let none: [f32] = []
+    let z = centre_of(none, 3)
+    assert z.len() == 3 && z[0] == 0.0f32
+}
+
+test "hits adds up the query's numbers where the sketch has ones" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let bits = Vec.filled<u8>(64, 0u8)
+    let planes = Vec.filled<u8>(256, 0u8)
+    let want = 0u32
+    for i in 0u64..512 {
+        let level = (random.next() >> 60).to_u32()
+        let is_one = random.next() >> 63 == 1
+        if is_one {
+            bits[i / 8] = bits[i / 8] | (1u32 << (i % 8).to_u32()).to_u8()
+            want = want + level
+        }
+        for p in 0u64..4 {
+            let at = (i / 128 * 4 + p) * 16 + i % 128 / 8
+            planes[at] = planes[at] | (((level >> p.to_u32()) & 1) << (i % 8).to_u32()).to_u8()
+        }
+    }
+    assert hits(planes, bits) == want
+}
+
+test "estimates are close to the true dot product" (seed: u64) {
+    for dim in [3u64, 100, 384, 768, 1536] {
+        let rows = embeddings(seed, 200, dim)
+        let s = Sketches.new(centre_of(rows, dim))
+        provide { std.tasks.PoolTasks } { s.encode_all(rows) }
+        assert s.len() == 200
+        let query = embeddings(seed + 5000, 1, dim)
+        let q = s.prepare(query)
+        let worst = 0.0f32
+        for id in 0u32..200 {
+            let want = blooddb.math.dot(query, blooddb.math.row(rows, dim, id))
+            worst = std.num.max<f32>(worst, (s.estimate(q, id) - want).abs())
+        }
+        assert worst < 0.2f32
+    }
+}
+
+test "estimating many at once gives the same as one by one" (seed: u64) {
+    for dim in [8u64, 768, 1000] {
+        let rows = embeddings(seed, 50, dim)
+        let s = Sketches.new(centre_of(rows, dim))
+        provide { std.tasks.PoolTasks } { s.encode_all(rows) }
+        let q = s.prepare(rows[0..dim])
+        for count in 0u64..12 {
+            let ids: Vec<u32> = [((i * 13) % 50).to_u32() for i in 0..count]
+            let out = Vec.filled<f32>(count, 0.0f32)
+            s.estimate_each(q, ids, mut out)
+            for i in 0..count { assert out[i] == s.estimate(q, ids[i]) }
+        }
+    }
+}
+
+test "a vector at the centre is estimated exactly" {
+    let rows = Vec.filled<f32>(64, 0.5f32)
+    let s = Sketches.new(centre_of(rows, 32))
+    provide { std.tasks.PoolTasks } { s.encode_all(rows) }
+    let q = s.prepare(noise(3, 32))
+    let want = blooddb.math.dot(noise(3, 32), rows[0..32])
+    assert (s.estimate(q, 0) - want).abs() < 0.0001f32
+    assert (s.estimate(q, 1) - want).abs() < 0.0001f32
+}

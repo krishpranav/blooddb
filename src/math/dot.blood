@@ -1,0 +1,122 @@
+/// Dot products of 32-bit float vectors, the innermost loop of every full-precision search.
+namespace blooddb.math
+
+/// Vectors scored together by [[dot_each]]. Eight at a time keeps eight memory reads in flight,
+/// which matters more than the arithmetic: a vector outside the cache takes far longer to arrive
+/// than to multiply.
+pub const DOT_BATCH: u64 = 8
+
+priv const LANES: u64 = 8
+
+/// The dot product of `a` and `b`, which must be the same length.
+@overflow(wrap)
+pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
+    let n = a.len()
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let s0 = zero
+    let s1 = zero
+    let s2 = zero
+    let s3 = zero
+    let i = 0u64
+    while i + 4 * LANES <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i = i + 4 * LANES
+    }
+    while i + LANES <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        i = i + LANES
+    }
+    let sum = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
+    while i < n {
+        sum = std.f32.fma(a[i], b[i], sum)
+        i = i + 1
+    }
+    sum
+}
+
+/// The rows of a matrix stored one after another, `dim` floats each.
+@inline
+pub fn row(rows: [f32], dim: u64, id: u32) -> [f32] {
+    let at = id.to_u64() * dim
+    rows[at..at + dim]
+}
+
+@overflow(wrap)
+priv fn dot_eight(query: [f32], rows: [f32], ids: [u32], mut out: [f32]) {
+    let n = query.len()
+    let a = row(rows, n, ids[0])
+    let b = row(rows, n, ids[1])
+    let c = row(rows, n, ids[2])
+    let d = row(rows, n, ids[3])
+    let e = row(rows, n, ids[4])
+    let f = row(rows, n, ids[5])
+    let g = row(rows, n, ids[6])
+    let h = row(rows, n, ids[7])
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let sa = zero
+    let sb = zero
+    let sc = zero
+    let sd = zero
+    let se = zero
+    let sf = zero
+    let sg = zero
+    let sh = zero
+    let i = 0u64
+    while i + LANES <= n {
+        let q = std.simd.f32x8.load_slice(query, i)
+        sa = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(a, i), sa)
+        sb = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(b, i), sb)
+        sc = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(c, i), sc)
+        sd = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(d, i), sd)
+        se = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(e, i), se)
+        sf = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(f, i), sf)
+        sg = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(g, i), sg)
+        sh = std.simd.f32x8.fma(q, std.simd.f32x8.load_slice(h, i), sh)
+        i = i + LANES
+    }
+    out[0] = std.simd.f32x8.reduce_add(sa)
+    out[1] = std.simd.f32x8.reduce_add(sb)
+    out[2] = std.simd.f32x8.reduce_add(sc)
+    out[3] = std.simd.f32x8.reduce_add(sd)
+    out[4] = std.simd.f32x8.reduce_add(se)
+    out[5] = std.simd.f32x8.reduce_add(sf)
+    out[6] = std.simd.f32x8.reduce_add(sg)
+    out[7] = std.simd.f32x8.reduce_add(sh)
+    while i < n {
+        let q = query[i]
+        out[0] = std.f32.fma(q, a[i], out[0])
+        out[1] = std.f32.fma(q, b[i], out[1])
+        out[2] = std.f32.fma(q, c[i], out[2])
+        out[3] = std.f32.fma(q, d[i], out[3])
+        out[4] = std.f32.fma(q, e[i], out[4])
+        out[5] = std.f32.fma(q, f[i], out[5])
+        out[6] = std.f32.fma(q, g[i], out[6])
+        out[7] = std.f32.fma(q, h[i], out[7])
+        i = i + 1
+    }
+}
+
+/// The dot product of `query` with each row in `ids`, written to the front of `out`.
+pub fn dot_each(query: [f32], rows: [f32], ids: [u32], mut out: [f32]) requires out.len() >= ids.len() {
+    let count = ids.len()
+    let i = 0u64
+    while i + DOT_BATCH <= count {
+        dot_eight(query, rows, ids[i..i + DOT_BATCH], mut out[i..i + DOT_BATCH])
+        i = i + DOT_BATCH
+    }
+    while i < count {
+        out[i] = dot(query, row(rows, query.len(), ids[i]))
+        i = i + 1
+    }
+}
+
+/// Scales `v` to length 1, which turns cosine similarity into a plain dot product. A zero vector
+/// has no direction and is left as it is, as Qdrant does.
+pub fn normalize(mut v: [f32]) {
+    let length = dot(v, v).sqrt()
+    if !(length > 0.0f32) { return }
+    for i in 0..v.len() { v[i] = v[i] / length }
+}
