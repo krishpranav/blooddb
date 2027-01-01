@@ -1,0 +1,71 @@
+/// Searching a part along the links between its vectors instead of looking at all of them.
+namespace blooddb.query
+
+/// How a search for near vectors goes about it.
+struct How {
+    /// Every vector is compared, because somebody wants that or there are only a few.
+    is_exact: bool,
+    /// Large parts without links are left out.
+    only_linked: bool,
+    /// With more bytes than this, a part is a large one.
+    large: u64,
+    /// How much effort to make, see [[blooddb.index.VectorIndex.near]].
+    ef: u64,
+}
+
+/// What `hnsw_ef` is if nobody says anything.
+priv const USUAL_EF: u64 = 128
+
+/// `bytes`: how many all vectors with the name `using` have together.
+fn How.of(c: blooddb.store.Config, using: str, bytes: u64, params: Option<blooddb.api.SearchParams>) -> How {
+    let small = c.full_scan_bytes(using)
+    let (is_small, large) = (bytes < small, std.num.max<u64>(small, c.indexing_bytes() ?? u64.MAX))
+    let p = params ?? { return How { is_exact: is_small, only_linked: false, large, ef: USUAL_EF } }
+    How { is_exact: p.exact || is_small, only_linked: p.indexed_only, large, ef: p.hnsw_ef ?? USUAL_EF }
+}
+
+/// The vectors whose points can be seen.
+priv struct Visible { t: view blooddb.segment.Table, v: view blooddb.segment.Vectors }
+impl blooddb.graph.Accept for Visible { fn accepts(a: Visible, id: u32) -> bool { a.t.is_visible(a.v.row(id)) } }
+
+/// Only those whose points a filter lets through.
+priv struct Fitting { t: view blooddb.segment.Table, v: view blooddb.segment.Vectors, m: view blooddb.filter.Matcher }
+impl blooddb.graph.Accept for Fitting { fn accepts(a: Fitting, id: u32) -> bool { let row = a.v.row(id); a.t.is_visible(row) && a.m.has(row) } }
+
+/// A walk with a filter gives up after comparing this part of all vectors, but not before so many.
+/// Then so few points fit that it's quicker to look at each of them.
+priv const MOST_PART: u64 = 16
+priv const MOST_LEAST: u64 = 4096
+
+/// The best rows of a part, packed like those of [[Ready.best_of]]. None if walking isn't possible or
+/// not worth it.
+priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
+    if how.is_exact || v.is_multi || !(r.way is .Nearest) { return .None }
+    let count = v.rows.len()
+    if limit >= count / 4 { return .None }
+    let at = s.o.parts[i].piece.index_of(r.spec.number) ?? { return .None }
+    let x: view blooddb.index.VectorIndex = s.o.parts[i].piece.indexes[at]
+    let t = s.o.parts[i].table
+    let probe = r.probes[0].values
+    let most = std.num.max<u64>(count / MOST_PART, MOST_LEAST)
+    let hits = if !rule.is_all() {
+        let m = blooddb.filter.Matcher.new(rule, t, s.o.schema)
+        x.near_among<Fitting>(v.rows, probe, limit, how.ef, most, Fitting { t, v, m })?
+    } else if t.is_whole() { x.near(v.rows, probe, limit, how.ef) } else { x.near_among<Visible>(v.rows, probe, limit, how.ef, most, Visible { t, v })? }
+    let (best, flip) = (Best.new(limit), r.flip())
+    for h in hits { best.see(blooddb.math.pack(v.row(h.id) ^ flip, h.score)) }
+    .Some(best.list())
+}
+
+/// The best rows of a part, packed.
+fn OneShard.best_in(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, scope: Scope, limit: u64, how: How) -> Vec<u64> {
+    if v.is_sparse && r.way is .Nearest {
+        let rows = scope.rows(s.o, i)
+        return r.best_sparse(v, rows, limit, scope.has_zeros(rows.len(), r.many))
+    }
+    if scope is .Passing(rule) { if s.along_links(r, i, v, rule, limit, how) is .Some(found) { return found } }
+    let rows = scope.rows(s.o, i)
+    let is_bare = s.o.parts[i].piece.index_of(r.spec.number) is .None
+    if how.only_linked && is_bare && rows.len() * v.rows.stride() > how.large { return [] }
+    r.best_of(v, rows, limit)
+}

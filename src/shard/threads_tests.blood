@@ -1,0 +1,119 @@
+/// One shard that many threads use at the same time.
+namespace blooddb.shard
+
+/// How many points there always are.
+priv const ALWAYS: u64 = 60
+/// The threads go on until so many pieces of work are done, but not for more tenths of a second than
+/// that. With less work nobody is ever in the others' way, and the test proves nothing.
+priv const ENOUGH_WORK: u64 = 12
+priv const LONGEST: u64 = 200
+
+/// A shard and what the threads that use it have to tell each other.
+priv struct Busy { shard: Shard, is_over: std.sync.Atomic<bool>, failures: std.sync.Atomic<u64>, worked: std.sync.Atomic<u64> }
+
+priv fn Busy.work_done(b: Busy) -> u64 { std.sync.Atomic.load<u64>(b.worked, .Acquire) }
+priv fn Busy.goes_on(b: Busy) -> bool { !std.sync.Atomic.load<bool>(b.is_over, .Acquire) }
+priv fn Busy.expect(b: Busy, holds: bool) { if !holds { let _ = std.sync.Atomic.fetch_add<u64>(b.failures, 1, .Relaxed) } }
+
+/// A point that says the same number in its vector and in its payload.
+priv fn told(id: u64, n: u64) -> blooddb.segment.NewPoint {
+    blooddb.segment.NewPoint { id: blooddb.api.PointId.number(id), payload: std.bytes.of_str("{\"n\":$n}"), vectors: [blooddb.segment.NewVector { number: 0, values: bytes_of([n.to_f64().to_f32(), 1.0f32]), dims: [] }] }
+}
+
+/// Changes points, several at once. Some of them go and come back with one change.
+priv fn write_on(b: Busy) needs { std.sys.Fs, blooddb.disk.Files } {
+    let random = std.rand.seeded(3)
+    let n = 1u64
+    while b.goes_on() {
+        n = n + 1
+        let points: Vec<blooddb.segment.NewPoint> = [told(random.below(ALWAYS), n) for _ in 0..1 + random.below(5)]
+        b.expect((try b.shard.apply(.Put { points, only: .None, mode: .All })) is .Ok(_))
+    }
+}
+
+/// Saves all the time, with short breaks. Without them the others would hardly ever get their turn, as
+/// each piece of work needs a save of its own.
+priv fn save_on(b: Busy) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } {
+    while b.goes_on() {
+        b.expect((try b.shard.save()) is .Ok(_))
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+priv fn improve_on(b: Busy) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    while b.goes_on() {
+        let did = try b.shard.improve(tiny_aims(), Pace { is_calm: true, is_late: false }, u64.MAX)
+        b.expect(did is .Ok(_))
+        if did == .Ok(true) { let _ = std.sync.Atomic.fetch_add<u64>(b.worked, 1, .Relaxed) }
+    }
+}
+
+/// Reads all points again and again. Each has to be there once, whole, and never older than before.
+priv fn read_on(b: Busy) {
+    let seen = std.Vec.filled<u64>(ALWAYS, 0)
+    while b.goes_on() {
+        let is_right = true
+        b.shard.read(|o: Opened| -> () {
+            let found = std.Vec.filled<u64>(ALWAYS, 0)
+            for p in o.parts {
+                for row in 0..p.table.count().to_u32() {
+                    if !p.table.is_visible(row) { continue }
+                    let id = p.table.id(row).low
+                    found[id] = found[id] + 1
+                    let point = p.table.copy_row(row, o.schema.vectors)
+                    let n = std.f32.from_bits(std.bytes.load_u32_le(point.vectors[0].values, 0)).to_f64().to_u64()
+                    is_right = is_right && point.payload == std.bytes.of_str("{\"n\":$n}") && n >= seen[id]
+                    seen[id] = n
+                }
+            }
+            for n in found { is_right = is_right && n == 1 }
+        })
+        b.expect(is_right)
+    }
+}
+
+priv fn run_thread(move t: (std.sync.Shared<Busy>, u64)) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    let (shared, kind) = move t
+    std.sync.Shared.with<Busy, ()>(shared, |b: Busy| -> () {
+        match kind { 0 => write_on(b), 1 => save_on(b), 2 | 3 => improve_on(b), _ => read_on(b) }
+    })
+    release_busy(move shared)
+}
+
+priv fn release_busy(move b: std.sync.Shared<Busy>) needs { std.sys.Fs } { b.release_with({ move x => let Busy { shard, .. } = move x; shard.close() }) }
+
+@timeout(ms: 60000)
+test "many threads can use a shard while two others merge and link it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Threads.Live, std.sys.Clock.Live, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let folder = "${place.path()}/0"
+        let s = Shard.create(folder, test_schema())?
+        let first: Vec<blooddb.segment.NewPoint> = [told(id, 1) for id in 0..ALWAYS]
+        let is_filled = (try s.apply(.Put { points: first, only: .None, mode: .All })) is .Ok(_)
+        let shared = std.sync.Shared.new<Busy>(Busy { shard: move s, is_over: std.sync.Atomic.new<bool>(false), failures: std.sync.Atomic.new<u64>(0), worked: std.sync.Atomic.new<u64>(0) })
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        for kind in 0u64..6 {
+            match std.sys.Thread.spawn((shared.share(), kind), { move t => run_thread(move t) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let (b, _) = move arg; release_busy(move b) }
+            }
+        }
+        let started = threads.len()
+        let rounds = 0u64
+        while rounds < LONGEST && std.sync.Shared.with<Busy, bool>(shared, |b: Busy| -> bool { b.work_done() < ENOUGH_WORK }) {
+            std.sys.Clock.sleep(std.time.millis(100))
+            rounds = rounds + 1
+        }
+        std.sync.Shared.with<Busy, ()>(shared, |b: Busy| -> () { std.sync.Atomic.store<bool>(b.is_over, true, .Release) })
+        std.Vec.drain_with(move threads) { move t => std.sys.Thread.join<()>(move t) }
+        let (failures, worked) = std.sync.Shared.with<Busy, (u64, u64)>(shared, |b: Busy| -> (u64, u64) { (std.sync.Atomic.load<u64>(b.failures, .Acquire), b.work_done()) })
+        release_busy(move shared)
+        assert is_filled && started == 6
+        assert failures == 0 && worked >= ENOUGH_WORK
+        let again = Shard.open(folder)?
+        let points = read_all(again)
+        again.close()
+        assert points.len() == ALWAYS
+    }
+}

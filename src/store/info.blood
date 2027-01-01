@@ -28,7 +28,10 @@ priv fn count(o: blooddb.shard.Opened) -> Counted {
     for p in o.parts {
         let t = p.table
         for spec in o.schema.vectors {
-            if !(spec.form is .Sparse { .. }) { continue }
+            if !(spec.form is .Sparse { .. }) {
+                if p.piece.index_of(spec.number) is .Some(at) { indexed = indexed + p.piece.indexes[at].count }
+                continue
+            }
             if t.vectors(spec) is .Some(v) { for row in 0..t.count().to_u32() { if t.is_visible(row) && v.slot(row) != blooddb.segment.NOWHERE { indexed = indexed + 1 } } }
         }
         if values.len() == 0 { continue }
@@ -47,22 +50,39 @@ pub fn State.counted(s: State, places: [u64]) -> Counted {
     out
 }
 
+/// How the work on the shards stands.
+priv struct Progress { status: blooddb.api.CollectionStatus, optimizer: blooddb.api.OptimizersStatus, segments: u64 }
+
+/// `wanted`: how many segments the settings want in each shard. That many are shown at least, since
+/// clients expect it, although there may be fewer pieces.
+priv fn State.progress(s: State, wanted: u64) -> Progress {
+    let out = Progress { status: .Green, optimizer: .Ok, segments: 0 }
+    for i in 0..s.slots.len() {
+        let (o, trouble) = std.sync.Shared.with<blooddb.shard.Shard, (blooddb.shard.Outlook, Option<blooddb.shard.Trouble>)>(s.slots[i].shard, |x: blooddb.shard.Shard| -> (blooddb.shard.Outlook, Option<blooddb.shard.Trouble>) { (x.outlook(s.aims), x.trouble()) })
+        out.segments = out.segments + std.num.max<u64>(wanted, o.pieces)
+        if o.is_behind && out.status == .Green { out.status = .Yellow }
+        if trouble is .Some(t) && out.status != .Red { out.status = .Red; out.optimizer = .Error(t.why.clone()) }
+    }
+    out
+}
+
 /// The answer to a question about the collection. `peers`: how many servers there are.
 pub fn State.info(s: State, peers: u64, processors: u64) -> blooddb.api.CollectionInfo {
     let all: Vec<u64> = [i for i in 0..s.slots.len()]
     let counted = s.counted(all)
+    let work = s.progress(segments_wanted(s.config.optimizer_config, processors))
     let payload_schema: blooddb.json.Named<blooddb.api.PayloadIndexInfo> = blooddb.json.Named.none()
     for i in 0..s.schema.fields.len() {
         let f = s.schema.fields[i]
         payload_schema.set(f.path.text(), index_info(f.schema, counted.values[i]))
     }
     blooddb.api.CollectionInfo {
-        status: .Green,
-        optimizer_status: .Ok,
+        status: work.status.clone(),
+        optimizer_status: work.optimizer.clone(),
         warnings: s.config.warnings(peers),
         indexed_vectors_count: .Some(counted.indexed),
         points_count: .Some(counted.points),
-        segments_count: segments_wanted(s.config.optimizer_config, processors) * s.slots.len(),
+        segments_count: work.segments,
         config: s.config.shown(),
         payload_schema,
         update_queue: .Some(blooddb.api.UpdateQueueInfo { length: 0, deferred_points: if s.config.optimizer_config.prevent_unoptimized ?? false { .Some(0) } else { .None } }),

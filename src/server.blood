@@ -1,42 +1,69 @@
 /// Starting and stopping the server.
 namespace blooddb
 
-/// One of the threads that answer requests.
-priv struct Job { server: std.sync.Shared<blooddb.rest.Server>, hub: std.sync.Shared<blooddb.net.Hub> }
+/// What a thread of the server does.
+priv enum Duty {
+    Answering,
+    /// Looking after the server every now and then.
+    Caring,
+    /// Making searches faster, with so many bytes at once at most.
+    Improving(u64),
+}
 
-priv fn answer(move j: Job) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random } {
-    let Job { server, hub } = move j
-    provide { blooddb.rest.Answers(server) } { std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () { h.work() }) }
+priv struct Job { server: std.sync.Shared<blooddb.rest.Server>, hub: std.sync.Shared<blooddb.net.Hub>, duty: Duty }
+
+priv fn Job.finish(move j: Job) needs { std.sys.Fs, std.sys.Net } {
+    let Job { server, hub, .. } = move j
     server.release_with({ move s => s.close() })
     release_hub(move hub)
 }
 
 priv fn release_hub(move h: std.sync.Shared<blooddb.net.Hub>) needs { std.sys.Net } { h.release_with({ move x => x.close() }) }
 
+priv fn answer(j: Job) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random } {
+    provide { blooddb.rest.Answers(j.server) } { std.sync.Shared.with<blooddb.net.Hub, ()>(j.hub, |h: blooddb.net.Hub| -> () { h.work() }) }
+}
+
 /// How often there's a look whether something has to be done.
 priv const ROUND_NS: u64 = 1_000_000_000
 
-/// Does what nobody asks for: looks after the server every now and then.
-priv fn care(move j: Job) needs { blooddb.disk.Files, std.sys.Fs, std.sys.Net } {
-    let Job { server, hub } = move j
-    std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () {
-        let round = 0u64
-        loop {
-            std.sync.Shared.with<blooddb.rest.Server, ()>(server, |s: blooddb.rest.Server| -> () { s.tend(round) })
-            round = round + 1
-            if h.rest(ROUND_NS) { break }
-        }
-    })
-    server.release_with({ move s => s.close() })
-    release_hub(move hub)
+priv fn care(s: blooddb.rest.Server, h: blooddb.net.Hub) needs { blooddb.disk.Files, std.sys.Fs } {
+    let round = 0u64
+    loop {
+        s.tend(round)
+        round = round + 1
+        if h.rest(ROUND_NS) { break }
+    }
 }
 
-/// Lets go of a job that no thread could be started for.
-priv fn give_up(move e: std.sys.Thread.SpawnError<Job>) needs { std.sys.Fs, std.sys.Net } {
-    let std.sys.Thread.SpawnError { arg, .. } = move e
-    let Job { server, hub } = move arg
-    server.release_with({ move s => s.close() })
-    release_hub(move hub)
+/// One of the threads in the background only takes pieces with so few bytes, so that these don't have
+/// to wait for large ones.
+priv const SMALL_WORK: u64 = 67108864
+
+/// How often these threads look for something to do.
+priv const LOOK_NS: u64 = 250_000_000
+
+/// Leaves some processors to those who answer requests.
+priv layer Share(most: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { std.num.min<u64>(std.tasks.Tasks.width(), most) }
+    ..
+}
+
+/// Merges pieces and links vectors whenever that's due.
+priv fn improve(s: blooddb.rest.Server, h: blooddb.net.Hub, most: u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, blooddb.disk.Files } {
+    provide { Share(std.num.max<u64>(std.tasks.Tasks.width(), 2) - 1) } {
+        while !h.rest(LOOK_NS) { while s.store.improve(std.sys.Clock.now(), most) { } }
+    }
+}
+
+priv fn work(move j: Job) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random } {
+    if j.duty is .Answering { answer(j); j.finish(); return }
+    std.sync.Shared.with<blooddb.net.Hub, ()>(j.hub, |h: blooddb.net.Hub| -> () {
+        std.sync.Shared.with<blooddb.rest.Server, ()>(j.server, |s: blooddb.rest.Server| -> () {
+            if j.duty is .Improving(most) { improve(s, h, most) } else { care(s, h) }
+        })
+    })
+    j.finish()
 }
 
 /// Lets clients in until the program is asked to end.
@@ -52,28 +79,27 @@ priv fn watch(mut door: blooddb.net.Door, h: blooddb.net.Hub) needs { std.os.Lib
 pub struct CantStart { pub why: str }
 
 /// Answers requests at `address` until the program is asked to end.
-pub fn serve(move server: blooddb.rest.Server, address: std.sys.SocketAddr, config: http.Config, workers: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { CantStart } {
+pub fn serve(move server: blooddb.rest.Server, address: std.sys.SocketAddr, config: http.Config, workers: u64) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { CantStart } {
     match try blooddb.net.open(address, config) {
         .Err(e) => { server.close(); fail CantStart { why: "Can't listen on ${address.text()}: ${e.kind.message()}" } }
         .Ok(both) => { let (hub, door) = move both; serve_with(move server, move hub, move door, workers) }
     }
 }
 
-priv fn serve_with(move server: blooddb.rest.Server, move hub: blooddb.net.Hub, move door: blooddb.net.Door, workers: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } {
+priv fn serve_with(move server: blooddb.rest.Server, move hub: blooddb.net.Hub, move door: blooddb.net.Door, workers: u64) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } {
     let shared = std.sync.Shared.new<blooddb.rest.Server>(move server)
     let hub = std.sync.Shared.new<blooddb.net.Hub>(move hub)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
-    match std.sys.Thread.spawn(move Job { server: shared.share(), hub: hub.share() }, { move j => care(move j) }) {
-        .Ok(t) => threads.push_linear(move t),
-        .Err(e) => give_up(move e),
-    }
-    for _ in 0..workers {
-        match std.sys.Thread.spawn(move Job { server: shared.share(), hub: hub.share() }, { move j => answer(move j) }) {
+    let duties: Vec<Duty> = [.Caring, .Improving(SMALL_WORK), .Improving(u64.MAX)]
+    for _ in 0..workers { duties.push(.Answering) }
+    for duty in move duties {
+        match std.sys.Thread.spawn(move Job { server: shared.share(), hub: hub.share(), duty }, { move j => work(move j) }) {
             .Ok(t) => threads.push_linear(move t),
-            .Err(e) => give_up(move e),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; Job.finish(move arg) }
         }
     }
     std.sync.Shared.with<blooddb.net.Hub, ()>(hub, |h: blooddb.net.Hub| -> () { watch(mut door, h) ?? h.stop() })
+    std.sync.Shared.with<blooddb.rest.Server, ()>(shared, |s: blooddb.rest.Server| -> () { s.store.stop_work() })
     std.Vec.drain_with(move threads) { move t => std.sys.Thread.join<()>(move t) }
     release_hub(move hub)
     door.close()

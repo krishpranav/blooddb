@@ -20,6 +20,8 @@ pub struct State {
     /// What the points can have. The shards know the same.
     pub schema: blooddb.segment.Schema,
     pub slots: Vec<Slot>,
+    /// What the settings want the shards to be like.
+    pub aims: blooddb.shard.Aims,
     pub families: Vec<Family>,
     /// The number of the next vector name or index.
     next_number: u32,
@@ -39,7 +41,7 @@ priv fn families_of(slots: Vec<Slot>) -> Vec<Family> {
 
 fn State.with(config: Config, schema: blooddb.segment.Schema, move slots: Vec<Slot>, next_number: u32, place: Option<Place>) -> State {
     let families = families_of(slots)
-    State { config: config.clone(), schema: schema.clone(), slots, families, next_number, place: place.clone() }
+    State { config: config.clone(), schema: schema.clone(), slots, aims: aims_of(config, schema), families, next_number, place: place.clone() }
 }
 
 fn drop_state(move s: State) needs { std.sys.Fs } { let State { slots, .. } = move s; drop_slots(move slots) }
@@ -92,7 +94,7 @@ pub fn Collection.with<R>(c: Collection, f: |State| -> R) -> R needs { std.sys.F
 pub fn State.with_config(s: State, config: Config, schema: blooddb.segment.Schema, next_number: u32) -> State {
     let slots: Vec<Slot> = Vec.new_linear<Slot>()
     for i in 0..s.slots.len() { slots.push_linear(s.slots[i].share()) }
-    State { config: config.clone(), schema: schema.clone(), slots, families: s.families.clone(), next_number, place: s.place.clone() }
+    State { config: config.clone(), schema: schema.clone(), slots, aims: aims_of(config, schema), families: s.families.clone(), next_number, place: s.place.clone() }
 }
 
 /// Writes down that `next` comes after this state.

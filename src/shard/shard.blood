@@ -31,6 +31,9 @@ pub struct Shard {
     priv trouble: std.sync.Mutex<Option<Trouble>>,
     /// Ends the work in the background, for a shard that nobody needs any more.
     pub stop: blooddb.graph.Stopper,
+    priv pulse: std.sync.Mutex<Pulse>,
+    /// Grows whenever there's something new to see.
+    priv turns: std.sync.Atomic<u64>,
     /// The blocks that payloads took which are gone since [[Shard.settle]].
     priv replaced: std.sync.Atomic<u64>,
     /// What's left of the work that clients may ask for.
@@ -57,6 +60,8 @@ fn Shard.with(move pieces: Vec<Piece>, schema: blooddb.segment.Schema, move m: M
         sync: blooddb.disk.LogSync.new(op),
         trouble: std.sync.Mutex.new<Option<Trouble>>(.None),
         stop: blooddb.graph.Stopper.new(),
+        pulse: std.sync.Mutex.new<Pulse>(Pulse.new(op)),
+        turns: std.sync.Atomic.new<u64>(0),
         replaced: std.sync.Atomic.new<u64>(0),
         reads: Meter.new(),
         writes: Meter.new(),
@@ -65,11 +70,12 @@ fn Shard.with(move pieces: Vec<Piece>, schema: blooddb.segment.Schema, move m: M
 
 /// Frees everything. Views that are still being read stay.
 pub fn Shard.close(move s: Shard) needs { std.sys.Fs } {
-    let Shard { now, writer, saved, sync, trouble, .. } = move s
+    let Shard { now, writer, saved, sync, trouble, pulse, .. } = move s
     let Writer { log, .. } = std.sync.Mutex.into_inner<Writer>(move writer)
     if move log is .Some(l) { l.close() }
     let _ = std.sync.Mutex.into_inner<Manifest>(move saved)
     let _ = std.sync.Mutex.into_inner<Option<Trouble>>(move trouble)
+    let _ = std.sync.Mutex.into_inner<Pulse>(move pulse)
     sync.close()
     let_go(std.sync.Mutex.into_inner<std.sync.Shared<View>>(move now))
 }
@@ -77,6 +83,14 @@ pub fn Shard.close(move s: Shard) needs { std.sys.Fs } {
 /// The points as they are now. Has to be let go of, see [[let_go]].
 pub fn Shard.view_now(s: Shard) -> std.sync.Shared<View> {
     std.sync.Mutex.with<std.sync.Shared<View>, std.sync.Shared<View>>(s.now, |mut v: std.sync.Shared<View>| -> std.sync.Shared<View> { v.share() })
+}
+
+/// The number of the last change that can be seen.
+pub fn Shard.last_op(s: Shard) -> u64 {
+    let v = s.view_now()
+    let op = std.sync.Shared.with<View, u64>(v, |x: View| -> u64 { x.op })
+    let_go(move v)
+    op
 }
 
 /// Lets `f` read the points as they are now.
@@ -91,6 +105,7 @@ fn Shard.publish(s: Shard, move next: View) {
     let old = std.sync.Mutex.with<std.sync.Shared<View>, std.sync.Shared<View>>(s.now, |mut v: std.sync.Shared<View>| -> std.sync.Shared<View> {
         std.mem.replace<std.sync.Shared<View>>(mut v, fresh.share())
     })
+    let _ = std.sync.Atomic.fetch_add<u64>(s.turns, 1, .Release)
     let_go(move fresh)
     let_go(move old)
 }
@@ -101,7 +116,9 @@ pub struct Trouble { pub why: str }
 
 /// What went wrong the last time that something was done for the shard without anybody waiting for it.
 pub fn Shard.trouble(s: Shard) -> Option<Trouble> {
-    std.sync.Mutex.with<Option<Trouble>, Option<Trouble>>(s.trouble, |mut t: Option<Trouble>| -> Option<Trouble> { t.clone() })
+    let saving = std.sync.Mutex.with<Option<Trouble>, Option<Trouble>>(s.trouble, |mut t: Option<Trouble>| -> Option<Trouble> { t.clone() })
+    if saving is .Some(t) { return .Some(t) }
+    std.sync.Mutex.with<Pulse, Option<Trouble>>(s.pulse, |mut x: Pulse| -> Option<Trouble> { x.trouble.clone() })
 }
 
 fn Shard.note(s: Shard, trouble: Option<Trouble>) {

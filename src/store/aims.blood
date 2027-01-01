@@ -1,0 +1,84 @@
+/// What the settings of a collection want its shards to be like.
+namespace blooddb.store
+
+/// Vectors get links as soon as there are so many kilobytes of them without, if the settings don't say
+/// anything else.
+priv const USUAL_THRESHOLD: u64 = 10000
+priv const KILOBYTE: u64 = 1024
+
+/// From how many bytes of vectors without links on they get some. None: never.
+pub fn Config.indexing_bytes(c: Config) -> Option<u64> {
+    let threshold = c.optimizer_config.indexing_threshold ?? USUAL_THRESHOLD
+    if threshold == 0 { .None } else { .Some(threshold.saturating_mul(KILOBYTE)) }
+}
+
+/// The settings for the links of one vector name only, if there are any.
+priv fn Config.own_hnsw(c: Config, name: str) -> Option<blooddb.api.HnswConfigDiff> {
+    match c.params.vectors {
+        .Single(v) => if name == "" { v.hnsw_config.clone() } else { .None },
+        .Multi(all) => if all.get(name) is .Some(v) { v.hnsw_config.clone() } else { .None },
+    }
+}
+
+/// With fewer bytes of vectors than this, looking at all of them is quicker than following links.
+pub fn Config.full_scan_bytes(c: Config, name: str) -> u64 {
+    let own: Option<u64> = if c.own_hnsw(name) is .Some(d) { d.full_scan_threshold } else { .None }
+    (own ?? c.hnsw_config.full_scan_threshold).saturating_mul(KILOBYTE)
+}
+
+/// What `ef_construct` is for each effort, if the settings don't say it themselves.
+priv fn usual_effort(e: Option<blooddb.api.IndexingEffort>) -> u64 {
+    match e ?? { return 100 } { .Low => 64, .Medium => 100, .High => 200, .XHigh => 400 }
+}
+
+/// How the vectors with a name are to be linked. None if they aren't.
+priv fn Config.care(c: Config, name: str) -> Option<blooddb.index.Care> {
+    let h = if c.own_hnsw(name) is .Some(d) { merged_hnsw(c.hnsw_config, d) } else { c.hnsw_config.clone() }
+    // Links only within tenants are as good for all others.
+    let links = std.num.max<u64>(h.m, h.payload_m ?? 0)
+    if links == 0 { .None } else { .Some(blooddb.index.Care { links, effort: h.ef_construct ?? usual_effort(h.indexing_effort) }) }
+}
+
+/// What the pieces of a collection with these settings should be like.
+fn aims_of(c: Config, schema: blooddb.segment.Schema) -> blooddb.shard.Aims {
+    let graphs: Vec<blooddb.shard.Wanted> = []
+    for v in schema.vectors {
+        let is_plain = match v.form { .Dense { is_multi, .. } => !is_multi, .Sparse { .. } => false }
+        if is_plain { if c.care(v.name) is .Some(care) { graphs.push(blooddb.shard.Wanted { of: v.number, care }) } }
+    }
+    let o = c.optimizer_config
+    let most: Option<u64> = if o.max_segment_size is .Some(n) { .Some(n.saturating_mul(KILOBYTE)) } else { .None }
+    blooddb.shard.Aims { graphs, rules: blooddb.shard.Rules { enough: c.indexing_bytes(), most, gone_share: o.deleted_threshold, gone_least: o.vacuum_min_vector_number } }
+}
+
+/// Whether the settings let anybody work on the pieces in the background.
+fn Config.may_improve(c: Config) -> bool { !(c.optimizer_config.max_optimization_threads == .Some(0)) }
+
+/// Does one piece of work for every shard that needs some, each about at most `most` bytes. `now`: the
+/// time in nanoseconds. Tells whether there was anything to do.
+priv fn State.improve(s: State, now: u64, most: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    if !s.config.may_improve() { return false }
+    let did = false
+    for i in 0..s.slots.len() {
+        did = std.sync.Shared.with<blooddb.shard.Shard, bool>(s.slots[i].shard, |x: blooddb.shard.Shard| -> bool { x.tend(s.aims, now, most) }) || did
+    }
+    did
+}
+
+/// Merges and links pieces of all collections where that's due, see [[State.improve]].
+pub fn Store.improve(s: Store, now: u64, most: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    let did = false
+    for name in s.names() {
+        let some: Option<bool> = try s.with<bool>(name, |c: Collection| -> bool { c.with<bool>(|now_there: State| -> bool { now_there.improve(now, most) }) })
+        did = did || some == .Some(true)
+    }
+    did
+}
+
+/// Ends all work on the shards of a collection that isn't needed any more.
+fn State.stop_work(s: State) { for i in 0..s.slots.len() { std.sync.Shared.with<blooddb.shard.Shard, ()>(s.slots[i].shard, |x: blooddb.shard.Shard| -> () { x.stop.set() }) } }
+
+/// Ends all work in the background, for the end of the program.
+pub fn Store.stop_work(s: Store) needs { std.sys.Fs } {
+    for name in s.names() { let _ = try s.with<()>(name, |c: Collection| -> () { c.with<()>(|now: State| -> () { now.stop_work() }) }) }
+}

@@ -1,0 +1,95 @@
+/// When it's time to work on a shard, and how far that is.
+namespace blooddb.shard
+
+/// What those saw who look every now and then whether there's something to do.
+struct Pulse {
+    /// The last change, and when it was seen first.
+    op: u64,
+    changed: u64,
+    /// Since when there are enough vectors without links.
+    waiting: Option<u64>,
+    /// After something went wrong, nobody tries again before this.
+    pause: u64,
+    /// What went wrong, until some work is done again.
+    trouble: Option<Trouble>,
+    /// What the shard and its aims were like when there was nothing left to do.
+    rest: Option<(u64, Aims)>,
+}
+
+fn Pulse.new(op: u64) -> Pulse { Pulse { op, changed: 0, waiting: .None, pause: 0, trouble: .None, rest: .None } }
+
+/// About how long it takes to link vectors, in nanoseconds for each of their bytes.
+priv const LINKING_NS: u64 = 9
+/// It's calm when nobody has changed anything for this part of the time that linking would take, but
+/// at least and at most so long.
+priv const CALM_PART: u64 = 16
+priv const SHORTEST_CALM: u64 = 250_000_000
+priv const LONGEST_CALM: u64 = 2_000_000_000
+/// If it's never calm, vectors wait so many times as long as linking them takes, but at least so long.
+priv const PATIENCE: u64 = 10
+priv const SHORTEST_WAIT: u64 = 5_000_000_000
+/// After something went wrong, it's tried again after so long.
+priv const PAUSE: u64 = 30_000_000_000
+
+/// How things are going at the time `now`, when `op` is the last change.
+fn Pulse.pace(mut x: Pulse, op: u64, all: Facts, r: Rules, now: u64) -> Pace {
+    if op != x.op { x.op = op; x.changed = now }
+    let is_enough = if r.enough is .Some(n) { all.bare > 0 && all.bare >= n } else { false }
+    if !is_enough { x.waiting = .None } else if x.waiting is .None { x.waiting = .Some(now) }
+    let calm = std.num.min<u64>(std.num.max<u64>(all.bare.saturating_add(all.linked).saturating_mul(LINKING_NS) / CALM_PART, SHORTEST_CALM), LONGEST_CALM)
+    let wait = std.num.max<u64>(all.bare.saturating_mul(LINKING_NS * PATIENCE), SHORTEST_WAIT)
+    Pace { is_calm: now.saturating_sub(x.changed) >= calm, is_late: if x.waiting is .Some(since) { now.saturating_sub(since) >= wait } else { false } }
+}
+
+/// How far the work on a shard is.
+@derive(Copy, Eq, Show)
+pub struct Outlook {
+    /// All pieces together.
+    pub all: Facts,
+    /// Everything that's only in memory counts as one piece.
+    pub pieces: u64,
+    /// How many vectors have links.
+    pub linked: u64,
+    /// Whether searches would be faster if something was done that isn't yet.
+    pub is_behind: bool,
+}
+
+pub fn Shard.outlook(s: Shard, a: Aims) -> Outlook {
+    let out = Outlook { all: Facts { rows: 0, gone: 0, size: 0, bare: 0, linked: 0 }, pieces: 0, linked: 0, is_behind: false }
+    s.read(|o: Opened| -> () {
+        let facts: Vec<Facts> = [k.facts for k in known(o, a, [])]
+        let sum = out.all
+        for f in facts { sum = Facts { rows: sum.rows + f.rows, gone: sum.gone + f.gone, size: sum.size + f.size, bare: sum.bare + f.bare, linked: sum.linked + f.linked } }
+        let linked = 0u64
+        for p in o.parts { for i in 0..p.piece.indexes.len() { linked = linked + p.piece.indexes[i].count } }
+        let c = choose(facts, a.rules, Pace { is_calm: true, is_late: false })
+        out = Outlook { all: sum, pieces: facts.len(), linked, is_behind: if c is .Some(x) { x.why != .Many } else { false } }
+    })
+    out
+}
+
+/// Looks whether there's something to do, and does one piece of work that's about at most `most` bytes.
+/// `now`: the time in nanoseconds. Tells whether there was something. What goes wrong shows in
+/// [[Shard.trouble]].
+pub fn Shard.tend(s: Shard, a: Aims, now: u64, most: u64) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    if s.home is .None || s.stop.is_set() { return false }
+    let turn = s.turns.load(.Acquire)
+    let is_idle = std.sync.Mutex.with<Pulse, bool>(s.pulse, |mut x: Pulse| -> bool { x.pause > now || (if x.rest is .Some(r) { r.0 == turn && r.1 == a } else { false }) })
+    if is_idle { return false }
+    let all = s.outlook(a).all
+    let op = s.last_op()
+    let pace = std.sync.Mutex.with<Pulse, Pace>(s.pulse, |mut x: Pulse| -> Pace { x.pace(op, all, a.rules, now) })
+    match try s.improve(a, pace, most) {
+        .Ok(did) => {
+            std.sync.Mutex.with<Pulse, ()>(s.pulse, |mut x: Pulse| -> () {
+                if did { x.trouble = .None }
+                if !did && pace.is_calm && most == u64.MAX { x.rest = .Some((turn, a.clone())) }
+            })
+            did
+        }
+        .Err(t) => {
+            std.sync.Mutex.with<Pulse, ()>(s.pulse, |mut x: Pulse| -> () { x.pause = now + PAUSE; x.trouble = .Some(t.clone()) })
+            false
+        }
+    }
+}

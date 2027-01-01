@@ -188,6 +188,7 @@ priv fn Store.forget(s: Store, c: std.sync.Shared<Collection>, aliases: [(str, s
     let place = std.sync.Shared.with<Collection, Option<Place>>(c, |x: Collection| -> Option<Place> { x.with<Option<Place>>(|now: State| -> Option<Place> { now.place.clone() }) })
     let p = place ?? { return .None }
     let to = s.root.delete_folder(p.folder)?
+    std.sync.Shared.with<Collection, ()>(c, |x: Collection| -> () { x.with<()>(|now: State| -> () { now.stop_work() }) })
     // If this fails, the next start does it: an alias without a collection is dropped then.
     if some_went { let _ = try s.root.write_aliases(aliases) }
     .Some(to)

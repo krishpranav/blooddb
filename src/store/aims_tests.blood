@@ -1,0 +1,47 @@
+/// What settings mean for the work in the background.
+namespace blooddb.store
+
+priv fn aims(text: str) -> blooddb.shard.Aims fails { blooddb.json.Bad } { let c = made(text)?; aims_of(c, first_schema(c)) }
+
+/// The links and the effort for each vector name that gets a graph.
+priv fn graphs(text: str) -> Vec<(u32, u64, u64)> fails { blooddb.json.Bad } { [(g.of, g.care.links, g.care.effort) for g in aims(text)?.graphs] }
+
+test "the server's settings count if a collection says nothing" {
+    let a = aims("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"}}")?
+    assert [(g.of, g.care.links, g.care.effort) for g in a.graphs] == [(0u32, 16u64, 100u64)].to_vec()
+    assert a.rules == blooddb.shard.Rules { enough: .Some(10240000), most: .None, gone_share: 0.2, gone_least: 1000 }
+}
+
+test "the settings of the collection count more, and those of a vector name most" {
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"hnsw_config\":{\"m\":32,\"ef_construct\":300}}")? == [(0u32, 32u64, 300u64)].to_vec()
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\",\"hnsw_config\":{\"m\":8}},\"hnsw_config\":{\"m\":32,\"ef_construct\":300}}")? == [(0u32, 8u64, 300u64)].to_vec()
+    let two = graphs("{\"vectors\":{\"a\":{\"size\":4,\"distance\":\"Dot\",\"hnsw_config\":{\"m\":0}},\"b\":{\"size\":4,\"distance\":\"Dot\"}}}")?
+    assert two.len() == 1 && two[0].1 == 16
+}
+
+test "links within tenants only are made for all points" {
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"hnsw_config\":{\"m\":0,\"payload_m\":24}}")? == [(0u32, 24u64, 100u64)].to_vec()
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"hnsw_config\":{\"m\":0}}")?.len() == 0
+}
+
+test "the effort has names, but a number counts more" {
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"hnsw_config\":{\"indexing_effort\":\"xhigh\"}}")? == [(0u32, 16u64, 400u64)].to_vec()
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"hnsw_config\":{\"indexing_effort\":\"low\"}}")? == [(0u32, 16u64, 64u64)].to_vec()
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"hnsw_config\":{\"indexing_effort\":\"low\",\"ef_construct\":77}}")? == [(0u32, 16u64, 77u64)].to_vec()
+}
+
+test "the work has limits that the settings tell" {
+    let a = aims("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"optimizers_config\":{\"indexing_threshold\":0,\"max_segment_size\":5000,\"deleted_threshold\":0.5,\"vacuum_min_vector_number\":200}}")?
+    assert a.rules == blooddb.shard.Rules { enough: .None, most: .Some(5120000), gone_share: 0.5, gone_least: 200 }
+    assert made("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"}}")?.may_improve()
+    assert !made("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"optimizers_config\":{\"max_optimization_threads\":0}}")?.may_improve()
+}
+
+test "only single dense vectors get links" {
+    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\",\"multivector_config\":{\"comparator\":\"max_sim\"}},\"sparse_vectors\":{\"s\":{}}}")?.len() == 0
+}
+
+test "a vector name can say from which size on links are used" {
+    let c = made("{\"vectors\":{\"a\":{\"size\":4,\"distance\":\"Dot\",\"hnsw_config\":{\"full_scan_threshold\":50}},\"b\":{\"size\":4,\"distance\":\"Dot\"}},\"hnsw_config\":{\"full_scan_threshold\":70}}")?
+    assert (c.full_scan_bytes("a"), c.full_scan_bytes("b")) == (51200, 71680)
+}

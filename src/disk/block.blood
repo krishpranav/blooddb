@@ -14,12 +14,21 @@ shareable extern service Pages {
 }
 
 priv const SEEK_END: i32 = 2
+priv const READ: i32 = 1
 /// The memory may be read and written. Writing would never reach the file: the mapping is private.
 priv const READ_WRITE: i32 = 3
 /// Private, in the place of existing memory. The numbers are the same on Linux and macOS.
 priv const PRIVATE_FIXED: i32 = 0x12
 priv const WILL_NEED: i32 = 3
 priv const RANDOM: i32 = 1
+
+/// Files of at least so many bytes have to leave the memory as soon as nobody uses them. As long as a
+/// removed file is mapped, its space on the disk isn't free either.
+priv const BIG: u64 = 8388608
+
+/// An allocator keeps freed memory for later use, with the file that's mapped there. But blocks of at
+/// least this size go back to the system at once. What isn't used of them costs nothing.
+priv fn given_back_at_once() -> u64 { if std.os.target() is .MacOs { 4294967296 } else { 67108864 } }
 
 /// Read-only bytes. Any number of threads may read them.
 ///
@@ -69,10 +78,17 @@ priv fn map_file(path: str, r#use: Use) -> Block needs { Pages } fails { std.os.
     if len == 0 { return Block.kept([]) }
     let page = Pages.page_size().to_u64()
     let whole = (len + page - 1) / page * page
-    let room = Vec.zeroed_u8(whole + page)
+    let room = Vec.zeroed_u8(if whole < BIG { whole + page } else { std.num.max<u64>(whole + page, given_back_at_once()) })
     let at = Pages.fill(mut room.view_of_mut(), 0, 0)
     let from = (page - at % page) % page
+    if r#use == .Often {
+        // Reading ahead where writing is allowed would make macOS copy each page, for the case that it's
+        // written to. So this is asked for while the file is there for reading only.
+        let _ = Pages.map(mut room[from..from + whole], whole, READ, PRIVATE_FIXED, file, 0)?
+        let _ = Pages.advise(room[from..from + whole], whole, WILL_NEED)
+    }
+    // Writing has to be allowed in the end: the allocator may do so once it has the room back.
     let _ = Pages.map(mut room[from..from + whole], whole, READ_WRITE, PRIVATE_FIXED, file, 0)?
-    let _ = Pages.advise(room[from..from + whole], whole, if r#use == .Often { WILL_NEED } else { RANDOM })
+    if r#use == .Seldom { let _ = Pages.advise(room[from..from + whole], whole, RANDOM) }
     Block { room, from, len }
 }

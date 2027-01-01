@@ -6,14 +6,17 @@ namespace blooddb.store
 pub struct Outcome {
     /// Its number. None if there are no shards.
     pub op: Option<u64>,
-    /// What only showed while carrying it out. Whoever doesn't wait for that never learns of it.
+    /// What only showed while carrying it out. Whoever doesn't wait for that never learns of it,
+    /// unless the change couldn't even be written down.
     pub failure: Option<Failure>,
+    /// Whether a shard couldn't write the change down, so that it's as if nobody had asked for it.
+    pub is_unwritten: bool = false,
 }
 
 pub fn Outcome.result(o: Outcome, is_waiting: bool) -> blooddb.api.UpdateResult fails { Failure } {
-    if !is_waiting || o.op is .None { return blooddb.api.UpdateResult { operation_id: o.op, status: .Acknowledged } }
-    if o.failure is .Some(f) { fail f.clone() }
-    blooddb.api.UpdateResult { operation_id: o.op, status: .Completed }
+    if o.failure is .Some(f) && (is_waiting || o.is_unwritten) { fail f.clone() }
+    let is_done = is_waiting && o.op is .Some(_)
+    blooddb.api.UpdateResult { operation_id: o.op, status: if is_done { .Completed } else { .Acknowledged } }
 }
 
 /// Why a shard can't do its part, and the group of points that showed it.
@@ -47,7 +50,7 @@ priv fn State.carry_out(s: State, move parts: Vec<Part>) -> Outcome needs { std.
     let failures: Vec<Failure> = []
     for p in parts { if p.refused is .Some(r) { failures.push(r.failure.clone()) } }
     let is_refused = failures.len() > 0
-    let op: Option<u64> = .None
+    let (op, is_unwritten): (Option<u64>, bool) = (.None, false)
     for p in move parts {
         let Part { shard, change, .. } = move p
         let at = s.slot(shard) ?? { continue }
@@ -57,10 +60,10 @@ priv fn State.carry_out(s: State, move parts: Vec<Part>) -> Outcome needs { std.
                 if d.op > (op ?? 0) { op = .Some(d.op) }
                 if d.missing is .Some(id) { failures.push(no_point(id)) }
             }
-            .Err(f) => failures.push(f),
+            .Err(f) => { failures.push(f); is_unwritten = true }
         }
     }
-    Outcome { op, failure: all_in_one(failures, total) }
+    Outcome { op, failure: all_in_one(failures, total), is_unwritten }
 }
 
 /// The groups of shards that a change goes to, each on its own.

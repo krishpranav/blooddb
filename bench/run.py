@@ -10,8 +10,10 @@ setup and search effort is added to results/SERVER-DATASET.jsonl.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -28,6 +30,8 @@ BINARIES = {"qdrant": data.DATA / "qdrant-bin" / "x" / "qdrant", "blooddb": data
 PORTS = {"qdrant": 6433, "blooddb": 6443}
 COLLECTION = "bench"
 LIMIT = 10
+# Nothing has to be left to do for so many looks, each so many seconds after the one before.
+LOOKS, LOOK = 10, 0.25
 
 
 def read_dataset(name):
@@ -43,7 +47,7 @@ class Server:
     """A server that was started for this run, with an empty folder of its own."""
 
     def __init__(self, kind, folder):
-        self.kind, self.port = kind, PORTS[kind]
+        self.kind, self.port, self.folder = kind, PORTS[kind], folder
         if folder.exists():
             shutil.rmtree(folder)
         folder.mkdir(parents=True)
@@ -107,16 +111,28 @@ def fill(server, dataset, metric, setup):
     )
     uploaded = time.perf_counter() - began
     calm = 0
-    while calm < 3:
+    while calm < LOOKS:
         info = server.ask("GET", f"/collections/{COLLECTION}")
-        is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] >= len(dataset.base) * 0.98
+        # Servers may leave a few vectors without an index.
+        is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] > len(dataset.base) / 2
         calm = calm + 1 if is_done else 0
-        time.sleep(0.5)
-    ready = time.perf_counter() - began - 1.0
+        time.sleep(LOOK)
+    ready = time.perf_counter() - began - LOOKS * LOOK
     count = server.ask("POST", f"/collections/{COLLECTION}/points/count", {"exact": True})["count"]
     if count != len(dataset.base):
         raise RuntimeError(f"{server.kind} holds {count} points, expected {len(dataset.base)}")
     return uploaded, ready, info["segments_count"]
+
+
+def memory_of(pid):
+    """What is in memory for a process, and how much of that is its own: what is left without the parts
+    of files, which the system can drop at any time."""
+    resident = psutil.Process(pid).memory_info().rss
+    if sys.platform == "darwin":
+        out = subprocess.run(["footprint", "-f", "bytes", "-p", str(pid)], capture_output=True, text=True, check=True).stdout
+        return resident, int(re.search(r"Footprint: (\d+) B", out).group(1))
+    status = Path(f"/proc/{pid}/status").read_text()
+    return resident, int(re.search(r"RssAnon:\s+(\d+) kB", status).group(1)) * 1024
 
 
 def measure(server, dataset, params, seconds, clients=16):
@@ -140,8 +156,11 @@ def main():
         try:
             setup = SETUPS[setup_name]
             uploaded, ready, segments = fill(server, dataset, metric, setup)
-            memory = psutil.Process(server.process.pid).memory_info().rss
-            print(f"{options.server} {name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {segments} segments, {memory / 1e9:.2f} GB", flush=True)
+            memory, own = memory_of(server.process.pid)
+            used = psutil.Process(server.process.pid).cpu_times()
+            work = used.user + used.system
+            print(f"{options.server} {name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {work:.1f} s of processor time, {segments} segments, "
+                  f"{memory / 1e9:.2f} GB in memory, {own / 1e9:.2f} GB of them its own", flush=True)
             for ef in options.ef:
                 params = {"hnsw_ef": ef, **({"quantization": setup["search"]} if "search" in setup else {})}
                 # A short run first, so that caches are warm.
@@ -151,12 +170,14 @@ def main():
                 row = {
                     **load.as_row(setup_name, result), "ef": ef, "alone_p50_ms": round(alone.p50_ms, 4), "alone_p99_ms": round(alone.p99_ms, 4),
                     "uploaded_s": round(uploaded, 1), "ready_s": round(ready, 1), "segments": segments, "memory_bytes": memory,
+                    "own_memory_bytes": own, "processor_s": round(work, 1),
                 }
                 with open(out, "a") as f:
                     f.write(json.dumps(row) + "\n")
                 print(f"  ef {ef:4}: recall {result.recall:.4f}  {result.qps:8.0f}/s  p50 {result.p50_ms:.3f}  p99 {result.p99_ms:.3f} ms   alone p50 {alone.p50_ms:.3f}  p99 {alone.p99_ms:.3f} ms", flush=True)
         finally:
             server.stop()
+            shutil.rmtree(server.folder / "storage")
 
 
 if __name__ == "__main__":

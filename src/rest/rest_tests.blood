@@ -11,6 +11,9 @@ priv const POINTS: str = r#"{"points": [
     {"id": 5, "vector": {"b": [5, 1]}, "payload": {"g": 7}}
 ]}"#
 
+/// JSON that was written with single quotes.
+priv fn quoted(text: str) -> str { text.replace("'", "\"") }
+
 /// The answer to a request: its result, or why there is none.
 priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let parts = std.text.split(address, "?")
