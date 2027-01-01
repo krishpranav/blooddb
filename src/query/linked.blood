@@ -3,12 +3,10 @@ namespace blooddb.query
 
 /// How a search for near vectors goes about it.
 struct How {
-    /// Every vector is compared, whatever that takes.
+    /// Every vector is compared, because somebody wants that or there are only a few.
     is_exact: bool,
     /// Large parts without links are left out.
     only_linked: bool,
-    /// If the vectors to compare have fewer bytes than this, it's quicker to look at all of them.
-    small: u64,
     /// With more bytes than this, a part is a large one.
     large: u64,
     /// How much effort to make, see [[blooddb.index.VectorIndex.near]].
@@ -18,11 +16,12 @@ struct How {
 /// What `hnsw_ef` is if nobody says anything.
 priv const USUAL_EF: u64 = 128
 
-fn How.of(c: blooddb.store.Config, using: str, params: Option<blooddb.api.SearchParams>) -> How {
+/// `bytes`: how many all vectors with the name `using` have together.
+fn How.of(c: blooddb.store.Config, using: str, bytes: u64, params: Option<blooddb.api.SearchParams>) -> How {
     let small = c.full_scan_bytes(using)
-    let large = std.num.max<u64>(small, c.indexing_bytes() ?? u64.MAX)
-    let p = params ?? { return How { is_exact: false, only_linked: false, small, large, ef: USUAL_EF } }
-    How { is_exact: p.exact, only_linked: p.indexed_only, small, large, ef: p.hnsw_ef ?? USUAL_EF }
+    let (is_small, large) = (bytes < small, std.num.max<u64>(small, c.indexing_bytes() ?? u64.MAX))
+    let p = params ?? { return How { is_exact: is_small, only_linked: false, large, ef: USUAL_EF } }
+    How { is_exact: p.exact || is_small, only_linked: p.indexed_only, large, ef: p.hnsw_ef ?? USUAL_EF }
 }
 
 /// The vectors whose points can be seen.
@@ -43,7 +42,7 @@ priv const MOST_LEAST: u64 = 4096
 priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
     if how.is_exact || v.is_multi || !(r.way is .Nearest) { return .None }
     let count = v.rows.len()
-    if count * v.rows.stride() < how.small || limit >= count / 4 { return .None }
+    if limit >= count / 4 { return .None }
     let at = s.o.parts[i].piece.index_of(r.spec.number) ?? { return .None }
     let x: view blooddb.index.VectorIndex = s.o.parts[i].piece.indexes[at]
     let t = s.o.parts[i].table

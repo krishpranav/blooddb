@@ -31,7 +31,14 @@ priv fn write_on(b: Busy) needs { std.sys.Fs, blooddb.disk.Files } {
     }
 }
 
-priv fn save_on(b: Busy) needs { std.sys.Fs, blooddb.disk.Files } { while b.goes_on() { b.expect((try b.shard.save()) is .Ok(_)) } }
+/// Saves all the time, with short breaks. Without them the others would hardly ever get their turn, as
+/// each piece of work needs a save of its own.
+priv fn save_on(b: Busy) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } {
+    while b.goes_on() {
+        b.expect((try b.shard.save()) is .Ok(_))
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
 
 priv fn improve_on(b: Busy) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
     while b.goes_on() {
@@ -65,7 +72,7 @@ priv fn read_on(b: Busy) {
     }
 }
 
-priv fn run_thread(move t: (std.sync.Shared<Busy>, u64)) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+priv fn run_thread(move t: (std.sync.Shared<Busy>, u64)) needs { std.sys.Clock, std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
     let (shared, kind) = move t
     std.sync.Shared.with<Busy, ()>(shared, |b: Busy| -> () {
         match kind { 0 => write_on(b), 1 => save_on(b), 2 | 3 => improve_on(b), _ => read_on(b) }

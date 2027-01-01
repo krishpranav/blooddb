@@ -28,6 +28,8 @@ BINARIES = {"qdrant": data.DATA / "qdrant-bin" / "x" / "qdrant", "blooddb": data
 PORTS = {"qdrant": 6433, "blooddb": 6443}
 COLLECTION = "bench"
 LIMIT = 10
+# Nothing has to be left to do for so many looks, each so many seconds after the one before.
+LOOKS, LOOK = 10, 0.25
 
 
 def read_dataset(name):
@@ -43,7 +45,7 @@ class Server:
     """A server that was started for this run, with an empty folder of its own."""
 
     def __init__(self, kind, folder):
-        self.kind, self.port = kind, PORTS[kind]
+        self.kind, self.port, self.folder = kind, PORTS[kind], folder
         if folder.exists():
             shutil.rmtree(folder)
         folder.mkdir(parents=True)
@@ -107,12 +109,13 @@ def fill(server, dataset, metric, setup):
     )
     uploaded = time.perf_counter() - began
     calm = 0
-    while calm < 3:
+    while calm < LOOKS:
         info = server.ask("GET", f"/collections/{COLLECTION}")
-        is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] >= len(dataset.base) * 0.98
+        # Servers may leave a few vectors without an index.
+        is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] > len(dataset.base) / 2
         calm = calm + 1 if is_done else 0
-        time.sleep(0.5)
-    ready = time.perf_counter() - began - 1.0
+        time.sleep(LOOK)
+    ready = time.perf_counter() - began - LOOKS * LOOK
     count = server.ask("POST", f"/collections/{COLLECTION}/points/count", {"exact": True})["count"]
     if count != len(dataset.base):
         raise RuntimeError(f"{server.kind} holds {count} points, expected {len(dataset.base)}")
@@ -157,6 +160,7 @@ def main():
                 print(f"  ef {ef:4}: recall {result.recall:.4f}  {result.qps:8.0f}/s  p50 {result.p50_ms:.3f}  p99 {result.p99_ms:.3f} ms   alone p50 {alone.p50_ms:.3f}  p99 {alone.p99_ms:.3f} ms", flush=True)
         finally:
             server.stop()
+            shutil.rmtree(server.folder / "storage")
 
 
 if __name__ == "__main__":

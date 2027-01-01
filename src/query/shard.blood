@@ -61,12 +61,19 @@ fn Scope.has_zeros(s: Scope, count: u64, many: u64) -> bool {
     match s { .Those(_) => true, .Passing(rule) => !rule.is_all() && count < many }
 }
 
+/// How many bytes all vectors of one name have together.
+priv fn OneShard.bytes_of(s: OneShard, spec: blooddb.segment.VectorSpec) -> u64 {
+    let sum = 0u64
+    for i in s.from..s.to { if s.o.parts[i].table.vectors(spec) is .Some(v) { sum = sum + v.rows.len() * v.rows.stride() } }
+    sum
+}
+
 /// The best points of the shard for a query, sorted. `params`: how the client wants it to be done.
 pub fn OneShard.search(s: OneShard, r: Ready, scope: Scope, limit: u64, threshold: Option<f32>, params: Option<blooddb.api.SearchParams>) -> Vec<Hit> {
     let out: Vec<Hit> = []
     // Without any example, no point is better than another one, and none is good.
     if limit == 0 || (r.way is .Best { .. } && r.probes.len() == 0) { return out }
-    let how = How.of(s.config, r.spec.name, params)
+    let how = How.of(s.config, r.spec.name, s.bytes_of(r.spec), params)
     for i in s.from..s.to {
         let t = s.o.parts[i].table
         let v = t.vectors(r.spec) ?? { continue }

@@ -22,7 +22,8 @@ pub struct Facts {
 /// What the settings say about it.
 @derive(Copy, Eq, Show)
 pub struct Rules {
-    /// Vectors get links as soon as there are so many bytes of them without. None: never.
+    /// Vectors get links as soon as there are so many bytes of them without. If others have links already,
+    /// a part of that is enough. None: never.
     pub enough: Option<u64>,
     /// How many bytes a piece may have. None: as many as it takes.
     pub most: Option<u64>,
@@ -51,12 +52,21 @@ priv const BUSY_GROUP: u64 = 8
 /// takes a few milliseconds.
 priv const BUSY_LEAST: u64 = 268435456
 
+/// Where other vectors have links, this part of what would be enough otherwise is worth some as well: to
+/// look at all of them would take longer than to search among the many others.
+priv const LEFT_PART: u64 = 8
+
+/// From how many bytes on vectors are worth some links when it's calm. None: never.
+priv fn least_to_link(all: [Facts], r: Rules) -> Option<u64> {
+    let enough = r.enough ?? { return .None }
+    .Some(if all.any(|x: Facts| -> bool { x.linked > 0 }) { enough / LEFT_PART } else { enough })
+}
+
 /// Whether it's time to link vectors.
 pub fn is_due(all: [Facts], r: Rules, p: Pace) -> bool {
-    let enough = r.enough ?? { return false }
-    let (bare, linked) = (0u64, 0u64)
-    for x in all { bare = bare + x.bare; linked = linked + x.linked }
-    bare > 0 && bare >= enough && (p.is_calm || p.is_late || bare >= std.num.max<u64>(BUSY_LEAST, linked))
+    let (bare, linked) = (total([x.bare for x in all]), total([x.linked for x in all]))
+    let (enough, least) = (r.enough ?? { return false }, least_to_link(all, r) ?? { return false })
+    bare > 0 && (p.is_calm && bare >= least || bare >= enough && (p.is_late || bare >= std.num.max<u64>(BUSY_LEAST, linked)))
 }
 
 priv fn is_littered(x: Facts, r: Rules) -> bool { x.rows >= r.gone_least && x.gone > 0 && x.gone.to_f64() > r.gone_share * x.rows.to_f64() }
@@ -96,7 +106,7 @@ pub fn choose(all: [Facts], r: Rules, p: Pace) -> Option<Choice> {
         // If all of them together would be too large, one that has to be written again is written alone.
         let places: Vec<u64> = if fits { order[i..].to_vec() } else { [order[i]] }
         let (bare, linked) = (total([all[k].bare for k in places]), total([all[k].linked for k in places]))
-        let is_enough = if r.enough is .Some(n) { bare.saturating_add(linked) >= n } else { false }
+        let is_enough = if least_to_link(all, r) is .Some(n) { bare.saturating_add(linked) >= n } else { false }
         let why: Why = if is_linking && is_enough && bare > 0 { .Links } else if is_gone { .Gone } else if is_first && fits { .Many } else { continue }
         return .Some(Choice { places, why, is_linked: is_enough && (why == .Links || linked > 0) })
     }
