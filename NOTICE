@@ -2,7 +2,11 @@ BloodDB is a vector database written in Blood. It is an independent reimplementa
 not affiliated with or endorsed by Qdrant Solutions GmbH.
 
 It contains material derived from Qdrant (https://github.com/qdrant/qdrant),
-Copyright Qdrant Solutions GmbH, licensed under the Apache License, Version 2.0:
+Copyright 2026 Qdrant Solutions GmbH, licensed under the Apache License, Version 2.0:
 
 - src/api: the names, fields, limits and documentation of the types of the REST interface, translated
   from Qdrant 1.21.0 (Rust) to Blood, and the texts of its error messages.
+- src/filter, src/query, src/rest, src/store and src/strict: the texts of error messages.
+- src/text/stopwords_a.blood and src/text/stopwords_b.blood: the lists of words that are left out of
+  full-text search.
+- tests/twin/answers: answers of a running Qdrant 1.21.0, recorded to compare BloodDB with them.
