@@ -32,6 +32,27 @@ pub fn SketchQuery.raised(move q: SketchQuery, times: f32) -> SketchQuery { Sket
 pub fn Frame.prepare(f: Frame, query: [f32]) -> SketchQuery requires query.len() == f.dim {
     let turned = Vec.filled<f32>(f.bits, 0.0f32)
     turn(f, query, mut turned)
+    in_planes(f, turned, if f.is_distance { -0.5f32 * blooddb.math.dot(turned, turned) } else { blooddb.math.dot(f.centre, query) })
+}
+
+/// A query for [[Sketches.difference]].
+pub struct Between { priv q: SketchQuery }
+
+/// Prepares telling whether vectors are nearer to `a` than to `b`. Each estimate is higher by `times` its
+/// standard error, or a bit more.
+pub fn Frame.between(f: Frame, a: [f32], b: [f32], times: f32) -> Between requires a.len() == f.dim && b.len() == f.dim {
+    let (turned, other) = (Vec.filled<f32>(f.bits, 0.0f32), Vec.filled<f32>(f.bits, 0.0f32))
+    turn(f, a, mut turned)
+    turn(f, b, mut other)
+    let (x, y) = if f.is_distance { (-0.5f32 * blooddb.math.dot(turned, turned), -0.5f32 * blooddb.math.dot(other, other)) }
+        else { (blooddb.math.dot(f.centre, a), blooddb.math.dot(f.centre, b)) }
+    for i in 0..f.bits { turned[i] = turned[i] - other[i] }
+    let q = in_planes(f, turned, x - y).raised(times)
+    Between { q: SketchQuery { offset: q.offset + times * q.rounding, ..q } }
+}
+
+/// The query whose rotated numbers these are. `base` is the part of its estimates that's always the same.
+priv fn in_planes(f: Frame, turned: [f32], base: f32) -> SketchQuery {
     let low = turned[0]
     let high = turned[0]
     for x in turned {
@@ -54,7 +75,7 @@ pub fn Frame.prepare(f: Frame, query: [f32]) -> SketchQuery requires query.len()
     }
     SketchQuery {
         planes,
-        base: if f.is_distance { -0.5f32 * blooddb.math.dot(turned, turned) } else { blooddb.math.dot(f.centre, query) },
+        base,
         offset: -(low * f.bits.to_f32() + step * total.to_f32()),
         per_one: 2.0f32 * low,
         per_hit: 2.0f32 * step,
@@ -64,7 +85,7 @@ pub fn Frame.prepare(f: Frame, query: [f32]) -> SketchQuery requires query.len()
 }
 
 /// The sum of the query's 4-bit numbers at the positions where the sketch has a one.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hits(planes: [u8], bits: [u8]) -> u32 {
     let one = std.simd.u8x16.splat(1u8)
@@ -90,6 +111,7 @@ priv fn hits(planes: [u8], bits: [u8]) -> u32 {
 }
 
 /// [[hits]] for four sketches at once, which loads the query only once.
+@inline(always)
 @overflow(wrap)
 priv fn hits_four(planes: [u8], a: [u8], b: [u8], c: [u8], d: [u8], mut out: [u32]) {
     let n = a.len()
@@ -138,6 +160,15 @@ priv fn Sketches.record(s: Sketches, id: u32) -> [u8] {
     s.records[at..at + s.frame.stride]
 }
 
+/// Asks for all of these sketches at once. They are scattered over memory, and waiting for one takes far longer
+/// than scoring it: this way, the waits overlap.
+@inline(always)
+priv fn Sketches.ask_for(s: Sketches, ids: [u32]) {
+    let asked = 0u8
+    for id in ids { asked = asked ^ s.records[id.to_u64() * s.frame.stride] }
+    let _ = asked.black_box()
+}
+
 /// The estimate from the number of hits.
 @inline
 priv fn finish(q: SketchQuery, factors: simd<f32, 4>, hits: u32) -> f32 {
@@ -146,13 +177,8 @@ priv fn finish(q: SketchQuery, factors: simd<f32, 4>, hits: u32) -> f32 {
 }
 
 /// Estimates for the query with each of `ids`, written to the front of `out`.
-///
-/// Sketches are scattered over memory, and waiting for one takes far longer than scoring it. So
-/// this first asks for all of them at once: the waits then overlap.
 pub fn Sketches.estimate_each(s: Sketches, q: SketchQuery, ids: [u32], mut out: [f32]) requires out.len() >= ids.len() {
-    let asked = 0u8
-    for id in ids { asked = asked ^ s.records[id.to_u64() * s.frame.stride] }
-    let _ = asked.black_box()
+    s.ask_for(ids)
     let size = s.frame.bits / 8
     let sums = [0u32, 0u32, 0u32, 0u32]
     let i = 0u64
@@ -170,6 +196,41 @@ pub fn Sketches.estimate_each(s: Sketches, q: SketchQuery, ids: [u32], mut out: 
         out[i] = s.estimate(q, ids[i])
         i = i + 1
     }
+}
+
+/// By how much the estimate for vector `id` is higher with the first vector of `b` than with the second.
+/// It's more exact than the two estimates: what they have in common can't be off.
+@inline
+pub fn Sketches.difference(s: Sketches, b: Between, id: u32) -> f32 {
+    let record = s.record(id)
+    let size = s.frame.bits / 8
+    let factors = std.simd.f32x4.load(record, size)
+    finish(b.q, factors, hits(b.q.planes, record[0..size])) - std.simd.f32x4.lane(factors, 0)
+}
+
+/// Keeps those of `ids` whose [[Sketches.difference]] is above 0, in the same order. Returns how many there are.
+pub fn Sketches.keep_nearer(s: Sketches, b: Between, mut ids: [u32]) -> u64 {
+    s.ask_for(ids)
+    let size = s.frame.bits / 8
+    let (sums, kept, at) = ([0u32, 0u32, 0u32, 0u32], 0u64, 0u64)
+    while at + 4 <= ids.len() {
+        let some = [ids[at], ids[at + 1], ids[at + 2], ids[at + 3]]
+        let (c, d, e, f) = (s.record(some[0]), s.record(some[1]), s.record(some[2]), s.record(some[3]))
+        hits_four(b.q.planes, c[0..size], d[0..size], e[0..size], f[0..size], mut sums)
+        // There's always room: as many as were kept have been read. Nobody can foresee which ones stay.
+        for i in 0u64..4 {
+            ids[kept] = some[i]
+            let factors = std.simd.f32x4.load(s.record(some[i]), size)
+            kept = kept + if finish(b.q, factors, sums[i]) - std.simd.f32x4.lane(factors, 0) > 0.0f32 { 1u64 } else { 0u64 }
+        }
+        at = at + 4
+    }
+    while at < ids.len() {
+        let id = ids[at]
+        if s.difference(b, id) > 0.0f32 { ids[kept] = id; kept = kept + 1 }
+        at = at + 1
+    }
+    kept
 }
 
 /// The estimate for the query with vector `id`.

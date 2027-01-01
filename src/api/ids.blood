@@ -52,6 +52,7 @@ impl blooddb.json.Read for PointId {
             }
             _ => ()
         }
+        if r.is_trying() { fail not_an_id("") }
         fail not_an_id(as_rust_shows(blooddb.json.Read.read<Json>(mut r, src)?.text, true))
     }
     fn absent() -> Option<PointId> { .None }

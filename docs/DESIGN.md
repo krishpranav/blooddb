@@ -112,6 +112,34 @@ A walk with a filter keeps two lists: the nearest vectors, and the nearest that 
 it would end among the nearest vectors even if none of them fits, and never come to the place where those are that do. For
 example, somebody looks for texts like one about cats, but only among those about cars.
 
+### By examples
+
+Recommendations, discoveries, contexts and relevance feedback have several examples instead of one query. Their scores can
+jump: one more bad example that's a little nearer, and a good point is a bad one. A walk that follows such a score gets
+lost easily. So these requests are turned into searches for near vectors wherever that's possible
+(`src/query/examples.blood`):
+
+- **Sums** of likenesses to examples are the likeness to one vector, the weighted sum of the examples. Its nearest
+  vectors are the answer. That covers `sum_scores` and relevance feedback, but not Manhattan distances, and not bytes, which
+  such a sum doesn't fit into.
+- **The best example decides** (`best_score`): the best points are among the nearest of each good example, without those that
+  are nearer to a bad one.
+- **Discoveries** want the points nearest to the target among those on the right side of all pairs, which means nearer to
+  the good example of a pair than to its bad one. **Contexts** take any points on the right sides.
+
+Being on the right side is a filter, and one that sketches can check without reading a vector (`src/index/examples.blood`).
+The difference of a good and a bad example is one vector, and the sign of its product with a point says which of the two
+is nearer. One estimate per pair is enough, and where it's too close to tell, the vectors themselves are compared. If few
+points are on the right sides, all sketches are looked at instead of walking, as with other filters.
+
+Sometimes there aren't enough points on the right sides, for example with eight pairs, or there are only bad examples. Then the
+others count too, with their mixed scores (`src/index/mixed.blood`). The sketches guess the score of every point, and the best
+guesses are compared exactly. How many is measured anew for each request: 64 points show how far off its guesses are, and
+the comparing goes on until no remaining guess comes near the best scores any more. A fixed number was wrong for tight
+groups, where all guesses of a group are off in the same direction. That's the slowest way, 12 to 15 ms with 100,000
+vectors of 768 numbers. Small vectors are all compared exactly instead, which takes no longer. And where looking at all
+sketches would take over 20 ms, a walk led by the guessed scores finds the candidates.
+
 ## Sparse vectors
 
 A sparse vector has a number for each of a few dimensions, for example for each word of a text, and there may be billions

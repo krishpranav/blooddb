@@ -1,9 +1,9 @@
 /// Searches along links have to find what comparing everything finds, whatever a filter lets through.
 namespace blooddb.query
 
-/// A kind of collection. With 8 numbers, vectors have no sketches.
+/// A kind of collection. With 8 numbers, vectors have no sketches. `spread` is the size of its groups.
 @derive(Show)
-priv struct Sort { distance: str, size: u64, is_uneven: bool }
+priv struct Sort { distance: str, size: u64, is_uneven: bool, spread: f32 = 0.6, number: str = "float32" }
 
 priv const MADE: u64 = 3000
 priv const GROUPS: u64 = 12
@@ -15,10 +15,11 @@ priv fn sorts() -> Vec<Sort> {
     ]
 }
 
-/// A vector of one of the groups, whose centres are `centres`.
+/// A vector of one of the groups, whose centres are `centres`. Small whole numbers can't be below 0.
 priv fn member_of(mut random: std.rand.Rng, centres: [Vec<f32>], group: u64, sort: Sort) -> str {
     let length = if sort.is_uneven { 0.2f32 + 2.0f32 * random.unit_f32() } else { 1.0f32 }
-    let numbers = std.text.join(["${(x + random.range_f32(-0.6f32, 0.6f32)) * length}" for x in centres[group]], ",")
+    let floats: Vec<f32> = [(x + random.range_f32(-sort.spread, sort.spread)) * length for x in centres[group]]
+    let numbers = std.text.join([if sort.number == "uint8" { "${((x + 4.0f32) * 30.0f32).to_u64()}" } else { "$x" } for x in floats], ",")
     "[$numbers]"
 }
 
@@ -62,6 +63,28 @@ priv fn linked_parts(s: blooddb.store.State) -> u64 {
     n
 }
 
+/// Makes the collection "p" with [[MADE]] points in some groups and links them. Then some of them are deleted.
+priv fn fill_groups(store: blooddb.store.Store, mut random: std.rand.Rng, centres: [Vec<f32>], sort: Sort) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, blooddb.disk.Files, std.tasks.Tasks } fails { blooddb.store.Failure, blooddb.json.Bad } {
+    let uuid = blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail blooddb.store.bad_input("uuid") }
+    let config = "\"optimizers_config\":{\"indexing_threshold\":1,\"default_segment_number\":1},\"hnsw_config\":{\"full_scan_threshold\":10}"
+    let vectors = "{\"size\":${sort.size},\"distance\":\"${sort.distance}\",\"datatype\":\"${sort.number}\"}"
+    store.create("p", body<blooddb.api.CreateCollection>("{\"vectors\":$vectors,$config}")?, uuid, blooddb.api.Moment { micros: 0 })?
+    for (path, schema) in [("group", "\"keyword\""), ("n", "\"integer\""), ("half", "\"bool\"")] {
+        let wanted = body<blooddb.api.PayloadFieldSchema>(schema)?
+        let made = store.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>("p", |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+            try c.create_index(blooddb.api.Path.parse(path) ?? blooddb.api.Path.key("?"), .Some(wanted.clone()))
+        })?
+        if made is .Err(f) { fail f.clone() }
+    }
+    change(store, body<blooddb.api.UpdateOperations>("{\"operations\":[{\"upsert\":{\"points\":[${points_of(mut random, centres, sort, 0, MADE)}]}}]}")?)?
+    store.save_all()
+    // The work in the background waits until nothing has changed for a while.
+    for second in [1u64, 20, 40, 60] { while store.improve(second * 1_000_000_000, u64.MAX) { } }
+    // The links still lead over points that are gone.
+    let gone = std.text.join(["${random.below(MADE)}" for _ in 0u64..300], ",")
+    change(store, body<blooddb.api.UpdateOperations>("{\"operations\":[{\"delete\":{\"points\":[$gone]}}]}")?)?
+}
+
 @timeout(ms: 180000)
 test "searches along links find the nearest points that pass a filter" (seed: u64) {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
@@ -70,25 +93,9 @@ test "searches along links find the nearest points that pass a filter" (seed: u6
         let (random, sort) = (std.rand.seeded(seed), sorts()[seed % 4].clone())
         let store = blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?
         defer store.close()
-        let uuid = blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail blooddb.store.bad_input("uuid") }
-        let config = "\"optimizers_config\":{\"indexing_threshold\":1,\"default_segment_number\":1},\"hnsw_config\":{\"full_scan_threshold\":10}"
-        store.create("p", body<blooddb.api.CreateCollection>("{\"vectors\":{\"size\":${sort.size},\"distance\":\"${sort.distance}\"},$config}")?, uuid, blooddb.api.Moment { micros: 0 })?
-        for (path, schema) in [("group", "\"keyword\""), ("n", "\"integer\""), ("half", "\"bool\"")] {
-            let wanted = body<blooddb.api.PayloadFieldSchema>(schema)?
-            let made = store.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>("p", |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
-                try c.create_index(blooddb.api.Path.parse(path) ?? blooddb.api.Path.key("?"), .Some(wanted.clone()))
-            })?
-            if made is .Err(f) { fail f.clone() }
-        }
         let centres: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..sort.size] for _ in 0..GROUPS]
-        change(store, body<blooddb.api.UpdateOperations>("{\"operations\":[{\"upsert\":{\"points\":[${points_of(mut random, centres, sort, 0, MADE)}]}}]}")?)?
-        store.save_all()
-        // The work in the background waits until nothing has changed for a while.
-        for second in [1u64, 20, 40, 60] { while store.improve(second * 1_000_000_000, u64.MAX) { } }
+        fill_groups(store, mut random, centres, sort)?
         assert with_state<u64>(store, linked_parts)? > 0
-        // Some points are gone, but the links still lead over them.
-        let gone = std.text.join(["${random.below(MADE)}" for _ in 0u64..300], ",")
-        change(store, body<blooddb.api.UpdateOperations>("{\"operations\":[{\"delete\":{\"points\":[$gone]}}]}")?)?
         let (wanted, found) = (0u64, 0u64)
         for _ in 0u64..50 {
             let (filter, limit, group) = (share_of_points(mut random), [1u64, 10, 40][random.below(3)], random.below(GROUPS))

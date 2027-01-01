@@ -25,7 +25,7 @@ fn How.of(c: blooddb.store.Config, using: str, bytes: u64, params: Option<bloodd
 }
 
 /// The vectors whose points can be seen and pass all of some quick checks.
-priv struct Glancing { t: view blooddb.segment.Table, v: view blooddb.segment.Vectors, checks: Vec<blooddb.terms.Glance> }
+struct Glancing { t: view blooddb.segment.Table, v: view blooddb.segment.Vectors, checks: Vec<blooddb.terms.Glance> }
 impl blooddb.graph.Accept for Glancing {
     fn accepts(a: Glancing, id: u32) -> bool {
         let row = a.v.row(id)
@@ -35,7 +35,7 @@ impl blooddb.graph.Accept for Glancing {
 }
 
 /// The vectors whose points can be seen and a filter lets through.
-priv struct Fitting { t: view blooddb.segment.Table, v: view blooddb.segment.Vectors, m: view blooddb.filter.Matcher }
+struct Fitting { t: view blooddb.segment.Table, v: view blooddb.segment.Vectors, m: view blooddb.filter.Matcher }
 impl blooddb.graph.Accept for Fitting { fn accepts(a: Fitting, id: u32) -> bool { let row = a.v.row(id); a.t.is_visible(row) && a.m.has(row) } }
 
 /// So many rows are checked to guess how many fit.
@@ -51,28 +51,28 @@ priv const PATIENCE: u64 = 32_768
 priv const FEW_ROWS: u64 = 128
 
 /// A part that is searched with the help of an index.
-priv struct Linked { t: blooddb.segment.Table, v: blooddb.segment.Vectors, x: view blooddb.index.VectorIndex, query: [u8], limit: u64, ef: u64 }
+struct Linked { t: blooddb.segment.Table, v: blooddb.segment.Vectors, x: view blooddb.index.VectorIndex, query: [u8], limit: u64, ef: u64 }
 
 /// The nearest of some rows. None if each of them has to be compared.
 priv fn Linked.near_rows(l: Linked, rows: [u32]) -> Option<Vec<blooddb.graph.Hit>> {
     if rows.len() <= std.num.max<u64>(FEW_ROWS, 2 * l.limit) { return .None }
     let ids: Vec<u32> = [id for id in [l.v.slot(row) for row in rows] if id != blooddb.segment.NOWHERE]
-    l.x.near_those(l.v.rows, l.query, ids, l.limit, l.ef)
+    l.x.near_those(l.v.rows, l.query, ids, l.limit, l.ef, blooddb.index.Sides { examples: [], pairs: [] })
 }
 
 /// What came of a search: vectors with their scores, or the rows that have to be compared.
-priv enum Came { Near(Vec<blooddb.graph.Hit>), Left(Vec<u32>) }
+enum Came { Near(Vec<blooddb.graph.Hit>), Left(Vec<u32>) }
 
 /// How many sketches a walk among the points that fit may look at. None if looking at all of those points
 /// is better: quicker, or the only way to find the nearest because they are rare.
-priv fn Linked.walk_for(l: Linked, m: blooddb.filter.Matcher) -> Option<u64> {
-    let (few, is_slow) = (l.x.worth_a_look(l.limit, l.ef), m.reads_payloads())
+fn walk_for(x: blooddb.index.VectorIndex, limit: u64, ef: u64, m: blooddb.filter.Matcher) -> Option<u64> {
+    let (few, is_slow) = (x.worth_a_look(limit, ef), m.reads_payloads())
     if m.most() <= if is_slow { few / PAYLOAD_COST } else { few } { return .None }
     // Indexes only know how many points fit at most.
     patience_for(m.about(TRIES), m.table.count(), few, is_slow)
 }
 
-/// [[Linked.walk_for]] if about so many of `count` points fit. `few`: looking at so many is as quick as a walk.
+/// [[walk_for]] if about so many of `count` points fit. `few`: looking at so many is as quick as a walk.
 /// `is_slow`: whether it takes much longer to know which ones fit.
 priv fn patience_for(about: u64, count: u64, few: u64, is_slow: bool) -> Option<u64> {
     if about < count / RARE { return .None }
@@ -88,14 +88,14 @@ test "rare points are looked at, and common ones found along the links" {
     assert patience_for(20_000, 1_000_000, 42_000, true) == Option<u64>.None && patience_for(40_000, 1_000_000, 42_000, true) == Option<u64>.Some(u64.MAX)
 }
 
-priv fn Linked.find(l: Linked, o: blooddb.shard.Opened, part: u64, rule: blooddb.filter.Rule) -> Came {
+fn Linked.find(l: Linked, o: blooddb.shard.Opened, part: u64, rule: blooddb.filter.Rule) -> Came {
     let (t, v) = (l.t, l.v)
     if rule.is_all() && t.is_whole() { return .Near(l.x.near(v.rows, l.query, l.limit, l.ef)) }
     let m = blooddb.filter.Matcher.new(rule, t, o.schema, o.parts[part].piece.fields)
-    if l.walk_for(m) is .Some(most) {
+    if walk_for(l.x, l.limit, l.ef, m) is .Some(most) {
         let hits = match m.glances() {
-            .Some(checks) => l.x.near_among<Glancing>(v.rows, l.query, l.limit, l.ef, most, Glancing { t, v, checks }),
-            .None => l.x.near_among<Fitting>(v.rows, l.query, l.limit, l.ef, most, Fitting { t, v, m }),
+            .Some(checks) => l.x.near_among<Glancing>(v.rows, l.query, l.limit, l.ef, most, Glancing { t, v, checks }, blooddb.index.Sides { examples: [], pairs: [] }),
+            .None => l.x.near_among<Fitting>(v.rows, l.query, l.limit, l.ef, most, Fitting { t, v, m }, blooddb.index.Sides { examples: [], pairs: [] }),
         }
         if hits is .Some(found) { return .Near(found) }
     }
@@ -122,7 +122,10 @@ priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.V
 
 /// The best rows of a part, packed.
 fn OneShard.best_in(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, scope: Scope, limit: u64, how: How) -> Vec<u64> {
-    if scope is .Passing(rule) { if s.along_links(r, i, v, rule, limit, how) is .Some(found) { return found } }
+    if scope is .Passing(rule) {
+        if s.along_links(r, i, v, rule, limit, how) is .Some(found) { return found }
+        if s.by_examples(r, i, v, rule, limit, how) is .Some(found) { return found }
+    }
     let rows = scope.rows(s.o, i)
     let is_bare = s.o.parts[i].piece.index_of(r.spec.number) is .None
     if how.only_linked && is_bare && rows.len() * v.rows.stride() > how.large { return [] }

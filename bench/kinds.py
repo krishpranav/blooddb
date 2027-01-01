@@ -1,27 +1,36 @@
 """How many of the nearest vectors a server finds on many kinds of data.
 
-    uv run --project bench bench/kinds.py PORT [WORD ...]
+    uv run --project bench bench/kinds.py PORT [--examples] [WORD ...]
 
 Each kind is a collection with the usual settings, except that all vectors are in few segments and have
 an index. With words, only the kinds whose names contain one of them are tried. An answer counts as found
 if its score is as good as that of the last one that should be there.
+
+With --examples, the requests are those of examples.py, such as recommendations, with the default effort.
 """
 
 import http.client
 import json
 import sys
 import time
+from collections.abc import Callable
 
 import numpy as np
 
+import examples
+
 COUNT, QUERIES, LIMIT = 20_000, 200, 10
 EFFORTS = (64, None, 256, 512)
+# Scores are sums of sums: the same points in another order give another last digit.
+SLACK = 1e-5
+
+Make = Callable[[np.random.Generator], np.ndarray]
 
 
-def clusters(dim, groups, spread, uneven=False, positive=False, scale=1.0):
+def clusters(dim: int, groups: int, spread: float, uneven: bool = False, positive: bool = False, scale: float = 1.0) -> Make:
     """Vectors around some centres. Uneven ones differ in length, by up to four times."""
 
-    def make(random):
+    def make(random: np.random.Generator) -> np.ndarray:
         centres = random.normal(size=(groups, dim))
         if positive:
             centres = np.abs(centres) + 0.5
@@ -34,30 +43,30 @@ def clusters(dim, groups, spread, uneven=False, positive=False, scale=1.0):
     return make
 
 
-def planes(dim, inner):
+def planes(dim: int, inner: int) -> Make:
     """Vectors that really have only a few dimensions, as most embeddings do."""
 
-    def make(random):
+    def make(random: np.random.Generator) -> np.ndarray:
         n = COUNT + QUERIES
         return random.normal(size=(n, inner)) @ random.normal(size=(inner, dim)) + 0.05 * random.normal(size=(n, dim))
 
     return make
 
 
-def popular(dim, groups, spread, tail):
+def popular(dim: int, groups: int, spread: float, tail: float) -> Make:
     """Vectors whose lengths differ a lot, as in recommendations: popular items have the longest."""
 
-    def make(random):
+    def make(random: np.random.Generator) -> np.ndarray:
         vectors = clusters(dim, groups, spread)(random)
         return vectors * np.exp(random.normal(size=(len(vectors), 1)) * tail)
 
     return make
 
 
-def outliers(dim, groups, spread, count, factor):
+def outliers(dim: int, groups: int, spread: float, count: int, factor: float) -> Make:
     """A few vectors are much longer than all others."""
 
-    def make(random):
+    def make(random: np.random.Generator) -> np.ndarray:
         vectors = clusters(dim, groups, spread)(random)
         vectors[random.integers(COUNT, size=count)] *= factor
         return vectors
@@ -96,17 +105,17 @@ KINDS = {
 
 
 class Server:
-    def __init__(self, port):
+    def __init__(self, port: int) -> None:
         self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
 
-    def ask(self, method, path, body=None):
+    def ask(self, method: str, path: str, body: dict | None = None) -> dict:
         self.connection.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
         answer = json.loads(self.connection.getresponse().read())
         if "result" not in answer:
             raise SystemExit(f"{method} {path}: {answer}")
         return answer["result"]
 
-    def fill(self, vectors, distance, datatype):
+    def fill(self, vectors: np.ndarray, distance: str, datatype: str | None) -> int:
         params = {"size": vectors.shape[1], "distance": distance}
         if datatype:
             params["datatype"] = datatype
@@ -127,7 +136,7 @@ class Server:
             time.sleep(0.1)
         return info["segments_count"]
 
-    def scores(self, queries, params):
+    def scores(self, queries: np.ndarray, params: dict) -> list[list[float]]:
         out = []
         for query in queries:
             result = self.ask("POST", "/collections/kinds/points/query", {"query": query.tolist(), "limit": LIMIT, "params": params})
@@ -135,31 +144,58 @@ class Server:
         return out
 
 
-def recall(found, exact, is_far_better_low):
+def recall(found: list[list[float]], exact: list[list[float]], is_far_better_low: bool) -> float:
     good = 0
-    for some, best in zip(found, exact):
+    for some, best in zip(found, exact, strict=True):
         last = best[-1]
         slack = 1e-6 * max(abs(last), 1e-30)
         good += sum(s <= last + slack if is_far_better_low else s >= last - slack for s in some)
     return good / (LIMIT * len(exact))
 
 
-def main():
-    server = Server(int(sys.argv[1]))
-    print(f"{'':42} " + " ".join(f"{'ef ' + str(ef) if ef else 'default':>8}" for ef in EFFORTS))
+def by_examples(server: Server, vectors: np.ndarray, queries: np.ndarray) -> list[float]:
+    """How good the results of each kind of request with examples are, compared with those of an exact search."""
+    random, shares = np.random.default_rng(4), []
+
+    def ask(body: dict, params: dict) -> list[float]:
+        result = server.ask("POST", "/collections/kinds/points/query", {**body, "params": params})
+        return [p["score"] for p in result["points"]]
+
+    near = [[p["id"] for p in server.ask("POST", "/collections/kinds/points/query", {
+        "query": q.tolist(), "limit": examples.NEAR, "params": {"exact": True}})["points"]] for q in queries]
+    for kind in examples.KINDS.values():
+        found = 0
+        for i, q in enumerate(queries):
+            count = kind.good + kind.bad
+            places = random.integers(len(queries), size=count) if kind.is_spread else np.full(count, i)
+            chosen = vectors[[near[p][k] for p, k in zip(places, random.choice(examples.NEAR, count, replace=False), strict=True)]]
+            body = {"query": kind.query(q, chosen[:kind.good], chosen[kind.good:]), "limit": LIMIT}
+            best = ask(body, {"exact": True})
+            found += sum(score >= best[-1] - SLACK * max(abs(best[-1]), 1e-30) for score in ask(body, {}))
+        shares.append(found / (LIMIT * len(queries)))
+    return shares
+
+
+def main() -> None:
+    server, words = Server(int(sys.argv[1])), [word for word in sys.argv[2:] if word != "--examples"]
+    has_examples = "--examples" in sys.argv
+    if has_examples:
+        print("\n".join(f"{i:2} {title}" for i, title in enumerate(examples.KINDS)))
+    titles = range(len(examples.KINDS)) if has_examples else [f"ef {ef}" if ef else "default" for ef in EFFORTS]
+    print(f"{'':42} " + " ".join(f"{title:>8}" for title in titles))
     for number, (name, (make, distance, datatype)) in enumerate(KINDS.items()):
-        if len(sys.argv) > 2 and not any(word in name for word in sys.argv[2:]):
+        if words and not any(word in name for word in words):
             continue
         vectors = make(np.random.default_rng(number)).astype(np.float32)
         if datatype == "uint8":
             vectors = np.clip(np.round(vectors), 0, 255)
         segments = server.fill(vectors[:COUNT], distance, datatype)
         queries = vectors[COUNT:]
-        exact = server.scores(queries, {"exact": True})
-        cells = []
-        for ef in EFFORTS:
-            found = server.scores(queries, {"hnsw_ef": ef} if ef else {})
-            cells.append(recall(found, exact, distance in ("Euclid", "Manhattan")))
+        if has_examples:
+            cells = by_examples(server, vectors, queries)
+        else:
+            exact = server.scores(queries, {"exact": True})
+            cells = [recall(server.scores(queries, {"hnsw_ef": ef} if ef else {}), exact, distance in ("Euclid", "Manhattan")) for ef in EFFORTS]
         print(f"{name:42} " + " ".join(f"{100 * c:8.1f}" for c in cells) + f"  {segments} segments", flush=True)
 
 

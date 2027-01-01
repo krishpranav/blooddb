@@ -104,8 +104,35 @@ pub fn parse_loosely<T: Read>(src: [u8]) -> T from {} fails { Bad } {
     x
 }
 
+/// Whether the value may have other forms too: then nobody sees why it can't be read in this one.
+pub fn Reader.is_trying(r: Reader) -> bool { r.is_trying }
+
 /// Reads one value if it is a `T`, and otherwise leaves the reader where it was.
+///
+/// Most attempts fail because something is missing. Until that's known, they hop over whatever they don't know.
+/// If one succeeds that did so, it's made once more and checks everything. Only the outermost attempt does that:
+/// otherwise, the time would double with each level.
 pub fn attempt<T: Read>(mut r: Reader, src: [u8]) -> Option<T> from {} {
+    if r.is_trying { return attempt_once<T>(mut r, src) }
+    let (at, depth, is_fresh) = (r.at, r.depth, r.is_fresh)
+    r.is_trying = true
+    r.may_hop = true
+    r.has_hopped = false
+    let got = attempt_once<T>(mut r, src)
+    r.may_hop = false
+    if r.has_hopped {
+        r.at = at
+        r.depth = depth
+        r.is_fresh = is_fresh
+        got = attempt_once<T>(mut r, src)
+    }
+    r.is_trying = false
+    got
+}
+
+/// An [[attempt]] that isn't made again.
+fn attempt_once<T: Read>(mut r: Reader, src: [u8]) -> Option<T> from {} {
+    let had_hopped = r.has_hopped
     let (at, depth, is_fresh) = (r.at, r.depth, r.is_fresh)
     let was_careful = r.set_careful(true)
     let got = try Read.read<T>(mut r, src)
@@ -116,6 +143,7 @@ pub fn attempt<T: Read>(mut r: Reader, src: [u8]) -> Option<T> from {} {
             r.at = at
             r.depth = depth
             r.is_fresh = is_fresh
+            r.has_hopped = had_hopped
             .None
         }
     }

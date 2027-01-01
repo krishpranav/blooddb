@@ -124,11 +124,20 @@ pub fn Reader.number(mut r: Reader, src: [u8]) -> f64 fails { Bad } {
         fail r.bad("invalid type: string ${in_quotes(text)}, expected a number")
     }
     if !(r.kind(src)? is .Number) { fail r.wrong(src, "a number")? }
-    let x = read_number(src, mut r.at) ?? {
-        fail r.bad_next(src, if r.is_at_end(src) { "EOF while parsing a value" } else { "invalid number" })
-    }
+    let x = read_number(src, mut r.at) ?? { fail r.no_number(src) }
     if !x.is_finite() { fail r.bad("number out of range") }
     x
+}
+
+@cold
+priv fn Reader.no_number(r: Reader, src: [u8]) -> Bad {
+    r.bad_next(src, if r.is_at_end(src) { "EOF while parsing a value" } else { "invalid number" })
+}
+
+/// Goes past the number at the reader.
+fn Reader.skip_number(mut r: Reader, src: [u8]) fails { Bad } {
+    let x = read_quickly(src, mut r.at) ?? { fail r.no_number(src) }
+    if !x.is_finite() { fail r.bad("number out of range") }
 }
 
 /// Reads the list of numbers at the reader and adds them to `out`.

@@ -15,7 +15,7 @@ pub fn Reader.next_field(mut r: Reader, src: [u8], fields: str, is_strict: bool)
         if place != NO_FIELD { return place }
         if is_strict { fail bad_value("unknown field `${unquote(raw) ?? ""}`, expected ${choices(fields)}") }
         r.take_colon(src)?
-        if r.is_careful { r.skip(src)? } else { r.ignore(src)? }
+        if r.may_hop { r.hop(src)? } else if r.is_careful { r.skip(src)? } else { r.ignore(src)? }
     }
     NO_FIELD
 }

@@ -1,0 +1,88 @@
+/// Searches by examples along links have to find points that are as good as those that comparing everything finds.
+namespace blooddb.query
+
+/// The kinds of collections: with and without sketches, loose and tight groups, and small whole numbers.
+priv fn example_sorts() -> Vec<Sort> {
+    let all = sorts()
+    all.append_move([
+        Sort { distance: "Cosine", size: 40, is_uneven: false, spread: 0.05 }, Sort { distance: "Euclid", size: 64, is_uneven: false },
+        Sort { distance: "Dot", size: 40, is_uneven: false, number: "uint8" }, Sort { distance: "Euclid", size: 200, is_uneven: false, number: "uint8" },
+    ])
+    all
+}
+
+/// Some examples: vectors near the groups, and ids of points that may be gone.
+priv fn example_list(mut random: std.rand.Rng, centres: [Vec<f32>], sort: Sort, count: u64) -> Vec<str> {
+    let group = random.below(GROUPS)
+    [member_of(mut random, centres, if random.below(3) == 0 { random.below(GROUPS) } else { group }, sort) for _ in 0..count]
+}
+
+priv fn pairs_text(examples: [str]) -> str {
+    std.text.join(["{\"positive\":${examples[2 * i]},\"negative\":${examples[2 * i + 1]}}" for i in 0..examples.len() / 2], ",")
+}
+
+priv fn recommend_text(strategy: str, good: [str], bad: [str]) -> str {
+    "{\"recommend\":{\"positive\":[${std.text.join(good.to_vec(), ",")}],\"negative\":[${std.text.join(bad.to_vec(), ",")}],\"strategy\":\"$strategy\"}}"
+}
+
+/// The kinds of queries that have examples.
+priv const QUERY_KINDS: u64 = 12
+
+priv fn example_query(mut random: std.rand.Rng, centres: [Vec<f32>], sort: Sort, kind: u64) -> str {
+    let some = example_list(mut random, centres, sort, 4)
+    match kind {
+        0 => recommend_text("best_score", some[0..3], []),
+        1 => recommend_text("best_score", some[0..2], some[2..4]),
+        2 => recommend_text("best_score", [], some[0..2]),
+        3 => recommend_text("sum_scores", some[0..3], some[3..4]),
+        4 => recommend_text("sum_scores", some[0..1], some[1..3]),
+        5 => "{\"discover\":{\"target\":${example_list(mut random, centres, sort, 1)[0]},\"context\":[${pairs_text(some)}]}}",
+        6 => "{\"discover\":{\"target\":${example_list(mut random, centres, sort, 1)[0]},\"context\":[${pairs_text(example_list(mut random, centres, sort, 10))}]}}",
+        7 => "{\"context\":[${pairs_text(some)}]}",
+        8 => recommend_text("best_score", [], some[0..1]),
+        // As many good ones as bad ones: together, they say nothing about how far away the best points are.
+        9 => recommend_text("sum_scores", some[0..2], some[2..4]),
+        10 => recommend_text("sum_scores", [some[0].clone()], [some[0].clone()]),
+        _ => {
+            let feedback = "[{\"example\":${some[1]},\"score\":0.9},{\"example\":${some[2]},\"score\":0.2}]"
+            "{\"relevance_feedback\":{\"target\":${some[0]},\"feedback\":$feedback,\"strategy\":{\"naive\":{\"a\":1.0,\"b\":1.0,\"c\":0.5}}}}"
+        }
+    }
+}
+
+priv fn number_in(text: str) -> f64 { std.num.parse_f64(text) ?? std.f64.NEG_INFINITY }
+
+@timeout(ms: 180000)
+test "searches by examples along links find points as good as the best ones" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let (random, sort) = (std.rand.seeded(seed), example_sorts()[seed % 8].clone())
+        let store = blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?
+        defer store.close()
+        let centres: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..sort.size] for _ in 0..GROUPS]
+        fill_groups(store, mut random, centres, sort)?
+        assert with_state<u64>(store, linked_parts)? > 0
+        for kind in 0..QUERY_KINDS {
+            let (wanted, found) = (0u64, 0u64)
+            for _ in 0u64..20 {
+                let filter = if random.below(2) == 0 { "{}" } else { share_of_points(mut random) }
+                let limit = [1u64, 10, 40][random.below(3)]
+                let start = "{\"query\":${example_query(mut random, centres, sort, kind)},\"filter\":$filter"
+                let all = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$MADE,\"params\":{\"exact\":true}}" }) })?)
+                let some = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$limit}" }) })?)
+                let most = std.num.min<u64>(limit, all.len())
+                assert some.len() == most
+                // Whatever is found passes the filter and has its true score.
+                for hit in some { if !all.contains(hit) { dbg("$sort $kind $filter ${hit.0} ${hit.1}"); assert false } }
+                if most == 0 { continue }
+                wanted = wanted + most
+                // Several points can be equally good.
+                let least = number_in(all[most - 1].1)
+                for hit in some { if number_in(hit.1) >= least { found = found + 1 } }
+            }
+            if found * 100 < wanted * 99 { dbg("$sort, kind $kind: $found of $wanted") }
+            assert wanted > 100 && found * 100 >= wanted * 99
+        }
+    }
+}

@@ -1,0 +1,162 @@
+namespace blooddb.index
+
+/// Links some vectors and lets `f` look at them, together with 40 others.
+priv fn with_index(seed: u64, dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number, f: |VectorIndex, blooddb.math.Rows, [Vec<u8>]| -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    with_index_of(embeddings(seed, 2040, dim, if number == .U8 { 255.0 } else { 1.0 }), dim, metric, number, f)?
+}
+
+/// Links the first 2,000 vectors. The others are for `f`.
+priv fn with_index_of(all: [Vec<f32>], dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number, f: |VectorIndex, blooddb.math.Rows, [Vec<u8>]| -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let spec = spec_of(dim, metric, number)
+    let s = segment_of(all[0..2000], spec, metric, number)?
+    let .Some(v) = s.table(1).vectors(spec) else { return false }
+    let parts = link(v.rows, v.metric, Care { links: 16, effort: 100 }, "/graph", blooddb.graph.Stopper.new())? ?? { return false }
+    let x = VectorIndex.new(parts, 0, 5, metric)?
+    f(x, v.rows, [stored(q, metric, number) for q in all[2000..all.len()]])
+    x.close()
+    true
+}
+
+priv fn kinds_of_vectors() -> Vec<(blooddb.math.Metric, blooddb.math.Number, u64)> {
+    [(.Cosine, .F32, 150u64), (.Dot, .F16, 150), (.Euclid, .F32, 150), (.Euclid, .U8, 150), (.Manhattan, .F32, 150), (.Cosine, .F32, 20)]
+}
+
+priv fn likeness(x: VectorIndex, rows: blooddb.math.Rows, example: [u8], id: u32) -> f32 { blooddb.math.score(x.metric, rows.number, example, rows.row(id)) }
+
+@timeout(ms: 180000)
+test "looking at all vectors finds those on the right side of every pair" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        for (metric, number, dim) in kinds_of_vectors() {
+            let (right, missed, too_many, wrong) = (0u64, 0u64, 0u64, 0u64)
+            assert with_index(seed, dim, metric, number, |x: VectorIndex, rows: blooddb.math.Rows, others: [Vec<u8>]| -> () {
+                let ids: Vec<u32> = [i.to_u32() for i in 0..rows.len()]
+                for i in 0u64..10 {
+                    let sides = Sides { examples: others, pairs: [Pair { good: 4 * i, bad: 4 * i + 1 }, Pair { good: 4 * i + 2, bad: 4 * i + 3 }] }
+                    let found = x.on_sides(rows, ids, sides)
+                    let is_right = std.Vec.filled<bool>(ids.len(), false)
+                    for id in ids {
+                        is_right[id] = likeness(x, rows, others[4 * i], id) > likeness(x, rows, others[4 * i + 1], id) && likeness(x, rows, others[4 * i + 2], id) > likeness(x, rows, others[4 * i + 3], id)
+                        if sides.fits(rows, x.metric, id) != is_right[id] { wrong = wrong + 1 }
+                        if is_right[id] { right = right + 1; if !found.contains(id) { missed = missed + 1 } }
+                    }
+                    for id in found { if !is_right[id] { too_many = too_many + 1 } }
+                    if x.about_on_sides(rows, sides, rows.len()) != is_right.count(|b: bool| -> bool { b }) { wrong = wrong + 1 }
+                }
+            })?
+            assert wrong == 0 && right > 1000 && missed * 1000 <= right
+            // Without sketches, nobody is unsure.
+            assert too_many < 10_000 && (too_many == 0) == (metric == .Manhattan || dim == 20)
+        }
+    }
+}
+
+/// What's near to one of the examples is good. `slack` makes up for what estimates are off.
+priv struct NearToOne { }
+impl Mixed for NearToOne {
+    fn score(_m: NearToOne, likenesses: [f32], points: u64, mut out: [f32]) {
+        for i in 0..points {
+            out[i] = std.f32.NEG_INFINITY
+            for v in 0..likenesses.len() / points { out[i] = std.f32.max(out[i], likenesses[v * points + i]) }
+        }
+    }
+    fn guess(m: NearToOne, likenesses: [f32], points: u64, mut out: [f32]) { Mixed.score(m, likenesses, points, mut out) }
+}
+
+@timeout(ms: 180000)
+test "the best vectors for a mixed score are found by a look and by a walk" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        for (metric, number, dim) in kinds_of_vectors() {
+            let (looked, walked, wrong) = (0u64, 0u64, 0u64)
+            assert with_index(seed, dim, metric, number, |x: VectorIndex, rows: blooddb.math.Rows, others: [Vec<u8>]| -> () {
+                let thirds: Vec<u32> = [i.to_u32() for i in 0..rows.len() if i % 3 == 0]
+                for i in 0u64..10 {
+                    let examples = x.examples(rows, others[4 * i..4 * i + 4])
+                    let best = nearest_ten(x, rows, others[4 * i..4 * i + 4], thirds)
+                    // Nobody can look at sketches that aren't there or say nothing.
+                    let look = x.best_for<NearToOne, Third>(rows, NearToOne { }, examples, 10, 128, .Those(thirds.clone()))
+                    if (look is .None) != (metric == .Manhattan || dim == 20) { wrong = wrong + 1 }
+                    if look is .Some(hits) { looked = looked + shared(best, best_found(hits)) } else { looked = looked + 10 }
+                    let walk = x.best_for<NearToOne, Third>(rows, NearToOne { }, examples, 10, 128, .Among { accept: Third { }, most: 100_000 }) ?? []
+                    for h in walk { if h.id % 3 != 0 || h.score != highest(x, rows, others[4 * i..4 * i + 4], h.id) { wrong = wrong + 1 } }
+                    walked = walked + shared(best, best_found(walk))
+                    // It gives up if it takes too long.
+                    if x.best_for<NearToOne, Third>(rows, NearToOne { }, examples, 10, 128, .Among { accept: Third { }, most: 1 }) is .Some(_) { wrong = wrong + 1 }
+                }
+            })?
+            assert wrong == 0 && looked >= 99 && walked >= 97
+        }
+    }
+}
+
+/// How near a vector is to the nearest of some examples.
+priv fn highest(x: VectorIndex, rows: blooddb.math.Rows, examples: [Vec<u8>], id: u32) -> f32 {
+    let best = std.f32.NEG_INFINITY
+    for e in examples { best = std.f32.max(best, likeness(x, rows, e, id)) }
+    best
+}
+
+/// The ids of the ten vectors that are nearest to any of some examples.
+priv fn nearest_ten(x: VectorIndex, rows: blooddb.math.Rows, examples: [Vec<u8>], ids: [u32]) -> Vec<u32> {
+    let scores: Vec<u64> = [blooddb.math.pack(id, highest(x, rows, examples, id)) for id in ids]
+    scores.sort()
+    scores.reverse()
+    [blooddb.math.packed_id(s) for s in scores[0..10]]
+}
+
+/// Two groups, each so tight that the sketches in it are all alike.
+priv fn tight_groups(seed: u64, count: u64, dim: u64) -> Vec<Vec<f32>> {
+    let random = std.rand.seeded(seed)
+    let groups: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..dim] for _ in 0u64..2]
+    [{ let g = random.below(2); [groups[g][i] + random.range_f32(-0.02f32, 0.02f32) for i in 0..dim] } for _ in 0..count]
+}
+
+@timeout(ms: 180000)
+test "the less the guesses say, the more vectors are compared" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        let (tight, loose, in_tight, in_loose) = (0u64, 0u64, 0u64, 0u64)
+        for is_tight in [true, false] {
+            let all = if is_tight { tight_groups(seed, 2040, 150) } else { embeddings(seed, 2040, 150, 1.0) }
+            assert with_index_of(all, 150, .Cosine, .F32, |x: VectorIndex, rows: blooddb.math.Rows, others: [Vec<u8>]| -> () {
+                let ids: Vec<u32> = [i.to_u32() for i in 0..rows.len()]
+                for i in 0u64..10 {
+                    let some = others[2 * i..2 * i + 2]
+                    let hits = x.best_for<NearToOne, Third>(rows, NearToOne { }, x.examples(rows, some), 10, 128, .Those(ids.clone())) ?? []
+                    let found = shared(nearest_ten(x, rows, some, ids), best_found(hits))
+                    if is_tight { tight = tight + found; in_tight = in_tight + hits.len() } else { loose = loose + found; in_loose = in_loose + hits.len() }
+                }
+            })?
+        }
+        assert tight >= 99 && loose >= 99
+        assert in_tight > 8_000 && in_loose < 10_000
+    }
+}
+
+/// Every 500th vector.
+priv struct Rare { }
+impl blooddb.graph.Accept for Rare { fn accepts(_a: Rare, id: u32) -> bool { id % 500 == 0 } }
+
+@timeout(ms: 180000)
+test "guesses are in the units of true scores, and too few finds are none" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        std.sim.Disk.run(.Reset)?
+        for (metric, number, dim) in kinds_of_vectors() {
+            if metric == .Manhattan || dim == 20 { continue }
+            let (off, size, wrong) = (0.0f32, 0.0f32, 0u64)
+            assert with_index(seed, dim, metric, number, |x: VectorIndex, rows: blooddb.math.Rows, others: [Vec<u8>]| -> () {
+                let examples = x.examples(rows, others[0..2])
+                let ids: Vec<u32> = [i.to_u32() for i in 0..rows.len()]
+                if x.ground(rows) is .Some(g) {
+                    let room: Vec<f32> = []
+                    let guesses = g.guess_all<NearToOne>(NearToOne { }, examples, ids, mut room)
+                    let judged = g.judge_all<NearToOne>(NearToOne { }, examples, ids, mut room)
+                    for i in 0..ids.len() { off = off + (guesses[i] - judged.guesses[i]).abs(); size = size + judged.guesses[i].abs() }
+                }
+                if x.best_for<NearToOne, Rare>(rows, NearToOne { }, examples, 10, 128, .Among { accept: Rare { }, most: 100_000 }) is .Some(_) { wrong = wrong + 1 }
+            })?
+            assert wrong == 0 && size > 0.0f32 && off < 0.1f32 * size
+        }
+    }
+}

@@ -1,0 +1,245 @@
+/// Searching by good and bad examples with the help of the links: recommendations, discoveries, and the like.
+///
+/// Most of them come down to a search for near vectors:
+///
+/// 1. If the likenesses to the examples are only added up, one vector stands for all of them, and its nearest
+///    vectors are wanted.
+/// 2. If the best example decides, the best points are among the nearest of each good example that aren't
+///    nearer to a bad one. A discovery wants the points nearest to its target that are on the right side of
+///    every pair, and for a context, any of those will do. A walk finds them, or a look at all sketches if
+///    there are only a few.
+/// 3. If there aren't enough of them, the others count as well. Then the scores are guessed by the sketches, of
+///    all vectors if that doesn't take too long, and otherwise of those that a walk comes to.
+namespace blooddb.query
+
+/// How a walk scores vectors, see [[blooddb.index.Mixed]].
+priv struct ByExamples { way: view Way, slack: f32 }
+
+impl blooddb.index.Mixed for ByExamples {
+    fn score(m: ByExamples, likenesses: [f32], points: u64, mut out: [f32]) {
+        let l = Likenesses { values: likenesses, points }
+        for i in 0..points { out[i] = m.way.score(l, i) }
+    }
+    fn guess(m: ByExamples, likenesses: [f32], points: u64, mut out: [f32]) {
+        let l = Likenesses { values: likenesses, points }
+        for i in 0..points { out[i] = m.way.guess(l, i, m.slack) }
+    }
+}
+
+/// How much each example counts if the likenesses to them are only added up.
+priv fn Way.weights(w: Way, examples: u64) -> Option<Vec<f32>> {
+    match w {
+        .Sum { wanted } => .Some([if i < wanted { 1.0f32 } else { -1.0f32 } for i in 0..examples]),
+        .Feedback { target, weights } => { let all: Vec<f32> = [target.to_f32()]; for x in weights { all.push(x.to_f32()) }; .Some(all) }
+        // What's least like the only example is the best.
+        .Best { wanted } => if wanted == 0 && examples == 1 { .Some([-1.0f32]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// If the examples' weights cancel each other out to less than this share, no single vector stands for them.
+priv const LEAST_LEFT: f32 = 0.01
+
+/// The vector whose nearest vectors are the best ones for the query, if there is one.
+priv fn Ready.blend(r: Ready, metric: blooddb.math.Metric, number: blooddb.math.Number) -> Option<blooddb.segment.NewVector> {
+    if number == .U8 || metric == .Manhattan { return .None }
+    let weights = r.way.weights(r.probes.len())?
+    let (one, total, size) = (std.Vec.filled<f32>(r.probes[0].values.len() / number.size(), 0.0), 0.0f32, 0.0f32)
+    let sum = std.Vec.filled<f32>(one.len(), 0.0)
+    for i in 0..weights.len() {
+        blooddb.math.decode(r.probes[i].values, number, mut one)
+        for x in 0..sum.len() { sum[x] = sum[x] + weights[i] * one[x] }
+        total = total + weights[i]
+        size = size + weights[i].abs()
+    }
+    match metric {
+        .Cosine => { if blooddb.math.dot(sum, sum).sqrt() < LEAST_LEFT * size { return .None }; blooddb.math.normalize(mut sum) }
+        // The squares of the distances, all together, are the one from the middle and something that's always the same.
+        .Euclid => { if total < LEAST_LEFT * size { return .None }; for x in 0..sum.len() { sum[x] = sum[x] / total } }
+        .Dot | .Manhattan => {}
+    }
+    let values: Vec<u8> = []
+    blooddb.math.encode(sum, number, mut values)
+    .Some(blooddb.segment.NewVector { number: r.spec.number, values, dims: [] })
+}
+
+/// Points that are near one of the examples and on the right side of some pairs.
+priv struct Wish { near: u64, pairs: Vec<blooddb.index.Pair> }
+
+/// Points that are the best ones if there are enough of them: see the second way above.
+priv fn Way.wishes(w: Way, examples: u64) -> Vec<Wish> {
+    match w {
+        .Best { wanted } => [Wish { near: good, pairs: [blooddb.index.Pair { good, bad } for bad in wanted..examples] } for good in 0..wanted],
+        .Discover => [Wish { near: 0, pairs: w.pairs(examples) }],
+        .Context => [Wish { near: 0, pairs: w.pairs(examples) }],
+        _ => [],
+    }
+}
+
+/// The pairs of a discovery or a context. If the best example decides, every good one is paired with every bad one.
+priv fn Way.pairs(w: Way, examples: u64) -> Vec<blooddb.index.Pair> {
+    match w {
+        .Discover => [blooddb.index.Pair { good: 1 + 2 * i, bad: 2 + 2 * i } for i in 0..(examples - 1) / 2],
+        .Context => [blooddb.index.Pair { good: 2 * i, bad: 1 + 2 * i } for i in 0..examples / 2],
+        .Best { wanted } => [blooddb.index.Pair { good: i / (examples - wanted), bad: wanted + i % (examples - wanted) } for i in 0..wanted * (examples - wanted)],
+        _ => [],
+    }
+}
+
+/// How much effort to make to find what's wished for, if `ef` is the usual.
+priv fn Way.effort(w: Way, ef: u64) -> u64 {
+    match w {
+        // The target may be on a wrong side itself. Then the best points aren't the ones that are linked to those next to it.
+        .Discover => ef.saturating_mul(2),
+        // All points on the right sides are equally good.
+        .Context => std.num.max<u64>(ef / 4, 1),
+        _ => ef,
+    }
+}
+
+/// The least score of points on the right side of every pair.
+priv fn Way.least_right(w: Way, examples: u64) -> f32 { if w is .Discover { ((examples - 1) / 2).to_f32() } else { 0.0 } }
+
+/// A walk gives up on finding points on the right sides after looking at so many.
+priv const PATIENCE_FOR_SIDES: u64 = 16_384
+/// If fewer than one of so many points are on the right sides of a discovery, a walk finds too few of the best ones.
+priv const RARE_SIDES: u64 = 16
+/// Looking at all points for a discovery is better than a walk if it takes at most so many nanoseconds: that's
+/// about as long, and finds everything.
+priv const SHORT_LOOK: u64 = 800_000
+/// Comparing small vectors exactly is better than guessing their scores by sketches, if it takes at most so many
+/// nanoseconds and so many times as long as looking at the sketches: many guesses have to be checked anyway.
+priv const LONGEST_COMPARISON: u64 = 16_000_000
+priv const SMALL_ENOUGH: u64 = 5
+/// Looking at all points is fine if it takes at most so many nanoseconds.
+priv const LONGEST_LOOK: u64 = 20_000_000
+/// Most points aren't on the right side of the first pair or the second one, and are looked at no further.
+priv const LOOKS_FOR_SIDES: u64 = 3
+
+/// A search among the vectors of a part with the help of its index.
+priv struct Exampled { r: view Ready, v: view blooddb.segment.Vectors, x: view blooddb.index.VectorIndex, examples: Vec<Vec<u8>>, limit: u64, ef: u64 }
+
+/// The best of some rows that may be there more than once.
+priv fn Exampled.best_rows(e: Exampled, move rows: Vec<u32>) -> Vec<u64> {
+    rows.sort()
+    rows.dedup()
+    e.r.best_of(e.v, rows, e.limit)
+}
+
+/// The rows of the best `limit` of some vectors.
+priv fn Exampled.rows_of(e: Exampled, hits: [blooddb.graph.Hit]) -> Vec<u32> {
+    let best = Best.new(e.limit)
+    for h in hits { best.see(blooddb.math.pack(h.id, h.score)) }
+    [e.v.row(blooddb.math.packed_id(x)) for x in best.list()]
+}
+
+/// The best of the points that were wished for. None if there aren't enough on the right sides: then others count too.
+priv fn Exampled.if_enough(e: Exampled, move rows: Vec<u32>) -> Option<Vec<u64>> {
+    let best = e.best_rows(move rows)
+    if best.len() == e.limit && blooddb.math.packed_score(best[e.limit - 1]) >= e.r.way.least_right(e.examples.len()) { .Some(best) } else { .None }
+}
+
+/// How many nanoseconds it takes, more or less, to find out which of so many vectors are on the right sides.
+priv fn Exampled.time_to_sort_out(e: Exampled, vectors: u64) -> u64 {
+    vectors * e.x.time_to_look(e.v.rows) * LOOKS_FOR_SIDES * e.r.way.wishes(e.examples.len()).len()
+}
+
+/// Whether looking at all points is better than walking to those on the right sides.
+priv fn Exampled.is_look_better(e: Exampled, sides: blooddb.index.Sides) -> bool {
+    match e.r.way {
+        // The target may be on a wrong side itself, and far away from the right points.
+        .Discover => e.time_to_sort_out(e.v.rows.len()) <= SHORT_LOOK || e.x.about_on_sides(e.v.rows, sides, TRIES) < e.v.rows.len() / RARE_SIDES,
+        // Any points will do.
+        .Context => e.x.about_on_sides(e.v.rows, sides, TRIES) == 0,
+        // A good example is on the right side itself.
+        _ => false,
+    }
+}
+
+/// Finds what's wished for along the links.
+priv fn Exampled.walk<A: blooddb.graph.Accept>(e: Exampled, accept: A, most: u64) -> Option<Vec<u64>> {
+    let (rows, effort): (Vec<u32>, u64) = ([], e.r.way.effort(e.ef))
+    for w in e.r.way.wishes(e.examples.len()) {
+        let sides = blooddb.index.Sides { examples: e.examples, pairs: w.pairs.clone() }
+        if e.is_look_better(sides) { return .None }
+        let patience = if w.pairs.len() == 0 { most } else { std.num.min<u64>(most, PATIENCE_FOR_SIDES) }
+        rows.append_move(e.rows_of(e.x.near_among<A>(e.v.rows, e.examples[w.near], e.limit, effort, patience, accept, sides)?))
+    }
+    e.if_enough(move rows)
+}
+
+/// Finds what's wished for among the vectors `ids` by looking at all of them.
+priv fn Exampled.look(e: Exampled, ids: [u32]) -> Option<Vec<u64>> {
+    let rows: Vec<u32> = []
+    for w in e.r.way.wishes(e.examples.len()) {
+        let sides = blooddb.index.Sides { examples: e.examples, pairs: w.pairs.clone() }
+        let right = if w.pairs.len() == 0 { ids.to_vec() } else { e.x.on_sides(e.v.rows, ids, sides) }
+        let near: Option<Vec<blooddb.graph.Hit>> = if right.len() <= e.few() { .None } else { e.x.near_those(e.v.rows, e.examples[w.near], right, e.limit, e.ef, sides) }
+        if near is .Some(hits) { rows.append_move(e.rows_of(hits)) } else { for id in right { rows.push(e.v.row(id)) } }
+    }
+    e.if_enough(move rows)
+}
+
+/// So few vectors are compared right away.
+priv fn Exampled.few(e: Exampled) -> u64 { std.num.max<u64>(FEW_ROWS, 2 * e.limit) }
+
+/// The examples ready for sketches, and what makes one score of the likenesses to them.
+priv fn Exampled.by_score(e: Exampled, examples: [blooddb.index.Example]) -> ByExamples {
+    let slack = 0.0f32
+    for p in e.r.way.pairs(examples.len()) { slack = std.f32.max(slack, e.x.slack(e.v.rows, examples[p.good], examples[p.bad])) }
+    ByExamples { way: e.r.way, slack }
+}
+
+/// The best of some rows. None if it takes longer than `longest` to look at all of them.
+priv fn Exampled.among(e: Exampled, rows: [u32], longest: u64) -> Option<Vec<u64>> {
+    if rows.len() <= e.few() { return .Some(e.r.best_of(e.v, rows, e.limit)) }
+    let ids: Vec<u32> = [id for id in [e.v.slot(row) for row in rows] if id != blooddb.segment.NOWHERE]
+    if e.time_to_sort_out(ids.len()) <= longest { if e.look(ids) is .Some(found) { return .Some(found) } }
+    let all = ids.len() * e.examples.len()
+    let (look, compare) = (e.x.time_to_look(e.v.rows), blooddb.index.time_to_compare(e.v.rows))
+    let fine = if compare <= SMALL_ENOUGH * look { LONGEST_COMPARISON } else { SHORT_LOOK }
+    if all * compare <= fine { return .Some(e.r.best_of(e.v, rows, e.limit)) }
+    if all * look > longest { return .None }
+    let examples = e.x.examples(e.v.rows, e.examples)
+    match e.x.best_for<ByExamples, Glancing>(e.v.rows, e.by_score(examples), examples, e.limit, e.ef, .Those(ids)) {
+        .Some(hits) => .Some(e.best_rows(e.rows_of(hits))),
+        .None => .Some(e.r.best_of(e.v, rows, e.limit)),
+    }
+}
+
+/// The best rows among those that `accept` accepts: these are `rows()`. `most`: see [[walk_for]].
+priv fn Exampled.find<A: blooddb.graph.Accept>(e: Exampled, accept: A, most: u64, rows: || -> Vec<u32>) -> Option<Vec<u64>> {
+    if e.walk<A>(accept, most) is .Some(found) { return .Some(found) }
+    if e.among(rows(), LONGEST_LOOK) is .Some(found) { return .Some(found) }
+    let examples = e.x.examples(e.v.rows, e.examples)
+    let hits = e.x.best_for<ByExamples, A>(e.v.rows, e.by_score(examples), examples, e.limit, e.ef, .Among { accept, most })?
+    .Some(e.best_rows(e.rows_of(hits)))
+}
+
+/// The best rows of a part for a query with examples, packed like those of [[Ready.best_of]]. None if it has no
+/// index, or if that's of no use.
+fn OneShard.by_examples(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
+    if how.is_exact || v.is_multi || v.is_sparse || r.way is .Nearest || limit >= v.rows.len() / 4 { return .None }
+    let (p, t) = (s.o.parts[i], s.o.parts[i].table)
+    let x: view blooddb.index.VectorIndex = p.piece.indexes[p.piece.index_of(r.spec.number)?]
+    // Sums can be a bit different if they are made in another order. So a few more are compared.
+    let wanted = limit + limit / 4 + 10
+    if wanted < v.rows.len() / 4 && r.blend(v.metric, v.rows.number) is .Some(one) {
+        return match (Linked { t, v, x, query: one.values, limit: wanted, ef: how.ef }).find(s.o, i, rule) {
+            .Left(rows) => .Some(r.best_of(v, rows, limit)),
+            .Near(hits) => {
+                let near = Best.new(wanted)
+                for h in hits { near.see(blooddb.math.pack(h.id, h.score)) }
+                .Some(r.best_of(v, [v.row(blooddb.math.packed_id(x)) for x in near.list()], limit))
+            }
+        }
+    }
+    let e = Exampled { r, v, x, examples: [p.values.clone() for p in r.probes], limit, ef: how.ef }
+    let m = blooddb.filter.Matcher.new(rule, t, s.o.schema, p.piece.fields)
+    let walk: Option<u64> = if rule.is_all() { .Some(u64.MAX) } else { walk_for(x, limit, how.ef, m) }
+    let most = walk ?? { return e.among(m.rows(), u64.MAX) }
+    match m.glances() {
+        .Some(checks) => e.find<Glancing>(Glancing { t, v, checks }, most, || -> Vec<u32> { m.rows() }),
+        .None => e.find<Fitting>(Fitting { t, v, m }, most, || -> Vec<u32> { m.rows() }),
+    }
+}

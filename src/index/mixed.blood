@@ -1,0 +1,192 @@
+/// Finding the best vectors for a query that makes one score of their likenesses to several examples.
+///
+/// The sketches say how near the vectors are to each example, and that gives a guess of the score: for all of
+/// them, or for those that a walk comes to, which the guesses lead. The best ones are then compared exactly.
+namespace blooddb.index
+
+/// A query that makes one score of how near a vector is to each of several examples.
+pub trait Mixed {
+    /// The scores of `points` vectors with these likenesses to the examples: first all those to the first one.
+    fn score(m: Self, likenesses: [f32], points: u64, mut out: [f32])
+    /// The same if the likenesses are only almost right. Vectors that may be better in truth should be.
+    fn guess(m: Self, likenesses: [f32], points: u64, mut out: [f32])
+}
+
+/// Where a search looks for vectors.
+pub enum Within<A> {
+    Those(Vec<u32>),
+    /// Those that `accept` accepts. The search gives up after looking at `most` vectors.
+    Among { accept: view A, most: u64 },
+}
+
+/// Likenesses by sketches are in other units. This makes them alike.
+priv fn to_likenesses(metric: blooddb.math.Metric, mut x: [f32]) {
+    match metric {
+        .Dot | .Manhattan => {}
+        .Cosine => for i in 0..x.len() { x[i] = x[i] + 1.0f32 },
+        .Euclid => for i in 0..x.len() { x[i] = 2.0f32 * x[i] },
+    }
+}
+
+/// The likenesses of some vectors to one of the examples.
+priv fn Ground.look_at(g: Ground, e: Example, guide: blooddb.graph.Guide, ids: [u32], mut out: [f32]) {
+    if guide is .Exact(rows) { blooddb.math.score_each(g.metric, e.bytes, rows, ids, mut out) }
+    else if guide is .Sketched(s) && e.sketched is .Some(q) {
+        s.estimate_each(q, ids, mut out)
+        to_likenesses(g.metric, mut out)
+    }
+}
+
+/// The likenesses of some vectors to all examples, in the front of `room`. Returns how many there are.
+priv fn Ground.look(g: Ground, examples: [Example], guide: blooddb.graph.Guide, ids: [u32], mut room: Vec<f32>) -> u64 {
+    let (n, all) = (ids.len(), ids.len() * examples.len())
+    if room.len() < all { room = std.Vec.filled<f32>(all, 0.0) }
+    for i in 0..examples.len() { g.look_at(examples[i], guide, ids, mut room.slice_mut(i * n, (i + 1) * n)) }
+    all
+}
+
+/// The true scores of some vectors.
+priv fn Ground.judge<M: Mixed>(g: Ground, m: M, examples: [Example], ids: [u32], mut room: Vec<f32>) -> Vec<blooddb.graph.Hit> {
+    let all = g.look(examples, .Exact(g.rows), ids, mut room)
+    let scores = std.Vec.filled<f32>(ids.len(), 0.0)
+    m.score(room[0..all], ids.len(), mut scores)
+    [blooddb.graph.Hit { id: ids[i], score: scores[i] } for i in 0..ids.len()]
+}
+
+/// So many candidates lead the walks of the upper layers by the scores of the query itself.
+priv const ABOVE_MIXED: u64 = 32
+
+/// Where a walk for the query should start: near each of its examples, and where its own scores lead.
+priv fn Ground.starts<M: Mixed, A: blooddb.graph.Accept>(g: Ground, mut walker: blooddb.graph.Walker, m: M, examples: [Example], accept: A, mut room: Vec<f32>) -> Vec<u32> {
+    let from: Vec<u32> = g.graph.descend_among<A>(mut walker, ABOVE_MIXED, accept, |guide: blooddb.graph.Guide, ids: [u32], mut scores: [f32]| -> () {
+        let all = g.look(examples, guide, ids, mut room)
+        m.guess(room[0..all], ids.len(), mut scores)
+    })
+    for e in examples {
+        from.append_move(g.graph.descend(mut walker, ABOVE, |guide: blooddb.graph.Guide, ids: [u32], mut scores: [f32]| -> () { g.look_at(e, guide, ids, mut scores) }))
+    }
+    from
+}
+
+/// By how much guesses are off is found out with so many vectors.
+priv const TRIED: u64 = 64
+/// So many vectors are compared exactly before asking again.
+priv const JUDGED: u64 = 128
+
+/// Vectors with their true scores, and with what their guesses would be if nothing was off.
+struct Judged { hits: Vec<blooddb.graph.Hit>, guesses: Vec<f32> }
+
+fn Ground.judge_all<M: Mixed>(g: Ground, m: M, examples: [Example], ids: [u32], mut room: Vec<f32>) -> Judged {
+    let all = g.look(examples, .Exact(g.rows), ids, mut room)
+    let (scores, guesses) = (std.Vec.filled<f32>(ids.len(), 0.0), std.Vec.filled<f32>(ids.len(), 0.0))
+    m.score(room[0..all], ids.len(), mut scores)
+    m.guess(room[0..all], ids.len(), mut guesses)
+    Judged { hits: [blooddb.graph.Hit { id: ids[i], score: scores[i] } for i in 0..ids.len()], guesses }
+}
+
+/// The guesses for all of `ids`.
+fn Ground.guess_all<M: Mixed>(g: Ground, m: M, examples: [Example], ids: [u32], mut room: Vec<f32>) -> Vec<f32> {
+    let (out, at): (Vec<f32>, u64) = (std.Vec.filled<f32>(ids.len(), 0.0), 0)
+    while at < ids.len() {
+        let to = std.num.min<u64>(at + TOGETHER, ids.len())
+        let count = g.look(examples, g.graph.guide, ids[at..to], mut room)
+        m.guess(room[0..count], to - at, mut out.slice_mut(at, to))
+        at = to
+    }
+    out
+}
+
+/// The true scores of those of `ids` that may be among the best `limit`, and of some others: at least `least`.
+///
+/// How far off the guesses are depends on the data. If many vectors are nearly the same, so are their sketches,
+/// and all their guesses are off alike. So it's found out with some of them, and decides how many are compared:
+/// vectors whose guess is off by more than `sure` times that may be missed.
+priv fn Ground.judge_best<M: Mixed>(g: Ground, m: M, examples: [Example], ids: [u32], limit: u64, least: u64, sure: f32) -> Vec<blooddb.graph.Hit> {
+    let room: Vec<f32> = []
+    let guesses = g.guess_all<M>(m, examples, ids, mut room)
+    let tries = [ids.len() * i / TRIED for i in 0..std.num.min<u64>(TRIED, ids.len())]
+    let tried = g.judge_all<M>(m, examples, [ids[i] for i in tries], mut room)
+    let (sum, count) = (0.0f32, 0u64)
+    for i in 0..tries.len() {
+        let off = tried.guesses[i] - guesses[tries[i]]
+        // Most vectors that are far on the right side of all pairs are known to be there.
+        if off != 0.0f32 { sum = sum + off * off; count = count + 1 }
+    }
+    let off = sure * (sum / std.num.max<u64>(count, 1).to_f32()).sqrt()
+
+    let order: Vec<u64> = [blooddb.math.pack(ids[i], guesses[i]) for i in 0..ids.len()]
+    std.slice.sort_u64(mut order.view_of_mut())
+    let (out, best, left): (Vec<blooddb.graph.Hit>, Best, u64) = ([], Best { items: [], limit }, order.len())
+    while left > 0 && (out.len() < least || blooddb.math.packed_score(order[left - 1]) >= best.bar() - off) {
+        let from = left.saturating_sub(JUDGED)
+        let some = g.judge_all<M>(m, examples, [blooddb.math.packed_id(order[i]) for i in from..left], mut room)
+        for i in 0..some.hits.len() { best.see(some.hits[i].score, some.guesses[i]) }
+        out.append_cloned(some.hits)
+        left = from
+    }
+    out
+}
+
+/// The best few scores so far, each with what its guess should be.
+priv struct Best { items: Vec<(f32, f32)>, limit: u64 }
+
+priv fn Best.see(mut b: Best, score: f32, guess: f32) {
+    let place = b.items.view_of().partition_point(|x: (f32, f32)| -> bool { x.0 >= score })
+    if place >= b.limit { return }
+    if b.items.len() == b.limit { let _ = b.items.try_pop() }
+    b.items.insert(place, (score, guess)) ?? {}
+}
+
+/// What the guess of any vector should be at least that's better than the last one.
+priv fn Best.bar(b: Best) -> f32 {
+    if b.items.len() < b.limit { return std.f32.NEG_INFINITY }
+    let least = std.f32.INFINITY
+    for (_, guess) in b.items { least = std.f32.min(least, guess) }
+    least
+}
+
+/// The best vectors for the query `m`, with their true scores, and some others. None if all of the vectors
+/// have to be compared.
+priv fn Ground.best_for<M: Mixed, A: blooddb.graph.Accept>(g: Ground, mut walker: blooddb.graph.Walker, m: M, examples: [Example], limit: u64, ef: u64, within: Within<A>) -> Option<Vec<blooddb.graph.Hit>> {
+    let (walk, room): (u64, Vec<f32>) = (walk_of(limit, ef), [])
+    // Sketches know nothing about sums of differences.
+    let is_sketched = g.graph.guide is .Sketched(_) && g.metric != .Manhattan
+    match within {
+        .Those(ids) => {
+            if !is_sketched { return .None }
+            .Some(g.judge_best<M>(m, examples, ids, limit, walk, by_sketches(limit, ef, g.is_uneven).sure))
+        }
+        .Among { accept, most } => {
+            let from = g.starts<M, A>(mut walker, m, examples, accept, mut room)
+            let guide: blooddb.graph.Guide = if is_sketched { g.graph.guide.clone() } else { .Exact(g.rows.clone()) }
+            let is_done = walker.walk_among<A>(g.graph.bottom, from, blooddb.graph.Among { walk, keep: walk, most }, blooddb.graph.ALL, accept, |ids: [u32], mut scores: [f32]| -> () {
+                let all = g.look(examples, guide, ids, mut room)
+                if is_sketched { m.guess(room[0..all], ids.len(), mut scores) } else { m.score(room[0..all], ids.len(), mut scores) }
+            })
+            let found = walker.kept()
+            if !is_done || found.len() < limit { return .None }
+            .Some(if is_sketched { g.judge<M>(m, examples, [h.id for h in found], mut room) } else { found })
+        }
+    }
+}
+
+/// [[Ground.best_for]] among the vectors `rows`, which are those that were linked.
+pub fn VectorIndex.best_for<M: Mixed, A: blooddb.graph.Accept>(x: VectorIndex, rows: blooddb.math.Rows, m: M, examples: [Example], limit: u64, ef: u64, within: Within<A>) -> Option<Vec<blooddb.graph.Hit>> {
+    let g = x.ground(rows)?
+    let walker = x.take_walker()
+    let found = g.best_for<M, A>(mut walker, m, examples, limit, ef, within)
+    x.give_back(walker)
+    found
+}
+
+test "the bar is the lowest guess of the best" {
+    let b = Best { items: [], limit: 2 }
+    b.see(1.0, 5.0)
+    assert b.bar() == std.f32.NEG_INFINITY
+    b.see(3.0, 2.0)
+    assert b.bar() == 2.0f32
+    b.see(2.0, 4.0)
+    assert b.bar() == 2.0f32 && b.items.len() == 2
+    b.see(0.5, 0.0)
+    assert b.bar() == 2.0f32
+}

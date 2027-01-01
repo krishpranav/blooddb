@@ -58,11 +58,11 @@ priv fn Likenesses.rank(l: Likenesses, vectors: u64, point: u64) -> f32 {
     rank.to_f32()
 }
 
-/// Nothing as long as the point is on the right side of every pair.
-priv fn Likenesses.loss(l: Likenesses, vectors: u64, point: u64) -> f32 {
+/// Nothing as long as the point is on the right side of every pair. The pairs are the vectors `from..to`.
+priv fn Likenesses.loss(l: Likenesses, from: u64, to: u64, point: u64) -> f32 {
     let sum = 0.0f32
-    for pair in 0..vectors / 2 {
-        let gap = l.of(pair * 2, point) - l.of(pair * 2 + 1, point) - std.f32.EPSILON
+    for pair in 0..(to - from) / 2 {
+        let gap = l.of(from + pair * 2, point) - l.of(from + pair * 2 + 1, point) - std.f32.EPSILON
         sum = sum + squeezed(std.f32.min(gap, 0.0f32))
     }
     sum
@@ -79,12 +79,30 @@ pub fn Way.score(w: Way, l: Likenesses, point: u64) -> f32 {
         }
         .Sum { wanted } => l.sum(0, wanted, point) - l.sum(wanted, vectors, point),
         .Discover => l.rank(vectors, point) + share(l.of(0, point)),
-        .Context => l.loss(vectors, point),
+        .Context => l.loss(0, vectors, point),
         .Feedback { target, weights } => {
             let sum = target * l.of(0, point).to_f64()
             for i in 0..weights.len() { sum = sum + weights[i] * l.of(1 + i, point).to_f64() }
             sum.to_f32()
         }
+    }
+}
+
+/// How much the target of a discovery counts next to the pairs if nobody is sure about these.
+priv const TARGET_COUNTS: f32 = 0.5
+
+/// Something that's higher for points that are probably better, if the likenesses are only almost right. The
+/// difference of two may be off by `slack`.
+pub fn Way.guess(w: Way, l: Likenesses, point: u64, slack: f32) -> f32 {
+    let vectors = l.values.len() / l.points
+    match w {
+        .Best { wanted } => {
+            let (good, bad) = (l.highest(0, wanted, point), l.highest(wanted, vectors, point))
+            if good > bad - slack { share(good) } else { -share(bad) }
+        }
+        // How far a point is on the wrong side says more than whether it seems to be there.
+        .Discover => l.loss(1, vectors, point) + TARGET_COUNTS * share(l.of(0, point)),
+        _ => w.score(l, point),
     }
 }
 
@@ -113,6 +131,19 @@ test "the best example decides, good or bad" {
     assert score_of_one(.Best { wanted: 1 }, [-3.0f32, -84.0]) == 0.125f32
     // On a tie the bad example wins.
     assert score_of_one(.Best { wanted: 1 }, [1.0f32, 1.0]) == -0.75f32
+}
+
+priv fn guessed(w: Way, likenesses: [f32], slack: f32) -> f32 { w.guess(Likenesses { values: likenesses, points: 1 }, 0, slack) }
+
+test "a point that may be a good one is guessed to be one" {
+    // The bad example is a bit nearer. That may be a mistake, if likenesses can be so far off.
+    assert guessed(.Best { wanted: 1 }, [1.0f32, 1.25], 0.5) == 0.75f32
+    assert guessed(.Best { wanted: 1 }, [1.0f32, 1.25], 0.125) == -share(1.25)
+    // On the right side of both pairs, only the target counts. Then it's how far a point is on a wrong side.
+    assert guessed(.Discover, [3.0f32, 2.0, 1.0, 5.0, 1.0], 0.0) == 0.4375f32
+    assert guessed(.Discover, [3.0f32, 2.0, 1.0, 5.0, 1.0], 0.0) > guessed(.Discover, [1.0f32, 2.0, 1.0, 5.0, 1.0], 0.0)
+    assert guessed(.Discover, [1.0f32, 2.0, 2.25, 5.0, 1.0], 0.0) > guessed(.Discover, [1.0f32, 2.0, 4.0, 5.0, 1.0], 0.0)
+    assert guessed(.Context, [2.0f32, 1.0], 0.5) == 0.0f32
 }
 
 test "what speaks against a point is taken off" {

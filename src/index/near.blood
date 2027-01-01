@@ -77,9 +77,9 @@ priv fn Guessed.gap(g: Guessed, score: f32) -> Option<f32> {
 }
 
 /// The best few scores so far, the very best first.
-priv struct Few { items: Vec<f32>, limit: u64 }
+struct Few { items: Vec<f32>, limit: u64 }
 
-priv fn Few.see(mut f: Few, score: f32) {
+fn Few.see(mut f: Few, score: f32) {
     let place = f.items.view_of().partition_point(|x: f32| -> bool { x >= score })
     if place >= f.limit { return }
     if f.items.len() == f.limit { let _ = f.items.try_pop() }
@@ -87,11 +87,14 @@ priv fn Few.see(mut f: Few, score: f32) {
     f.items.copy_within(place + 1, place, f.items.len() - 1 - place)
     f.items[place] = score
 }
-priv fn Few.last(f: Few) -> Option<f32> { if f.items.len() == f.limit { .Some(f.items[f.limit - 1]) } else { .None } }
+fn Few.would_take(f: Few, score: f32) -> bool { f.items.len() < f.limit || score > f.items[f.limit - 1] }
+fn Few.last(f: Few) -> Option<f32> { if f.items.len() == f.limit { .Some(f.items[f.limit - 1]) } else { .None } }
 
 /// Vectors with their true scores.
-priv struct Settled {
+struct Settled {
     hits: Vec<blooddb.graph.Hit>,
+    /// Those that are on a wrong side, or so far away that nobody has looked.
+    others: Vec<blooddb.graph.Hit>,
     /// The score of the last one that is wanted, if there are enough.
     last: Option<f32>,
 }
@@ -99,12 +102,12 @@ priv struct Settled {
 /// Compares so many vectors before asking again whether the others matter.
 priv const STEP: u64 = 16
 
-/// Compares the vectors that may be among the best `limit`. Once one is so far behind that it can hardly
-/// be one of them, neither can those after it.
-priv fn Guessed.settle(g: Guessed, rows: blooddb.math.Rows, query: [u8], limit: u64) -> Settled {
+/// Compares the vectors that may be among the best `limit` of those on the right sides. Once one is so far
+/// behind that it can hardly be one of them, neither can those after it.
+priv fn Guessed.settle(g: Guessed, rows: blooddb.math.Rows, query: [u8], limit: u64, sides: Sides) -> Settled {
     let (best, scores) = (Few { items: [], limit }, std.Vec.filled<f32>(STEP, 0.0))
     let ids: Vec<u32> = [h.id for h in g.hits]
-    let out: Vec<blooddb.graph.Hit> = Vec.with_capacity<blooddb.graph.Hit>(ids.len())
+    let (out, others): (Vec<blooddb.graph.Hit>, Vec<blooddb.graph.Hit>) = (Vec.with_capacity<blooddb.graph.Hit>(ids.len()), [])
     // By how much the estimates were too low so far, all together. It's about the same for all vectors
     // near the query, because most of it is due to the query's own rounding.
     let (low, at) = (0.0f32, 0u64)
@@ -117,13 +120,15 @@ priv fn Guessed.settle(g: Guessed, rows: blooddb.math.Rows, query: [u8], limit: 
         blooddb.math.score_each(g.metric, query, rows, ids[at..to], mut scores)
         for i in at..to {
             let score = scores[i - at]
-            best.see(score)
-            out.push(blooddb.graph.Hit { id: ids[i], score })
+            if sides.pairs.len() > 0 && !(best.would_take(score) && sides.fits(rows, g.metric, ids[i])) { others.push(blooddb.graph.Hit { id: ids[i], score }) } else {
+                best.see(score)
+                out.push(blooddb.graph.Hit { id: ids[i], score })
+            }
             if g.gap(score) is .Some(gap) { low = low + (g.top - gap) - g.hits[i].score }
         }
         at = to
     }
-    Settled { hits: out, last: best.last() }
+    Settled { hits: out, others, last: best.last() }
 }
 
 /// Estimates are of no use if their standard error is more than this share of the distance.
@@ -154,41 +159,68 @@ fn Ground.near(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], limit: 
     if aim.sketched is .None { return g.graph.find(mut walker, aim, limit, blooddb.graph.Effort { above, ..exactly(limit, ef) }) }
     let hits = g.graph.find(mut walker, aim, limit, blooddb.graph.Effort { above, ..effort })
     let guessed = Guessed { hits, metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
-    let s = guessed.settle(g.rows, query, limit)
+    let s = guessed.settle(g.rows, query, limit, Sides { examples: [], pairs: [] })
     if !guessed.is_useless(s, walker.is_full()) { return s.hits.clone() }
     let careful = exactly(limit, ef)
     g.graph.find_from(mut walker, .Exact(g.rows), best_ids(s.hits, careful.least), g.exact_aim(aim), limit, careful)
 }
 
-/// [[Ground.near]] among the vectors that `accept` accepts. None if looking at all of those is quicker
-/// than finding them along the links: that's when more than `most` vectors would be compared.
-fn Ground.near_among<A: blooddb.graph.Accept>(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], limit: u64, ef: u64, most: u64, accept: A) -> Option<Vec<blooddb.graph.Hit>> {
+/// [[Ground.near]] among the vectors that `accept` accepts and that are on the right `sides`.
+///
+/// None if looking at all of those is quicker than finding them along the links: that's when more than `most`
+/// vectors would be compared. But if there are sides, this returns what it has found until then.
+fn Ground.near_among<A: blooddb.graph.Accept>(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], limit: u64, ef: u64, most: u64, accept: A, sides: Sides) -> Option<Vec<blooddb.graph.Hit>> {
     let effort = by_sketches(limit, ef, g.is_uneven)
     let raised = g.raised_by(effort.sure)
-    let aim = g.aim(query, raised)
-    if aim.sketched is .None { return g.graph.find_among<A>(mut walker, aim, limit, blooddb.graph.Effort { above: ABOVE_AMONG, ..exactly(limit, ef) }, most, accept) }
-    let hits = g.graph.find_among<A>(mut walker, aim, limit, blooddb.graph.Effort { above: ABOVE_AMONG, ..effort }, most, accept)?
-    let guessed = Guessed { hits, metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
-    let s = guessed.settle(g.rows, query, limit)
+    let (aim, has_sides, careful) = (g.aim(query, raised), sides.pairs.len() > 0, exactly(limit, ef))
+    let (between, nothing): (Vec<blooddb.sketch.Between>, Vec<blooddb.sketch.Between>) = (g.between(sides, SURE_OF_SIDES), [])
+    let sure = Chosen<A> { accept, g, sides, between: nothing }
+    if aim.sketched is .None {
+        let hits = g.graph.find_among<Chosen<A>>(mut walker, aim, limit, blooddb.graph.Effort { above: ABOVE_AMONG, ..careful }, most, sure)
+        return if has_sides { .Some(walker.kept()) } else { hits }
+    }
+    let hits = g.graph.find_among<Chosen<A>>(mut walker, aim, limit, blooddb.graph.Effort { above: ABOVE_AMONG, ..effort }, most, Chosen<A> { accept, g, sides, between })
+    if hits is .None && !has_sides { return .None }
+    let guessed = Guessed { hits: hits ?? walker.kept(), metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
+    let s = guessed.settle(g.rows, query, limit, sides)
     if !guessed.is_useless(s, walker.is_full()) { return .Some(s.hits.clone()) }
-    let careful = exactly(limit, ef)
-    g.graph.find_among_from<A>(mut walker, .Exact(g.rows), best_ids(s.hits, careful.least), g.exact_aim(aim), limit, careful, most, accept)
+    let seen = s.hits.clone()
+    seen.append_cloned(s.others)
+    let better = g.graph.find_among_from<Chosen<A>>(mut walker, .Exact(g.rows), best_ids(seen, careful.least), g.exact_aim(aim), limit, careful, most, sure)
+    if has_sides { .Some(walker.kept()) } else { better }
 }
 
 /// If every vector is looked at, only its own estimate can mislead. Then it's cheap to be surer.
 priv const SURER: f32 = 1.0
 
-/// [[Ground.near]] among the vectors `ids`, by looking at the sketch of each. None if there are no sketches
-/// or they say nothing: then all of them have to be compared.
-fn Ground.near_those(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], ids: [u32], limit: u64, ef: u64) -> Option<Vec<blooddb.graph.Hit>> {
+/// [[Ground.near]] among those of the vectors `ids` that are on the right `sides`, by looking at the sketch of
+/// each. None if there are no sketches or they say nothing: then all of them have to be compared.
+fn Ground.near_those(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], ids: [u32], limit: u64, ef: u64, sides: Sides) -> Option<Vec<blooddb.graph.Hit>> {
     if g.graph.guide is .Exact(_) { return .None }
     let usual = by_sketches(limit, ef, g.is_uneven)
     let effort = blooddb.graph.Effort { sure: usual.sure + SURER, ..usual }
     let raised = g.raised_by(effort.sure)
     let aim = g.aim(query, raised)
-    let guessed = Guessed { hits: g.graph.find_those(mut walker, ids, aim, limit, effort), metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
-    let s = guessed.settle(g.rows, query, limit)
-    if guessed.is_useless(s, walker.is_full()) { .None } else { .Some(s.hits.clone()) }
+    // Sketches are too rough to be sure about sides. So nobody knows how many it takes to find enough.
+    let hits = if sides.pairs.len() > 0 { g.in_order(aim, ids) } else { g.graph.find_those(mut walker, ids, aim, limit, effort) }
+    let guessed = Guessed { hits, metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
+    let s = guessed.settle(g.rows, query, limit, sides)
+    if guessed.is_useless(s, sides.pairs.len() > 0 || walker.is_full()) { .None } else { .Some(s.hits.clone()) }
+}
+
+/// All of `ids` with their estimates, the nearest first.
+priv fn Ground.in_order(g: Ground, aim: blooddb.graph.Aim, ids: [u32]) -> Vec<blooddb.graph.Hit> {
+    let (all, scores, at): (Vec<u64>, Vec<f32>, u64) = (Vec.with_capacity<u64>(ids.len()), std.Vec.filled<f32>(TOGETHER, 0.0), 0)
+    if g.graph.guide is .Sketched(s) && aim.sketched is .Some(q) {
+        while at < ids.len() {
+            let to = std.num.min<u64>(at + TOGETHER, ids.len())
+            s.estimate_each(q, ids[at..to], mut scores)
+            for i in at..to { all.push(blooddb.math.pack(ids[i], scores[i - at])) }
+            at = to
+        }
+    }
+    std.slice.sort_u64(mut all.view_of_mut())
+    [{ let x = all[all.len() - 1 - i]; blooddb.graph.Hit { id: blooddb.math.packed_id(x), score: blooddb.math.packed_score(x) } } for i in 0..all.len()]
 }
 
 /// [[Ground.near]] among the vectors `rows`, which are those that were linked.
@@ -216,19 +248,19 @@ pub fn VectorIndex.worth_a_look(x: VectorIndex, limit: u64, ef: u64) -> u64 {
 }
 
 /// [[Ground.near_those]] among the vectors `rows`.
-pub fn VectorIndex.near_those(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], ids: [u32], limit: u64, ef: u64) -> Option<Vec<blooddb.graph.Hit>> {
+pub fn VectorIndex.near_those(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], ids: [u32], limit: u64, ef: u64, sides: Sides) -> Option<Vec<blooddb.graph.Hit>> {
     let g = x.ground(rows) ?? { return .None }
     let walker = x.take_walker()
-    let found = g.near_those(mut walker, query, ids, limit, ef)
+    let found = g.near_those(mut walker, query, ids, limit, ef, sides)
     x.give_back(walker)
     found
 }
 
 /// [[Ground.near_among]] among the vectors `rows`.
-pub fn VectorIndex.near_among<A: blooddb.graph.Accept>(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], limit: u64, ef: u64, most: u64, accept: A) -> Option<Vec<blooddb.graph.Hit>> {
+pub fn VectorIndex.near_among<A: blooddb.graph.Accept>(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], limit: u64, ef: u64, most: u64, accept: A, sides: Sides) -> Option<Vec<blooddb.graph.Hit>> {
     let g = x.ground(rows) ?? { return .None }
     let walker = x.take_walker()
-    let found = g.near_among<A>(mut walker, query, limit, ef, most, accept)
+    let found = g.near_among<A>(mut walker, query, limit, ef, most, accept, sides)
     x.give_back(walker)
     found
 }
@@ -265,7 +297,7 @@ test "vectors that can't be among the best aren't compared" {
     hits.sort_by(|a: blooddb.graph.Hit, b: blooddb.graph.Hit| -> std.Ordering { if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal } })
     for (metric, most) in [(blooddb.math.Metric.Euclid, 32u64), (.Manhattan, 200)] {
         let g = Guessed { hits, metric, top: 0.0, doubt: blooddb.graph.Doubt { root: 0.02, flat: 0.02, shared: 0.15 } }
-        let s = g.settle(rows, query, 10)
+        let s = g.settle(rows, query, 10, Sides { examples: [], pairs: [] })
         assert s.hits.len() <= most
         for id in 0u32..10 { assert s.hits.any(|h: blooddb.graph.Hit| -> bool { h.id == id }) }
         let last = s.last ?? 0.0
