@@ -69,23 +69,28 @@ pub fn FieldIndex.has_any(x: FieldIndex, entry: u32, c: Choice) -> bool {
     false
 }
 
+/// A question to an index that one number answers: whether the only term of an entry is in a range.
+pub struct Glance { priv terms: [u8], priv from: u32, priv count: u32, priv is_not: bool, priv is_wanted: bool }
+
+/// Whether an entry has any of the terms of a choice, or none if `is_wanted` is false, as a [[Glance]].
+/// None if it's not that easy. But nearly all entries have one value, and nearly all choices are one range.
+pub fn FieldIndex.glance(x: FieldIndex, c: Choice, is_wanted: bool) -> Option<Glance> {
+    if !(x.is_single() && c.picked is .All) { return .None }
+    .Some(Glance { terms: x.parts.at(x.places.terms), from: c.from, count: c.to - c.from, is_not: c.is_not, is_wanted })
+}
+
+@inline
+pub fn Glance.has(g: Glance, entry: u32) -> bool {
+    let term = std.bytes.load_u32_le(g.terms, entry.to_u64() * 4)
+    let is_in = term >= g.from && term - g.from < g.count
+    (is_in != g.is_not && term != NOTHING) == g.is_wanted
+}
+
 /// Leaves those of the entries that have any of the terms, or those that have none if `is_wanted` is false.
 pub fn FieldIndex.keep_any(x: FieldIndex, mut entries: Vec<u32>, c: Choice, is_wanted: bool) {
     let n = 0u64
-    if !(x.is_single() && c.picked is .All) {
-        for i in 0..entries.len() { let e = entries[i]; if x.has_any(e, c) == is_wanted { entries[n] = e; n = n + 1 } }
-        entries.truncate(n)
-        return
-    }
-    // Nearly all entries have one value, and nearly all choices are one range.
-    let (terms, count) = (x.parts.at(x.places.terms), c.to - c.from)
-    for i in 0..entries.len() {
-        let e = entries[i]
-        let term = std.bytes.load_u32_le(terms, e.to_u64() * 4)
-        let is_in = term >= c.from && term - c.from < count
-        entries[n] = e
-        if (is_in != c.is_not && term != NOTHING) == is_wanted { n = n + 1 }
-    }
+    if x.glance(c, is_wanted) is .Some(g) { for i in 0..entries.len() { let e = entries[i]; entries[n] = e; if g.has(e) { n = n + 1 } } }
+    else { for i in 0..entries.len() { let e = entries[i]; if x.has_any(e, c) == is_wanted { entries[n] = e; n = n + 1 } } }
     entries.truncate(n)
 }
 
@@ -137,15 +142,18 @@ priv const SPARSE: u64 = 512
 
 /// The entries that have any of the terms, in order.
 pub fn FieldIndex.entries_in(x: FieldIndex, c: Choice) -> Vec<u32> {
-    let (out, terms): (Vec<u32>, u64) = (Vec.with_capacity<u32>(x.holders_in(c)), 0)
-    let holders = x.parts.at(x.places.holders)
-    c.each_range(x.terms.to_u32(), |from: u32, to: u32| -> () {
-        let (a, b) = x.holder_span(from, to)
-        for i in a..b { out.push(std.bytes.load_u32_le(holders, i * 4)) }
-        terms = terms + (to - from).to_u64()
-    })
+    let (all, most, holders) = (x.terms.to_u32(), x.holders_in(c), x.parts.at(x.places.holders))
     // The entries of a single term are in order already.
-    if terms <= 1 { out } else { each_once(move out, x.entries) }
+    let is_sorted = c.len(x.terms) <= 1
+    if is_sorted || most < x.entries / SPARSE {
+        let out = Vec.with_capacity<u32>(most)
+        c.each_range(all, |from: u32, to: u32| -> () { let (a, b) = x.holder_span(from, to); for i in a..b { out.push(std.bytes.load_u32_le(holders, i * 4)) } })
+        if !is_sorted { out.sort(); out.dedup() }
+        return out
+    }
+    let bits = Bits.new(x.entries)
+    c.each_range(all, |from: u32, to: u32| -> () { let (a, b) = x.holder_span(from, to); for i in a..b { bits.set(std.bytes.load_u32_le(holders, i * 4).to_u64()) } })
+    bits.list(most)
 }
 
 /// Puts some of `all` entries in order, each of them once.
@@ -153,7 +161,5 @@ pub fn each_once(move list: Vec<u32>, all: u64) -> Vec<u32> {
     if list.len() < all / SPARSE { list.sort(); list.dedup(); return list }
     let bits = Bits.new(all)
     for e in list { bits.set(e.to_u64()) }
-    list.clear()
-    bits.each(|i: u64| -> () { list.push(i.to_u32()) })
-    list
+    bits.list(list.len())
 }

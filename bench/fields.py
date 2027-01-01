@@ -15,11 +15,10 @@ from collections import defaultdict
 from statistics import median
 
 import numpy as np
-from qdrant_client import QdrantClient
 
 import data
 import load
-from run import COLLECTION, RESULTS, Server, read_dataset
+from run import COLLECTION, RESULTS, Server, fill, read_dataset
 
 INDEXES = {
     "kind": "keyword", "user": "keyword", "tags": "keyword", "price": "integer", "weight": "float",
@@ -85,17 +84,6 @@ def address(kind):
     return f"/collections/{COLLECTION}/{kind if kind in ('facet', 'points/query') else 'points/' + kind}"
 
 
-def fill(server, dataset, metric):
-    server.ask("PUT", f"/collections/{COLLECTION}", {"vectors": {"size": dataset.base.shape[1], "distance": metric}})
-    for name, schema in INDEXES.items():
-        server.ask("PUT", f"/collections/{COLLECTION}/index?wait=true", {"field_name": name, "field_schema": schema})
-    client = QdrantClient(host="127.0.0.1", port=server.port, timeout=300, check_compatibility=False)
-    client.upload_collection(
-        COLLECTION, vectors=dataset.base, payload=payloads(len(dataset.base)), ids=range(len(dataset.base)), batch_size=256, parallel=4, wait=True
-    )
-    server.wait_until_calm(len(dataset.base))
-
-
 def what_it_says(kind, body, asked):
     """What two servers have to agree on. Points with the same score come in any order, and may be cut off.
     Qdrant only estimates facets unless they have to be exact."""
@@ -109,7 +97,7 @@ def rows_of(name, dataset, metric, asked, seconds):
     """One row for each kind of request, and the answers."""
     server = Server(name, data.DATA / "run" / f"{name}-{dataset.name}-fields")
     try:
-        fill(server, dataset, metric)
+        fill(server, dataset, metric, {}, INDEXES, payloads(len(dataset.base)))
         for title, (kind, bodies) in asked.items():
             requests = [load.request(server.port, address(kind), body) for body in bodies]
             load.send(requests, server.process.pid, server.port, seconds=0.5)

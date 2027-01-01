@@ -153,7 +153,7 @@ test "a filter lets the same rows through with and without indexes" (seed: u64) 
         let fields: Vec<blooddb.terms.FieldIndex> = []
         // Sometimes an index isn't there yet.
         for s in schema.fields { if seed % 4 != 3 || random.below(5) > 0 { fields.push(index_for(t, s)?) } }
-        let found = 0u64
+        let (found, quick) = (0u64, 0u64)
         for _ in 0u64..400 {
             let asked = filter(mut random, ["w", "n", "r", "f", "d", "u", "b", "p", "t"], "", 2)
             if random.below(5) == 0 { asked = "{\"must\":[${condition(mut random, ["n", "w", "f", "p", "t"], "l[].", 0)}]}" }
@@ -166,9 +166,72 @@ test "a filter lets the same rows through with and without indexes" (seed: u64) 
             let (from, limit) = (random.below(t.count()).to_u32(), 1 + random.below(30))
             let start = wanted.view_of().partition_point(|row: u32| -> bool { row < from })
             assert m.first(from, limit) == wanted[start..std.num.min<u64>(start + limit, wanted.len())].to_vec()
+            // So many tries come across every row about as often.
+            let (about, off) = (m.about(20_000), 2 + t.count() / 50)
+            assert about <= wanted.len() + off && wanted.len() <= about + off
+            if m.glances() is .Some(checks) {
+                quick = quick + 1
+                for row in 0..t.count().to_u32() { assert checks.all(|g: blooddb.terms.Glance| -> bool { g.has(row) }) == plain.has(row) }
+            }
             found = found + wanted.len()
         }
-        assert found > 1000
+        assert found > 1000 && quick > 0
+    }
+}
+
+test "one number per check is enough where points have one value each" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let random = std.rand.seeded(seed)
+        let specs: Vec<blooddb.field.FieldSpec> = []
+        for (path, kind) in [("w", "\"keyword\""), ("n", "\"integer\"")] {
+            specs.push(blooddb.field.FieldSpec.new(blooddb.api.Path.parse(path) ?? { fail blooddb.json.bad_value("path") }, specs.len().to_u32(), blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str(kind))?))
+        }
+        let schema = blooddb.segment.Schema { vectors: [], fields: specs }
+        let points: Vec<blooddb.segment.NewPoint> = []
+        for id in 0u64..200 {
+            let own = pick(mut random, ["", "\"w\":\"w${random.below(5)}\"", "\"n\":${random.below(9)}", "\"w\":\"w${random.below(5)}\",\"n\":${random.below(9)}"])
+            points.push(blooddb.segment.NewPoint { id: blooddb.api.PointId.number(id), payload: std.bytes.of_str("{$own}"), vectors: [] })
+        }
+        let segment = blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, 1), [])?
+        let t = segment.table(1)
+        let fields = [index_for(t, s)? for s in schema.fields]
+        for _ in 0u64..50 {
+            let all: Vec<str> = [pick(mut random, [
+                "{\"key\":\"w\",\"match\":{\"value\":\"w${random.below(7)}\"}}", "{\"key\":\"w\",\"match\":{\"except\":[\"w${random.below(5)}\"]}}", "{\"key\":\"n\",\"range\":{\"gte\":${random.below(9)}}}",
+            ]) for _ in 0u64..3]
+            let asked = "{\"must\":[${all[0]}],\"must_not\":[${all[1]},${all[2]}]}"
+            let rule = Rule.of(blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str(asked))?, schema)
+            let (plain, m) = (Matcher.new(rule, t, schema, []), Matcher.new(rule, t, schema, fields))
+            let .Some(checks) = m.glances() else { dbg(asked); assert false; return }
+            assert checks.len() == 3
+            for row in 0..t.count().to_u32() { if checks.all(|g: blooddb.terms.Glance| -> bool { g.has(row) }) != plain.has(row) { dbg("$asked $row"); assert false } }
+        }
+    }
+}
+
+test "payloads are only read if an index is missing" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let specs: Vec<blooddb.field.FieldSpec> = []
+        for (path, kind) in known_fields() {
+            specs.push(blooddb.field.FieldSpec.new(blooddb.api.Path.parse(path) ?? { fail blooddb.json.bad_value("path") }, specs.len().to_u32(), blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str(kind))?))
+        }
+        let schema = blooddb.segment.Schema { vectors: [], fields: specs }
+        let points: Vec<blooddb.segment.NewPoint> = [blooddb.segment.NewPoint { id: blooddb.api.PointId.number(1), payload: std.bytes.of_str("{\"w\":\"red\"}"), vectors: [] }]
+        let segment = blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, 1), [])?
+        let t = segment.table(1)
+        let fields = [index_for(t, s)? for s in schema.fields]
+        let (red, other, nested) = (r#"{"key":"w","match":{"value":"red"}}"#, r#"{"key":"other","match":{"value":1}}"#, r#"{"nested":{"key":"l","filter":{"must":[{"key":"w","match":{"value":"red"}}]}}}"#)
+        let asked_for = [
+            ("{}", false), ("{\"must\":[$red]}", false), ("{\"must\":[$red,$other]}", true), ("{\"must_not\":[$other]}", true), ("{\"should\":[$red,$other]}", true),
+            ("{\"must\":[{\"should\":[$red,{\"must\":[$other]}]}]}", true), ("{\"must\":[{\"should\":[$red,{\"has_id\":[1]}]}]}", false), ("{\"must\":[$nested]}", false),
+            ("{\"min_should\":{\"conditions\":[$red,$other],\"min_count\":1}}", true), ("{\"must\":[{\"slice\":{\"total\":3,\"index\":1}}]}", false),
+        ]
+        for i in 0..asked_for.len() {
+            let rule = Rule.of(blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str(asked_for[i].0))?, schema)
+            assert Matcher.new(rule, t, schema, fields).reads_payloads() == asked_for[i].1
+            // Without any index, only ids are known.
+            assert Matcher.new(rule, t, schema, []).reads_payloads() == (i != 0 && i != 9)
+        }
     }
 }
 

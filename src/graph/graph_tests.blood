@@ -218,6 +218,106 @@ test "a walk can be limited to some of the nodes" (seed: u64) {
     }
 }
 
+/// More vectors than any group of [[embeddings]] has with 12,000 of them.
+priv const OWN_GROUP: u64 = 720
+
+/// Accepts the nodes that are listed by their bits.
+priv struct Listed { bits: Vec<bool> }
+impl Accept for Listed { fn accepts(a: Listed, id: u32) -> bool { a.bits[id.to_u64()] } }
+
+test "a walk finds the nearest of some nodes even if none of them is near" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let (dim, count) = (32u64, 12_000u64)
+        let floats = embeddings(seed, count + 20, dim)
+        for has_sketches in [true, false] {
+            let b = index_of(floats[0..count * dim], dim, .Dot, has_sketches, BuildOptions {})?
+            let (x, walker, found) = (b.open(), Walker.new(), 0u64)
+            assert x.upper.len() > 0
+            for q in 0u64..20 {
+                let query = floats[(count + q) * dim..(count + 1 + q) * dim]
+                // None of those in the query's own group is wanted.
+                let order = true_best(b, query, count)
+                let listed = Listed { bits: std.Vec.filled<bool>(count, false) }
+                for id in order[OWN_GROUP..] { listed.bits[id.to_u64()] = true }
+                let bytes: Vec<u8> = []
+                blooddb.math.encode(query, .F32, mut bytes)
+                let aim = Aim { sketched: if b.frame is .Some(f) { .Some(f.prepare(query)) } else { .None }, bytes, metric: .Dot, top: 1.0 }
+                let hits = x.find_among<Listed>(mut walker, aim, 10, Effort { walk: 400, reach: 1.2, above: 8, least: 64 }, u64.MAX, listed) ?? []
+                assert hits.all(|h: Hit| listed.bits[h.id.to_u64()])
+                for id in order[OWN_GROUP..OWN_GROUP + 10] { if hits.any(|h: Hit| h.id == id) { found = found + 1 } }
+            }
+            assert found >= 184
+        }
+    }
+}
+
+test "a walk reaches a group that fits though nothing near the query leads there" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let (dim, count, random) = (32u64, 12_000u64, std.rand.seeded(seed))
+        let centres: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..dim] for _ in 0u64..20]
+        let floats: Vec<f32> = []
+        // Node `id` is in group `id % 20`, and the groups are tight and far from each other.
+        for id in 0..count { for x in centres[id % 20] { floats.push(x + random.range_f32(-0.1f32, 0.1f32)) } }
+        let b = index_of(floats, dim, .Euclid, false, BuildOptions {})?
+        let (x, walker, found) = (b.open(), Walker.new(), 0u64)
+        for q in 0u64..20 {
+            let group = (q + 1 + random.below(19)) % 20
+            let listed = Listed { bits: [id % 20 == group for id in 0..count] }
+            let query: Vec<f32> = [x + random.range_f32(-0.1f32, 0.1f32) for x in centres[q]]
+            let bytes: Vec<u8> = []
+            blooddb.math.encode(query, .F32, mut bytes)
+            let aim = Aim { sketched: .None, bytes, metric: .Euclid, top: 0.0 }
+            let hits = x.find_among<Listed>(mut walker, aim, 10, Effort { walk: 400, reach: 1.2, above: 8, least: 64 }, u64.MAX, listed) ?? []
+            let wanted = [id for id in true_best(b, query, count) if id.to_u64() % 20 == group]
+            for id in wanted[0..10] { if hits.any(|h: Hit| h.id == id) { found = found + 1 } }
+        }
+        if found < 190 { dbg(found) }
+        assert found >= 190
+    }
+}
+
+test "a walker is as good as new after every kind of search" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let (dim, random) = (32u64, std.rand.seeded(seed))
+        let floats = embeddings(seed, 3030, dim)
+        let b = index_of(floats[0..3000 * dim], dim, .Dot, true, BuildOptions {})?
+        let (x, used, some) = (b.open(), Walker.new(), [id for id in 0u32..3000 if id % 3 == 0])
+        for q in 0u64..30 {
+            let query = floats[(3000 + q) * dim..(3001 + q) * dim]
+            let .Some(f) = b.frame else { assert false; return }
+            let aim = Aim { sketched: .Some(f.prepare(query)), bytes: [], metric: .Dot, top: 1.0 }
+            let (limit, effort, fresh) = (1 + random.below(50), Effort { walk: 60 + random.below(300), reach: 1.1, above: 8, least: 10 }, Walker.new())
+            match random.below(3) {
+                0 => assert x.find(mut used, aim, limit, effort) == x.find(mut fresh, aim, limit, effort),
+                1 => assert x.find_among<Every>(mut used, aim, limit, effort, 2000, Every { nth: 2 }) == x.find_among<Every>(mut fresh, aim, limit, effort, 2000, Every { nth: 2 }),
+                _ => assert x.find_those(mut used, some, aim, limit, effort) == x.find_those(mut fresh, some, aim, limit, effort),
+            }
+        }
+    }
+}
+
+test "looking at some nodes leaves the best of them, as far as they matter" (seed: u64) {
+    let (walker, random) = (Walker.new(), std.rand.seeded(seed))
+    for _ in 0u64..20 {
+        let all: Vec<f32> = [random.unit_f32() for _ in 0u64..700]
+        let ids: Vec<u32> = [id for id in 0u32..700 if random.below(3) > 0]
+        let (room, after) = (1 + random.below(300), random.below(20))
+        let stop = Stop { after, top: 1.0, reach: 1.2, doubt: Doubt { flat: 0.01 } }
+        walker.scan_those(ids, room, stop, |some: [u32], mut scores: [f32]| -> () { for i in 0..some.len() { scores[i] = all[some[i].to_u64()] } })
+        let order: Vec<u64> = [blooddb.math.pack(id, all[id.to_u64()]) for id in ids]
+        order.sort()
+        order.reverse()
+        let found: Vec<u32> = [walker.hit(i).id for i in 0..walker.found()]
+        assert found == [blooddb.math.packed_id(order[i]) for i in 0..found.len()]
+        assert found.len() == room || order.len() == found.len() || found.len() > after
+        // What is left out because it's too far away is at least 1.2 times as far as the last one that is wanted.
+        if found.len() < std.num.min<u64>(room, order.len()) {
+            let (last, next) = (all[blooddb.math.packed_id(order[after]).to_u64()], all[blooddb.math.packed_id(order[found.len()]).to_u64()])
+            assert 1.0f32 - next > 1.2f32 * (1.0f32 - last)
+        }
+    }
+}
+
 test "the graph is the same however many processors build it" {
     let rows = embeddings(5, 4000, 16)
     provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {

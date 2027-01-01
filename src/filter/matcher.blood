@@ -44,6 +44,23 @@ priv fn Matcher.tally(m: Matcher, checks: [Check], enough: u64, row: u32, at: u6
 @inline
 fn Matcher.is_answered(m: Matcher, slot: u32) -> bool { slot.to_u64() < m.answers.len() && !(m.answers[slot.to_u64()] is .Payload) }
 
+/// Whether payloads have to be read, which takes much longer, because no index answers some check.
+pub fn Matcher.reads_payloads(m: Matcher) -> bool { m.is_open(m.rule) }
+
+priv fn Matcher.is_open(m: Matcher, rule: Rule) -> bool {
+    rule.must.any(|c: Check| -> bool { m.is_open_check(c) }) || rule.must_not.any(|c: Check| -> bool { m.is_open_check(c) })
+        || rule.should.any(|c: Check| -> bool { m.is_open_check(c) }) || rule.few.any(|c: Check| -> bool { m.is_open_check(c) })
+}
+
+priv fn Matcher.is_open_check(m: Matcher, c: Check) -> bool {
+    match c {
+        .Field(f) => !m.is_answered(f.slot),
+        .Nested { slot, .. } => !m.is_answered(slot),
+        .Group(rule) => m.is_open(rule),
+        .Ids(_) | .HasVector(_) | .Slice { .. } | .Never => false,
+    }
+}
+
 priv fn Matcher.holds(m: Matcher, c: Check, row: u32, at: u64) -> bool {
     match c {
         .Field(f) => if m.is_answered(f.slot) { m.answers[f.slot.to_u64()].holds(f.way, m.fields, row) } else { m.field_holds(f, row, at) },

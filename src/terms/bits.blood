@@ -20,11 +20,20 @@ fn Bits.each(b: Bits, f: |u64| -> ()) {
     }
 }
 
+/// Which bits are set, in order. There are at most `most`.
+fn Bits.list(b: Bits, most: u64) -> Vec<u32> {
+    let (out, n) = (std.Vec.filled<u32>(most, 0), 0u64)
+    b.each(|i: u64| -> () { out[n] = i.to_u32(); n = n + 1 })
+    out.truncate(n)
+    out
+}
+
 test "bits are kept one by one" {
     let b = Bits.new(200)
     for i in [0u64, 63, 64, 130, 199] { b.set(i) }
     let seen: Vec<u64> = []
     b.each(|i: u64| -> () { seen.push(i) })
     assert seen == [0u64, 63, 64, 130, 199].to_vec()
+    assert b.list(5) == [0u32, 63, 64, 130, 199].to_vec() && b.list(9) == b.list(5) && Bits.new(0).list(0) == []
     assert b.has(63) && !b.has(62) && b.has(199)
 }

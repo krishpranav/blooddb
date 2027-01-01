@@ -32,20 +32,24 @@ priv fn Pool.empty(mut p: Pool, room: u64) {
 
 @inline
 priv fn hit_of(item: u64) -> Hit {
-    Hit { id: ((item & 0xFFFF_FFFF) >> 1).to_u32(), score: blooddb.math.score_of((item >> 32).to_u32()) }
+    Hit { id: id_in(item), score: blooddb.math.score_of((item >> 32).to_u32()) }
 }
 
-/// Adds a candidate if it is good enough for the pool.
-@inline
+/// Adds a candidate if it is good enough for the pool. Most aren't.
+@inline(always)
 priv fn offer(mut p: Pool, id: u32, score: f32) {
     let item = (blooddb.math.rank_of(score).to_u64() << 32) | (id.to_u64() << 1)
-    if item < p.floor { return }
+    if item >= p.floor { insert(mut p, item) }
+}
+
+priv fn insert(mut p: Pool, item: u64) {
     if p.len == p.room && item <= p.items[p.len - 1] { return }
-    let low = 0u64
-    let high = p.len
-    while low < high {
-        let middle = (low + high) / 2
-        if p.items[middle] > item { low = middle + 1 } else { high = middle }
+    // Nobody can foresee on which side of the middle the place is, so this takes the same steps either way.
+    let (low, left) = (0u64, p.len)
+    while left > 0 {
+        let half = (left + 1) / 2
+        low = low + if p.items[low + half - 1] > item { half } else { 0u64 }
+        left = left - half
     }
     let last = if p.len == p.room { p.len - 1 } else { p.len }
     p.items.copy_within(low + 1, low, last - low)
@@ -54,76 +58,112 @@ priv fn offer(mut p: Pool, id: u32, score: f32) {
     if low < p.next { p.next = low }
 }
 
+@inline
+priv fn id_in(item: u64) -> u32 { ((item & 0xFFFF_FFFF) >> 1).to_u32() }
+
+/// No candidate.
+priv const NOBODY: u64 = 0
+
+/// The best candidate whose neighbours haven't been looked at, or [[NOBODY]].
+@inline
+priv fn Pool.peek(mut p: Pool) -> u64 {
+    while p.next < p.len {
+        if p.items[p.next] & SEEN_BIT == 0 { return p.items[p.next] }
+        p.next = p.next + 1
+    }
+    NOBODY
+}
+
+/// Marks what [[Pool.peek]] has found as done.
+@inline
+priv fn Pool.mark(mut p: Pool) {
+    p.items[p.next] = p.items[p.next] | SEEN_BIT
+    p.next = p.next + 1
+}
+
 /// The best candidate whose neighbours haven't been looked at, which this marks as done.
 @inline
 priv fn Pool.take_next(mut p: Pool) -> Option<u32> {
-    while p.next < p.len {
-        let item = p.items[p.next]
-        p.next = p.next + 1
-        if item & SEEN_BIT == 0 {
-            p.items[p.next - 1] = item | SEEN_BIT
-            return .Some(((item & 0xFFFF_FFFF) >> 1).to_u32())
-        }
-    }
-    .None
+    let item = p.peek()
+    if item == NOBODY { return .None }
+    p.mark()
+    .Some(id_in(item))
 }
 
 /// Working space for walks, reused from one to the next.
 pub struct Walker {
     /// One bit per node: whether this walk has scored it.
     priv visited: Vec<u64>,
-    /// The scored nodes, so that clearing `visited` takes time in proportion to the walk.
-    priv touched: Vec<u32>,
+    /// The nodes that this walk has met, so that clearing `visited` takes time in proportion to the walk.
+    /// There are `met` of them, and the first `scored` of them have been scored.
+    priv nodes: Vec<u32>,
+    priv met: u64,
+    priv scored: u64,
     priv pool: Pool,
     /// The best acceptable candidates of a walk that may not find everything.
     priv kept: Pool,
-    priv batch: Vec<u32>,
     priv scores: Vec<f32>,
 }
 
 pub fn Walker.new() -> Walker {
     Walker {
         visited: [],
-        touched: [],
+        nodes: [],
+        met: 0,
+        scored: 0,
         pool: Pool { items: [], len: 0, room: 0, next: 0, floor: 0 },
         kept: Pool { items: [], len: 0, room: 0, next: 0, floor: 0 },
-        batch: [],
         scores: [],
     }
 }
 
 /// Where a walk of the next lower layer should start after one of layer `l`.
 pub fn Walker.starts(w: Walker, l: Layer) -> Vec<u32> {
-    [l.place_below(w.hit(i).id) for i in 0..w.found()]
+    let out = [l.place_below(w.hit(i).id) for i in 0..w.found()]
+    // Some nodes may be in both lists, but a walk counts them only once.
+    for i in 0..w.kept.len { out.push(l.place_below(id_in(w.kept.items[i]))) }
+    out
 }
 
 /// How many nodes the last walk scored.
-pub fn Walker.scored(w: Walker) -> u64 { w.touched.len() }
+pub fn Walker.scored(w: Walker) -> u64 { w.scored }
 
 priv fn Walker.reset(mut w: Walker, nodes: u64, room: u64, most_at_once: u64) {
     if w.visited.len() * 64 < nodes { w.visited = Vec.filled<u64>(nodes / 64 + 1, 0u64) }
-    else { for id in w.touched { w.visited[id.to_u64() / 64] = 0 } }
-    w.touched.clear()
-    w.batch.clear()
+    else { for i in 0..w.met { w.visited[w.nodes[i].to_u64() / 64] = 0 } }
+    w.met = 0
+    w.scored = 0
     w.pool.empty(room)
     w.kept.empty(0)
     if w.scores.len() < most_at_once { w.scores = Vec.filled<f32>(most_at_once, 0.0f32) }
 }
 
-/// Queues `id` for scoring unless this walk has met it before.
+/// Makes room for so many more nodes.
+@inline
+priv fn Walker.make_room(mut w: Walker, more: u64) {
+    if w.met + more <= w.nodes.len() { return }
+    let larger = Vec.filled<u32>(std.num.max<u64>(w.nodes.len() * 2, w.met + more), 0u32)
+    for i in 0..w.met { larger[i] = w.nodes[i] }
+    w.nodes = larger
+}
+
+/// Queues `id` for scoring unless this walk has met it before. There has to be room for it.
+///
+/// About half of all nodes have been met before, in no pattern that a processor could learn. So every node
+/// is written down, and the next one takes its place if it wasn't a new one.
 @inline
 priv fn Walker.meet(mut w: Walker, id: u32) {
-    let word = id.to_u64() / 64
-    let bit = 1u64 << (id.to_u64() % 64)
-    if w.visited[word] & bit != 0 { return }
-    w.visited[word] = w.visited[word] | bit
-    w.touched.push(id)
-    w.batch.push(id)
+    let (word, place) = (id.to_u64() / 64, id.to_u64() % 64)
+    let seen = w.visited[word]
+    w.nodes[w.met] = id
+    w.met = w.met + ((seen >> place) & 1 ^ 1)
+    w.visited[word] = seen | 1u64 << place
 }
 
 /// Queues the neighbours of node `id`.
 @inline
 priv fn Walker.meet_neighbours(mut w: Walker, l: Layer, id: u32) {
+    w.make_room(l.degree)
     let all = l.slots(id)
     let at = 0u64
     while at < all.len() {
@@ -132,6 +172,12 @@ priv fn Walker.meet_neighbours(mut w: Walker, l: Layer, id: u32) {
         w.meet(n)
         at = at + 4
     }
+}
+
+/// Queues the nodes that a walk starts from.
+priv fn Walker.meet_all(mut w: Walker, from: [u32]) {
+    w.make_room(from.len())
+    for id in from { w.meet(id) }
 }
 
 /// How far off a guide's scores usually are. For a vector whose true score is `gap` below the best
@@ -157,11 +203,11 @@ priv const ALL: Stop = Stop { after: 0, top: 0.0, reach: 0.0 }
 /// Scores the queued nodes and adds them to the pool, then takes the next node to look at.
 @inline
 priv fn Walker.step(mut w: Walker, stop: Stop, score: |[u32], mut [f32]| -> ()) -> Option<u32> {
-    let count = w.batch.len()
+    let (first, count) = (w.scored, w.met - w.scored)
     if count > 0 {
-        score(w.batch, mut w.scores[0..count])
-        for i in 0..count { offer(mut w.pool, w.batch[i], w.scores[i]) }
-        w.batch.clear()
+        score(w.nodes[first..w.met], mut w.scores[0..count])
+        for i in 0..count { offer(mut w.pool, w.nodes[first + i], w.scores[i]) }
+        w.scored = w.met
     }
     if stop.reach > 0.0f32 { drop_far(mut w.pool, stop) }
     w.pool.take_next()
@@ -170,30 +216,43 @@ priv fn Walker.step(mut w: Walker, stop: Stop, score: |[u32], mut [f32]| -> ()) 
 /// Forgets the candidates that are too far away to be worth looking at.
 @inline
 priv fn drop_far(mut p: Pool, stop: Stop) {
-    if p.len > stop.after { leave_far(mut p, p.items[stop.after], stop) }
+    if p.len > stop.after { leave_far(mut p, far_from(p.items[stop.after], stop), stop.least) }
 }
 
 /// Scores the nodes before `count`, and leaves the best `room` of them in the walker, best first.
 /// Nothing leads from one to another, so that's not a walk.
 pub fn Walker.scan(mut w: Walker, count: u64, room: u64, score: |[u32], mut [f32]| -> ()) requires room > 0 {
     w.reset(0, room, SCANNED_AT_ONCE)
+    w.make_room(SCANNED_AT_ONCE)
     let at = 0u64
     while at < count {
         let to = std.num.min<u64>(at + SCANNED_AT_ONCE, count)
-        w.batch.clear()
-        for id in at..to { w.batch.push(id.to_u32()) }
-        score(w.batch, mut w.scores[0..to - at])
-        for i in 0..to - at { offer(mut w.pool, w.batch[i], w.scores[i]) }
+        for id in at..to { w.nodes[id - at] = id.to_u32() }
+        score(w.nodes[0..to - at], mut w.scores[0..to - at])
+        for i in 0..to - at { offer(mut w.pool, w.nodes[i], w.scores[i]) }
         at = to
     }
-    w.batch.clear()
+}
+
+/// Scores all of `ids`, and leaves the best `room` of them in the walker, best first, without those that
+/// are too far away to matter.
+pub fn Walker.scan_those(mut w: Walker, ids: [u32], room: u64, stop: Stop, score: |[u32], mut [f32]| -> ()) requires room > 0 {
+    w.reset(0, room, SCANNED_AT_ONCE)
+    let at = 0u64
+    while at < ids.len() {
+        let to = std.num.min<u64>(at + SCANNED_AT_ONCE, ids.len())
+        score(ids[at..to], mut w.scores[0..to - at])
+        for i in at..to { offer(mut w.pool, ids[i], w.scores[i - at]) }
+        drop_far(mut w.pool, stop)
+        at = to
+    }
 }
 
 /// Walks layer `l` from the nodes `from` and leaves the best `effort` nodes in the walker, best
 /// first. `score` writes the score of each node to the same place in its second argument.
 pub fn Walker.walk(mut w: Walker, l: Layer, from: [u32], effort: u64, stop: Stop, score: |[u32], mut [f32]| -> ()) requires effort > 0 {
     w.reset(l.len(), effort, std.num.max<u64>(l.degree, from.len()))
-    for id in from { w.meet(id) }
+    w.meet_all(from)
     while w.step(stop, score) is .Some(id) {
         // The node after this one is probably the next to be looked at. Asking for its links now
         // means they have arrived by then.
@@ -208,6 +267,32 @@ pub fn Walker.walk(mut w: Walker, l: Layer, from: [u32], effort: u64, stop: Stop
 /// Which nodes a walk may find.
 pub trait Accept { fn accepts(a: Self, id: u32) -> bool }
 
+/// [[Walker.scan]] that also keeps the best `keep` nodes that `accept` accepts.
+pub fn Walker.scan_among<A: Accept>(mut w: Walker, count: u64, room: u64, keep: u64, accept: A, score: |[u32], mut [f32]| -> ()) requires room > 0 && keep > 0 {
+    w.reset(0, room, SCANNED_AT_ONCE)
+    w.kept.empty(keep)
+    w.make_room(SCANNED_AT_ONCE)
+    let at = 0u64
+    while at < count {
+        let to = std.num.min<u64>(at + SCANNED_AT_ONCE, count)
+        for id in at..to { w.nodes[id - at] = id.to_u32() }
+        w.take<A>(0, to - at, accept, score)
+        at = to
+    }
+}
+
+/// Scores `count` of the nodes from number `first` on, and adds them to the lists that they are good enough for.
+@inline
+priv fn Walker.take<A: Accept>(mut w: Walker, first: u64, count: u64, accept: A, score: |[u32], mut [f32]| -> ()) {
+    if count == 0 { return }
+    score(w.nodes[first..first + count], mut w.scores[0..count])
+    for i in 0..count {
+        let (id, score) = (w.nodes[first + i], w.scores[i])
+        offer(mut w.pool, id, score)
+        if would_take(w.kept, score) && accept.accepts(id) { offer(mut w.kept, id, score) }
+    }
+}
+
 /// How far a walk that may not find everything goes.
 @derive(Copy)
 pub struct Among {
@@ -221,24 +306,30 @@ pub struct Among {
 
 /// [[Walker.walk]] that keeps only the nodes `accept` accepts, though it still walks over the others.
 /// False if it gave up.
+///
+/// The best acceptable nodes lead the walk as well. Otherwise it would end among the nodes that are nearest
+/// to the query if none of them is acceptable, and never come to the place where those are that are.
 pub fn Walker.walk_among<A: Accept>(mut w: Walker, l: Layer, from: [u32], effort: Among, stop: Stop, accept: A, score: |[u32], mut [f32]| -> ()) -> bool
     requires effort.walk > 0 && effort.keep > 0 {
     w.reset(l.len(), effort.walk, std.num.max<u64>(l.degree, from.len()))
     w.kept.empty(effort.keep)
-    for id in from { w.meet(id) }
+    w.meet_all(from)
     loop {
-        let count = w.batch.len()
-        if count > 0 {
-            score(w.batch, mut w.scores[0..count])
-            for i in 0..count {
-                offer(mut w.pool, w.batch[i], w.scores[i])
-                if would_take(w.kept, w.scores[i]) && accept.accepts(w.batch[i]) { offer(mut w.kept, w.batch[i], w.scores[i]) }
-            }
-            w.batch.clear()
+        w.take<A>(w.scored, w.met - w.scored, accept, score)
+        w.scored = w.met
+        if w.scored > effort.most { return false }
+        if stop.reach > 0.0f32 && w.kept.len > stop.after {
+            let far = far_from(w.kept.items[stop.after], stop)
+            leave_far(mut w.pool, far, stop.least)
+            leave_far(mut w.kept, far, 0)
         }
-        if w.touched.len() > effort.most { return false }
-        if stop.reach > 0.0f32 && w.kept.len > stop.after { leave_far(mut w.pool, w.kept.items[stop.after], stop) }
-        let .Some(id) = w.pool.take_next() else { return w.kept.len > stop.after }
+        // A node that is in both lists is the next one in both.
+        let (any, fitting) = (w.pool.peek(), w.kept.peek())
+        let item = std.num.max<u64>(any, fitting)
+        if item == NOBODY { return w.kept.len > stop.after }
+        if any == item { w.pool.mark() }
+        if fitting == item { w.kept.mark() }
+        let id = id_in(item)
         if w.pool.next < w.pool.len {
             let after = (w.pool.items[w.pool.next] & 0xFFFF_FFFF) >> 1
             let _ = l.links[after * l.degree * 4].black_box()
@@ -251,15 +342,20 @@ pub fn Walker.walk_among<A: Accept>(mut w: Walker, l: Layer, from: [u32], effort
 @inline
 priv fn would_take(p: Pool, score: f32) -> bool { p.len < p.room || blooddb.math.rank_of(score).to_u64() << 32 >= p.items[p.len - 1] & 0xFFFF_FFFF_0000_0000 }
 
-/// Forgets the candidates that are too far away if `item` is the last one that's wanted.
+/// Candidates below this are too far away to matter if `item` is the last one that's wanted.
 @inline
-priv fn leave_far(mut p: Pool, item: u64, stop: Stop) {
-    if p.len < stop.least { return }
+priv fn far_from(item: u64, stop: Stop) -> u64 {
     let score = blooddb.math.score_of((item >> 32).to_u32())
     // What it could be in truth, if the guide is off.
     let gap = std.f32.max(stop.top - score, 0.0f32) + 2.0f32 * stop.doubt.shared
-    let far = blooddb.math.rank_of(score - gap * (stop.reach - 1.0f32) - stop.doubt.at(gap)).to_u64() << 32
-    p.floor = if stop.least > 0 { std.num.min<u64>(far, p.items[stop.least - 1]) } else { far }
+    blooddb.math.rank_of(score - gap * (stop.reach - 1.0f32) - stop.doubt.at(gap)).to_u64() << 32
+}
+
+/// Forgets the candidates below `far`, but none of the best `least`.
+@inline
+priv fn leave_far(mut p: Pool, far: u64, least: u64) {
+    if p.len < least { return }
+    p.floor = if least > 0 { std.num.min<u64>(far, p.items[least - 1]) } else { far }
     while p.len > 0 && p.items[p.len - 1] < p.floor { p.len = p.len - 1 }
     if p.next > p.len { p.next = p.len }
 }

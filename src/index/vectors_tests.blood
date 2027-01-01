@@ -47,16 +47,16 @@ priv fn shared(a: [u32], b: Vec<u32>) -> u64 { let n = 0u64; for x in a { if b.c
 priv struct Third { }
 impl blooddb.graph.Accept for Third { fn accepts(_a: Third, id: u32) -> bool { id % 3 == 0 } }
 
-/// Links vectors and returns which share of the true best ten is found, in percent: among all, and
-/// among a third of them.
-priv fn recall(seed: u64, dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number) -> (u64, u64) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+/// Links vectors and returns which share of the true best ten is found, in percent: among all, among a
+/// third of them along the links, and among those by looking at each.
+priv fn recall(seed: u64, dim: u64, metric: blooddb.math.Metric, number: blooddb.math.Number) -> (u64, u64, u64) needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
     let all = embeddings(seed, 3040, dim, if number == .U8 { 255.0 } else { 1.0 })
     let spec = spec_of(dim, metric, number)
     let s = segment_of(all[0..3000], spec, metric, number)?
-    let .Some(v) = s.table(1).vectors(spec) else { return (0, 0) }
-    let parts = link(v.rows, v.metric, Care { links: 16, effort: 100 }, "/graph", blooddb.graph.Stopper.new())? ?? { return (0, 0) }
+    let .Some(v) = s.table(1).vectors(spec) else { return (0, 0, 0) }
+    let parts = link(v.rows, v.metric, Care { links: 16, effort: 100 }, "/graph", blooddb.graph.Stopper.new())? ?? { return (0, 0, 0) }
     let x = VectorIndex.new(parts, 0, 5, metric)?
-    let (found, found_among) = (0u64, 0u64)
+    let (found, found_among, found_by_each) = (0u64, 0u64, 0u64)
     let slots: Vec<u32> = [i for i in 0u32..v.rows.len().to_u32()]
     let thirds: Vec<u32> = [i for i in slots if i % 3 == 0]
     for q in all[3000..3040] {
@@ -65,9 +65,14 @@ priv fn recall(seed: u64, dim: u64, metric: blooddb.math.Metric, number: blooddb
         let some = if x.near_among<Third>(v.rows, query, 10, 256, 3000, Third { }) is .Some(n) { best_found(n) } else { thirds.clone() }
         for id in some { assert id % 3 == 0 }
         found_among = found_among + shared(best_ten(v, query, thirds), some)
+        // There are only sketches where they say something, and are smaller than the vectors.
+        let hits = x.near_those(v.rows, query, thirds, 10, 128)
+        assert (hits is .None) == (metric == .Manhattan || v.rows.stride() <= 128)
+        for h in hits ?? [] { assert h.id % 3 == 0 && h.score == blooddb.math.score(v.metric, v.rows.number, query, v.rows.row(h.id)) }
+        found_by_each = found_by_each + if hits is .Some(n) { shared(best_ten(v, query, thirds), best_found(n)) } else { 10 }
     }
     x.close()
-    (found / 4, found_among / 4)
+    (found / 4, found_among / 4, found_by_each / 4)
 }
 
 test "near vectors are found with every metric and every kind of numbers" (seed: u64) {
@@ -76,9 +81,10 @@ test "near vectors are found with every metric and every kind of numbers" (seed:
         for metric in [blooddb.math.Metric.Dot, .Euclid, .Manhattan, .Cosine] {
             for number in [blooddb.math.Number.F32, .F16, .U8] {
                 for dim in [20u64, 150] {
-                    let (all, among) = recall(seed, dim, metric, number)?
+                    let (all, among, by_each) = recall(seed, dim, metric, number)?
                     assert all >= 95
                     assert among >= 95
+                    assert by_each >= 99
                 }
             }
         }

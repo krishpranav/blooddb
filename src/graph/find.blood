@@ -65,6 +65,33 @@ priv fn Index.descend(x: Index, mut walker: Walker, aim: Aim, above: u64) -> Vec
     from
 }
 
+/// Which nodes of an upper layer stand for those of the bottom layer that `accept` accepts.
+priv struct Above<A> { accept: view A, x: view Index, level: u64 }
+impl<A: Accept> Accept for Above<A> {
+    fn accepts(a: Above<A>, id: u32) -> bool {
+        let place = id
+        for i in a.level..a.x.upper.len() { place = a.x.upper[i].0.place_below(place) }
+        a.accept.accepts(place)
+    }
+}
+
+/// [[Index.descend]] that leads to the nearest nodes as well as to the nearest of those that `accept` accepts.
+priv fn Index.descend_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, above: u64, accept: A) -> Vec<u32> {
+    let from: Vec<u32> = if x.upper.len() == 0 { [id.to_u32() for id in 0..x.bottom.len()] } else { [] }
+    for level in 0..x.upper.len() {
+        let (layer, guide) = (x.upper[level].0, x.upper[level].1)
+        let fits = Above<A> { accept, x, level }
+        if from.len() == 0 {
+            walker.scan_among<Above<A>>(layer.len(), above, above, fits, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+        } else {
+            let most = Among { walk: above, keep: above, most: u64.MAX }
+            let _ = walker.walk_among<Above<A>>(layer, from, most, ALL, fits, |ids: [u32], mut scores: [f32]| -> () { score_by(guide, aim, ids, mut scores) })
+        }
+        from = walker.starts(layer)
+    }
+    from
+}
+
 /// The nodes nearest to a query by the guide, best first. `limit` of them are wanted in the end.
 pub fn Index.find(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort) -> Vec<Hit> {
     if x.bottom.len() == 0 || limit == 0 { return [] }
@@ -89,11 +116,23 @@ pub fn Index.find_from(x: Index, mut walker: Walker, guide: Guide, from: [u32], 
     [walker.hit(i) for i in 0..walker.found()]
 }
 
+/// The best of the nodes `ids` by the sketches, best first, all of which are scored. Without any sketches
+/// there are none.
+pub fn Index.find_those(x: Index, mut walker: Walker, ids: [u32], aim: Aim, limit: u64, effort: Effort) -> Vec<Hit> requires limit > 0 {
+    let room = std.num.max<u64>(effort.walk, limit)
+    let stop = aim.stop(limit, Effort { reach: 1.0, least: 0, ..effort }, room)
+    if x.guide is .Sketched(s) && aim.sketched is .Some(q) {
+        walker.scan_those(ids, room, stop, |some: [u32], mut scores: [f32]| -> () { s.estimate_each(q, some, mut scores) })
+        return [walker.hit(i) for i in 0..walker.found()]
+    }
+    []
+}
+
 /// [[Index.find]] among the nodes `accept` accepts. None if that takes scoring more than `most` nodes:
 /// then it is quicker to look at every acceptable node.
 pub fn Index.find_among<A: Accept>(x: Index, mut walker: Walker, aim: Aim, limit: u64, effort: Effort, most: u64, accept: A) -> Option<Vec<Hit>> {
     if x.bottom.len() == 0 || limit == 0 { return .Some([]) }
-    let from = x.descend(mut walker, aim, effort.above)
+    let from = x.descend_among<A>(mut walker, aim, effort.above, accept)
     x.find_among_from<A>(mut walker, x.guide, from, aim, limit, effort, most, accept)
 }
 

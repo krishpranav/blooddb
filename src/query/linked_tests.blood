@@ -1,0 +1,108 @@
+/// Searches along links have to find what comparing everything finds, whatever a filter lets through.
+namespace blooddb.query
+
+/// A kind of collection. With 8 numbers, vectors have no sketches.
+@derive(Show)
+priv struct Sort { distance: str, size: u64, is_uneven: bool }
+
+priv const MADE: u64 = 3000
+priv const GROUPS: u64 = 12
+
+priv fn sorts() -> Vec<Sort> {
+    [
+        Sort { distance: "Cosine", size: 40, is_uneven: false }, Sort { distance: "Dot", size: 40, is_uneven: true },
+        Sort { distance: "Manhattan", size: 40, is_uneven: false }, Sort { distance: "Euclid", size: 8, is_uneven: false },
+    ]
+}
+
+/// A vector of one of the groups, whose centres are `centres`.
+priv fn member_of(mut random: std.rand.Rng, centres: [Vec<f32>], group: u64, sort: Sort) -> str {
+    let length = if sort.is_uneven { 0.2f32 + 2.0f32 * random.unit_f32() } else { 1.0f32 }
+    let numbers = std.text.join(["${(x + random.range_f32(-0.6f32, 0.6f32)) * length}" for x in centres[group]], ",")
+    "[$numbers]"
+}
+
+/// Some points. Every seventh has no vector.
+priv fn points_of(mut random: std.rand.Rng, centres: [Vec<f32>], sort: Sort, from: u64, to: u64) -> str {
+    std.text.join([{
+        let group = random.below(GROUPS)
+        let vector = if id % 7 == 6 { "{}" } else { member_of(mut random, centres, group, sort) }
+        "{\"id\":$id,\"vector\":$vector,\"payload\":{\"group\":\"g$group\",\"n\":${random.below(1000)},\"open\":${random.below(1000)},\"half\":${id % 2 == 0}}}"
+    } for id in from..to], ",")
+}
+
+/// A filter that lets from almost none to almost all of the points through. No index knows the field "open".
+priv fn share_of_points(mut random: std.rand.Rng) -> str {
+    let (below, group) = ([3u64, 30, 300, 700, 950][random.below(5)], random.below(GROUPS))
+    let range = "{\"key\":\"${if random.below(3) == 0 { "open" } else { "n" }}\",\"range\":{\"lt\":$below}}"
+    match random.below(7) {
+        0 => "{}",
+        1 | 2 => "{\"must\":[$range]}",
+        3 => "{\"must\":[$range,{\"key\":\"half\",\"match\":{\"value\":true}}]}",
+        4 => "{\"must\":[{\"key\":\"group\",\"match\":{\"value\":\"g$group\"}}]}",
+        5 => "{\"must_not\":[{\"key\":\"group\",\"match\":{\"value\":\"g$group\"}},$range]}",
+        _ => "{\"should\":[{\"key\":\"group\",\"match\":{\"value\":\"g$group\"}},$range]}",
+    }
+}
+
+/// The ids and scores of an answer.
+priv fn scored_in(reply: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in std.text.split(reply, "\"id\":")[1..] {
+        let score = std.text.split(std.text.split(part, "\"score\":")[1], ",")[0]
+        out.push((std.text.split(part, ",")[0].clone(), score.replace("}", "").replace("]", "")))
+    }
+    out
+}
+
+/// How many parts have links.
+priv fn linked_parts(s: blooddb.store.State) -> u64 {
+    let n = 0u64
+    s.read([i for i in 0..s.slots.len()], |o: blooddb.shard.Opened| -> () { for p in o.parts { if p.piece.indexes.len() > 0 { n = n + 1 } } })
+    n
+}
+
+@timeout(ms: 180000)
+test "searches along links find the nearest points that pass a filter" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let (random, sort) = (std.rand.seeded(seed), sorts()[seed % 4].clone())
+        let store = blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?
+        defer store.close()
+        let uuid = blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail blooddb.store.bad_input("uuid") }
+        let config = "\"optimizers_config\":{\"indexing_threshold\":1,\"default_segment_number\":1},\"hnsw_config\":{\"full_scan_threshold\":10}"
+        store.create("p", body<blooddb.api.CreateCollection>("{\"vectors\":{\"size\":${sort.size},\"distance\":\"${sort.distance}\"},$config}")?, uuid, blooddb.api.Moment { micros: 0 })?
+        for (path, schema) in [("group", "\"keyword\""), ("n", "\"integer\""), ("half", "\"bool\"")] {
+            let wanted = body<blooddb.api.PayloadFieldSchema>(schema)?
+            let made = store.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>("p", |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+                try c.create_index(blooddb.api.Path.parse(path) ?? blooddb.api.Path.key("?"), .Some(wanted.clone()))
+            })?
+            if made is .Err(f) { fail f.clone() }
+        }
+        let centres: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..sort.size] for _ in 0..GROUPS]
+        change(store, body<blooddb.api.UpdateOperations>("{\"operations\":[{\"upsert\":{\"points\":[${points_of(mut random, centres, sort, 0, MADE)}]}}]}")?)?
+        store.save_all()
+        // The work in the background waits until nothing has changed for a while.
+        for second in [1u64, 20, 40, 60] { while store.improve(second * 1_000_000_000, u64.MAX) { } }
+        assert with_state<u64>(store, linked_parts)? > 0
+        // Some points are gone, but the links still lead over them.
+        let gone = std.text.join(["${random.below(MADE)}" for _ in 0u64..300], ",")
+        change(store, body<blooddb.api.UpdateOperations>("{\"operations\":[{\"delete\":{\"points\":[$gone]}}]}")?)?
+        let (wanted, found) = (0u64, 0u64)
+        for _ in 0u64..50 {
+            let (filter, limit, group) = (share_of_points(mut random), [1u64, 10, 40][random.below(3)], random.below(GROUPS))
+            let start = "{\"query\":${member_of(mut random, centres, group, sort)},\"filter\":$filter"
+            let all = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$MADE,\"params\":{\"exact\":true}}" }) })?)
+            let some = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$limit}" }) })?)
+            let most = std.num.min<u64>(limit, all.len())
+            assert some.len() == most
+            // Whatever is found passes the filter and has its true score.
+            for hit in some { if !all.contains(hit) { dbg("$sort $filter ${hit.0} ${hit.1}"); assert false } }
+            wanted = wanted + most
+            for hit in all[0..most] { if some.contains(hit) { found = found + 1 } }
+        }
+        if found * 100 < wanted * 99 { dbg("${sort.distance} $found of $wanted") }
+        assert wanted > 200 && found * 100 >= wanted * 99
+    }
+}
