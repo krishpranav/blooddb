@@ -129,6 +129,7 @@ pub fn VectorIndex.new(move parts: blooddb.disk.Parts, of: u32, file: u64, metri
         if parts.get(blooddb.disk.Key { kind: SKETCHES }).len() != count * f.stride() { fail blooddb.disk.Damaged { why: "the graph has too few sketches" } }
         frame = .Some(f)
     }
+    if blooddb.graph.open(parts, 0, .Exact(blooddb.math.Rows { bytes: [], dim: 0, number: .F32 })) is .None { fail blooddb.disk.Damaged { why: "the graph has no links" } }
     VectorIndex { of, file, care, count, metric, longest, is_uneven, parts, frame, error, walkers: std.sync.Mutex.new<Vec<blooddb.graph.Walker>>([]) }
 }
 

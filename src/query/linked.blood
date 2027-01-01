@@ -49,7 +49,7 @@ priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.V
     let probe = r.probes[0].values
     let most = std.num.max<u64>(count / MOST_PART, MOST_LEAST)
     let hits = if !rule.is_all() {
-        let m = blooddb.filter.Matcher.new(rule, t, s.o.schema)
+        let m = blooddb.filter.Matcher.new(rule, t, s.o.schema, s.o.parts[i].piece.fields)
         x.near_among<Fitting>(v.rows, probe, limit, how.ef, most, Fitting { t, v, m })?
     } else if t.is_whole() { x.near(v.rows, probe, limit, how.ef) } else { x.near_among<Visible>(v.rows, probe, limit, how.ef, most, Visible { t, v })? }
     let (best, flip) = (Best.new(limit), r.flip())

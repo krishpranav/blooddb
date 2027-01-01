@@ -16,23 +16,12 @@ pub struct Words {
 pub const USUAL_WORDS_K: f32 = 1.2
 pub const USUAL_WORDS_B: f32 = 0.75
 
-/// A text that has at least one of the words.
-priv struct Holder {
-    row: u32,
-    len: u32,
-    /// How often it has each word.
+/// The texts of a part that have at least one of the words, in the order of their rows.
+priv struct Holders {
+    rows: Vec<u32>,
+    lens: Vec<u32>,
+    /// How often each text has each of the words, those of the first text first.
     counts: Vec<u32>,
-}
-
-/// What the texts of a shard are like, or those that a filter lets through.
-priv struct Statistics { texts: u64, tokens: u64, holders: Vec<u64> }
-
-/// The length that Qdrant keeps for a text: the 13 highest bits of it, and at most 15 more.
-priv fn kept_length(len: u32) -> u32 {
-    if len < 4096 { return len }
-    if len >= 134_217_728 { return 134_201_344 }
-    let extra = 19 - len.leading_zeros()
-    (len >> extra) << extra
 }
 
 /// Goes through the texts of a payload. A field with entries has a text in each object of its list,
@@ -45,8 +34,8 @@ priv fn each_text(src: [u8], field: blooddb.field.FieldSpec, f: |blooddb.payload
 
 /// The texts of a part that have any of the words. Adds all texts whose rows are in `corpus` to the
 /// statistics.
-priv fn holders_of(t: blooddb.segment.Table, field: blooddb.field.FieldSpec, words: [str], corpus: [u32], mut all: Statistics) -> Vec<Holder> {
-    let out: Vec<Holder> = []
+priv fn holders_of(t: blooddb.segment.Table, field: blooddb.field.FieldSpec, words: [str], corpus: [u32], mut all: Statistics) -> Holders {
+    let out = Holders { rows: [], lens: [], counts: [] }
     let splitter = match field.kind { .Text { splitter, .. } => splitter.clone(), _ => blooddb.text.Tokenizer.plain() }
     let route = blooddb.payload.Route.of(field.inner_path())
     let at = 0u64
@@ -70,25 +59,37 @@ priv fn holders_of(t: blooddb.segment.Table, field: blooddb.field.FieldSpec, wor
             if len == 0 { return }
             if counts_here {
                 all.texts = all.texts + 1
-                all.tokens = all.tokens + kept_length(len).to_u64()
+                all.tokens = all.tokens + blooddb.text.kept_length(len).to_u64()
                 for k in 0..words.len() { if counts[k] > 0 { all.holders[k] = all.holders[k] + 1 } }
             }
-            if counts.any(|c: u32| -> bool { c > 0 }) { out.push(Holder { row, len: kept_length(len), counts: counts.clone() }) }
+            if counts.any(|c: u32| -> bool { c > 0 }) { out.add(row, len, counts) }
         })
     }
     out
 }
 
-/// The score of a text. `order` tells in which order the words are added up.
-priv fn Words.score(w: Words, h: Holder, rarities: [f32], order: [u64], usual_len: Option<f32>) -> f32 {
-    let norm = w.k
-    if usual_len is .Some(usual) && w.b > 0.0 { norm = w.k * (1.0f32 - w.b + w.b * h.len.to_f32() / usual) }
-    let score = 0.0f32
-    for i in order {
-        let count = h.counts[i].to_f32()
-        if count > 0.0 { score = score + rarities[i] * count * (w.k + 1.0f32) / (count + norm) }
+priv fn Holders.add(mut h: Holders, row: u32, len: u32, counts: [u32]) {
+    h.rows.push(row)
+    h.lens.push(blooddb.text.kept_length(len))
+    for c in counts { h.counts.push(c) }
+}
+
+/// Ranks those of the texts that are in `rows`.
+priv fn Holders.rank(h: Holders, w: Weights, words: u64, rows: [u32], mut best: BestTexts) {
+    let at = 0u64
+    for i in 0..h.rows.len() {
+        while at < rows.len() && rows[at] < h.rows[i] { at = at + 1 }
+        if at == rows.len() { return }
+        if rows[at] == h.rows[i] { best.see(h.rows[i], w.score(h.lens[i], h.counts.view_of()[i * words..(i + 1) * words])) }
     }
-    score
+}
+
+/// What the words of a query count for. No word counts against a text.
+priv fn Words.weights(w: Words, all: Statistics) -> Weights {
+    let rarities = [std.f32.max(rarity(all.texts, n), 0.0) for n in all.holders]
+    let order = [k for k in 0..rarities.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { compare_floats(rarities[a].to_f64(), rarities[b].to_f64()).then(a.cmp(b)) })
+    Weights { k: w.k, b: w.b, rarities, order, usual_len: if all.texts > 0 { .Some(all.tokens.to_f32() / all.texts.to_f32()) } else { .None } }
 }
 
 /// The best points of the shard for some words, sorted. How rare a word is, is counted in the whole
@@ -102,42 +103,33 @@ pub fn OneShard.by_words(s: OneShard, w: Words, corpus: Option<blooddb.api.Filte
     if words.len() == 0 || limit == 0 { return out }
     let counted = passing(corpus, s.o.schema)
     let all = Statistics { texts: 0, tokens: 0, holders: std.Vec.filled<u64>(words.len(), 0) }
-    let found = [holders_of(s.o.parts[i].table, field, words, counted.rows(s.o, i), mut all) for i in s.from..s.to]
-    let rarities = [std.f32.max(rarity(all.texts, n), 0.0) for n in all.holders]
-    let order = [k for k in 0..words.len()]
-    order.sort_by(|a: u64, b: u64| -> std.Ordering { compare_floats(rarities[a].to_f64(), rarities[b].to_f64()).then(a.cmp(b)) })
-    let usual_len: Option<f32> = if all.texts > 0 { .Some(all.tokens.to_f32() / all.texts.to_f32()) } else { .None }
+    let found: Vec<(Vec<Option<u32>>, Holders)> = []
     for i in s.from..s.to {
-        let t = s.o.parts[i].table
-        let rows = scope.rows(s.o, i)
-        let at = 0u64
-        for h in found[i - s.from] {
-            while at < rows.len() && rows[at] < h.row { at = at + 1 }
-            if at == rows.len() { break }
-            if rows[at] != h.row { continue }
-            let score = w.score(h, rarities, order, usual_len)
-            // The best of a point's texts counts.
-            if out.len() > 0 && out[out.len() - 1].spot == (blooddb.shard.Spot { part: i.to_u32(), row: h.row }) {
-                out[out.len() - 1].score = std.f32.max(out[out.len() - 1].score, score)
-                continue
-            }
-            out.push(Hit { spot: blooddb.shard.Spot { part: i.to_u32(), row: h.row }, id: t.id(h.row), version: t.version(h.row), score })
-        }
+        let p = s.o.parts[i]
+        found.push(if p.piece.field_at(field.mark) is .Some(at) {
+            let x: view blooddb.terms.FieldIndex = p.piece.fields[at]
+            let terms: Vec<Option<u32>> = [x.find(std.bytes.of_str(word)) for word in words]
+            all.add(p.table, x, terms, if counted.is_all() { .None } else { .Some(counted.rows(s.o, i)) })
+            (terms, Holders { rows: [], lens: [], counts: [] })
+        } else { ([], holders_of(p.table, field, words, counted.rows(s.o, i), mut all)) })
+    }
+    let (weights, least) = (w.weights(all), std.f32.NEG_INFINITY)
+    for i in s.from..s.to {
+        let p = s.o.parts[i]
+        let best = BestTexts { best: Best.above(limit, least) }
+        if p.piece.field_at(field.mark) is .Some(at) {
+            TextSearch { t: p.table, x: p.piece.fields[at], w: weights }.find(s.o, i, found[i - s.from].0, scope, mut best)
+        } else { found[i - s.from].1.rank(weights, words.len(), scope.rows(s.o, i), mut best) }
+        let (rows, needed) = best.finish()
+        least = needed
+        for (row, score) in rows { out.push(Hit { spot: blooddb.shard.Spot { part: i.to_u32(), row }, id: p.table.id(row), version: p.table.version(row), score }) }
     }
     best_hits(move out, .Highest, limit, threshold)
 }
 
-test "long texts keep only the highest bits of their length" {
-    for pair in [(0u32, 0u32), (4095, 4095), (4096, 4096), (8191, 8191), (8193, 8192), (8194, 8194), (100_001, 100_000), (134_217_727, 134_201_344), (4_000_000_000, 134_201_344)] {
-        let (len, kept) = pair
-        assert kept_length(len) == kept
-    }
-}
-
 /// What a text of `len` words gets that has the word `n` times, if texts usually have 10 words.
 priv fn score_of(n: u32, len: u32) -> f32 {
-    let w = Words { field: blooddb.api.Path.key("t"), text: "", k: USUAL_WORDS_K, b: USUAL_WORDS_B }
-    w.score(Holder { row: 0, len, counts: [n, 0] }, [1.0, 9.0], [0, 1], .Some(10.0))
+    Weights { k: USUAL_WORDS_K, b: USUAL_WORDS_B, rarities: [1.0, 9.0], order: [0, 1], usual_len: .Some(10.0) }.score(len, [n, 0])
 }
 
 test "a word counts less the more often it comes, and in long texts" {

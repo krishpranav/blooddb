@@ -13,11 +13,15 @@ pub struct Piece {
     pub is_saved: bool,
     /// The links between its vectors, for each vector name that has some.
     pub indexes: Vec<blooddb.index.VectorIndex>,
+    /// What its rows have in those payload fields that have an index.
+    pub fields: Vec<blooddb.terms.FieldIndex>,
+    /// The marks of fields that have too many values for an index.
+    pub unfit: Vec<u64>,
 }
 
-/// A piece without links.
+/// A piece without any index.
 fn Piece.plain(number: u64, move segment: blooddb.segment.Segment, is_saved: bool) -> Piece {
-    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>() }
+    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>(), fields: [], unfit: [] }
 }
 
 pub fn Piece.close(move p: Piece) { let Piece { indexes, .. } = move p; drop_indexes(move indexes) }
@@ -29,6 +33,12 @@ fn drop_piece(move p: std.sync.Shared<Piece>) { p.release_with({ move x => x.clo
 /// Where the links of the vectors with the number `of` are among the piece's indexes.
 pub fn Piece.index_of(p: Piece, of: u32) -> Option<u64> {
     for i in 0..p.indexes.len() { if p.indexes[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// Where the index of the field with this mark is among the piece's `fields`.
+pub fn Piece.field_at(p: Piece, mark: u64) -> Option<u64> {
+    for i in 0..p.fields.len() { if p.fields[i].of == mark { return .Some(i) } }
     .None
 }
 
@@ -112,17 +122,22 @@ pub fn Opened.matching(o: Opened, filter: blooddb.api.Filter) -> Vec<Spot> {
     let rule = blooddb.filter.Rule.of(filter, o.schema)
     let out: Vec<Spot> = []
     for i in 0..o.parts.len() {
-        let matcher = blooddb.filter.Matcher.new(rule, o.parts[i].table, o.schema)
-        for row in 0..o.parts[i].table.count().to_u32() {
-            if o.parts[i].table.is_visible(row) && matcher.has(row) { out.push(Spot { part: i.to_u32(), row }) }
-        }
+        for row in blooddb.filter.Matcher.new(rule, o.parts[i].table, o.schema, o.parts[i].piece.fields).rows() { out.push(Spot { part: i.to_u32(), row }) }
     }
     out
 }
 
+/// How many points a filter lets through.
+pub fn Opened.count_matching(o: Opened, filter: blooddb.api.Filter) -> u64 {
+    let rule = blooddb.filter.Rule.of(filter, o.schema)
+    let n = 0u64
+    for p in o.parts { n = n + blooddb.filter.Matcher.new(rule, p.table, o.schema, p.piece.fields).count() }
+    n
+}
+
 /// How many points a filter probably lets through, as Qdrant would tell.
 pub fn Opened.guess(o: Opened, filter: blooddb.api.Filter) -> u64 {
-    blooddb.filter.guess(filter, o.schema, o.count(), |c: blooddb.api.Condition| -> u64 { o.matching(blooddb.api.Filter.all_of([c.clone()])).len() })
+    blooddb.filter.guess(filter, o.schema, o.count(), |c: blooddb.api.Condition| -> u64 { o.count_matching(blooddb.api.Filter.all_of([c.clone()])) })
 }
 
 /// How many points there are.

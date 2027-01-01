@@ -1,0 +1,144 @@
+namespace blooddb.terms
+
+/// Payloads for an index, one for each row.
+priv struct Payloads { all: Vec<Vec<u8>> }
+impl Source for Payloads {
+    fn count(s: Payloads) -> u64 { s.all.len() }
+    fn payload(s: Payloads, row: u64) -> [u8] { s.all[row][..] }
+}
+
+priv fn spec_of(path: str, schema: str) -> blooddb.field.FieldSpec fails { blooddb.json.Bad } {
+    blooddb.field.FieldSpec.new(blooddb.api.Path.parse(path) ?? { fail blooddb.json.bad_value("path") }, 3, blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str(schema))?)
+}
+
+/// An index in memory.
+priv fn index_of(spec: blooddb.field.FieldSpec, payloads: [str]) -> FieldIndex needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.in_memory(0)
+    let done: Option<()> = try write<Payloads>(Payloads { all: [std.bytes.of_str(p) for p in payloads] }, spec, mut w)
+    let parts = w.finish(.Often)?
+    assert done is .Some(_)
+    FieldIndex.new(move parts, spec.mark, 9)?
+}
+
+/// The entries that have each term, and the terms of each entry, as text.
+priv fn shown(x: FieldIndex) -> str {
+    let out = ""
+    for t in 0..x.terms.to_u32() { out = "$out$t:${numbers(x.holders_of(t))} " }
+    for e in 0..x.entries.to_u32() { out = "$out|${numbers(x.terms_of(e))}" }
+    out
+}
+priv fn numbers(bytes: [u8]) -> str { std.text.join(["${std.bytes.load_u32_le(bytes, i * 4)}" for i in 0..bytes.len() / 4], ",") }
+
+priv fn words(x: FieldIndex) -> str { std.text.join([std.text.from_utf8_lossy(x.key(t)) for t in 0..x.terms.to_u32()], " ") }
+
+test "an index knows the values of each row and the rows of each value" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let x = index_of(spec_of("a", "\"keyword\"")?, [r#"{"a":"red"}"#, r#"{"a":"blue"}"#, "", r#"{"b":"red"}"#, r#"{"a":5}"#, r#"{"a":"red"}"#, r#"{"a":"a\"b"}"#])?
+        assert words(x) == "a\"b blue red" && shown(x) == "0:6 1:1 2:0,5 |2|1||||2|0"
+        assert x.of == spec_of("a", "\"keyword\"")?.mark && (x.file, x.rows, x.entries) == (9, 7, 7)
+        assert (x.pairs, x.filled, x.nulls, x.kept_rows) == (4, 5, 0, 4)
+        assert x.find(std.bytes.of_str("blue")) == .Some(1) && x.find(std.bytes.of_str("blu")) == .None && x.find(std.bytes.of_str("z")) == .None
+        assert x.first_from(std.bytes.of_str("b")) == 1 && x.first_after(std.bytes.of_str("blue")) == 2 && x.first_from(std.bytes.of_str("z")) == 3
+        assert x.entries_of(5) == (5, 6) && x.row_of(5) == 5 && x.count_of(2) == 2
+    }
+}
+
+test "a row can have several values, and each counts once" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let x = index_of(spec_of("a[].n", "\"integer\"")?, [r#"{"a":[{"n":7},{"n":[2,7,"x",2.5,-1]}]}"#, r#"{"a":[]}"#, r#"{"a":[{"n":2.0}]}"#])?
+        assert [whole_of(x.key(t)) for t in 0u32..3] == [-1i64, 2, 7].to_vec()
+        assert shown(x) == "0:0 1:0,2 2:0 |0,1,2||1"
+        let unique = index_of(spec_of("a", "\"float\"")?, [r#"{"a":2.5}"#, r#"{"a":-1}"#])?
+        assert shown(unique) == "0:1 1:0 |1|0" && float_of(unique.key(0)) == -1.0
+    }
+}
+
+test "marks tell what has a value, and a null" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let rows: Vec<(str, bool, bool, bool)> = [("[]", false, false, false), ("[null]", true, true, false), ("[1]", true, false, true), ("null", false, true, false), ("{}", true, false, false), ("[[]]", true, false, false), ("[[null]]", true, false, false), ("[null,3]", true, true, true), ("7", true, false, true)]
+        for (value, is_filled, has_null, is_kept) in rows {
+            let x = index_of(spec_of("a", "\"integer\"")?, ["", "{\"a\":$value}"])?
+            assert x.has(1, .Filled) == is_filled && x.has(1, .Null) == has_null && x.has(1, .Kept) == is_kept
+            assert !x.has(0, .Filled) && !x.has(0, .Null) && !x.has(0, .Kept)
+            let blooddb.api.Payload { text } = blooddb.json.parse<blooddb.api.Payload>(std.bytes.of_str("{\"a\":$value}"))?
+            let at = blooddb.payload.Route.of(blooddb.api.Path.key("a"))
+            assert is_filled == blooddb.payload.any_at(text, 0, at.stops, |s: blooddb.payload.Span| -> bool { !blooddb.field.is_nothing(s.of(text)) })
+            assert has_null == blooddb.payload.any_at(text, 0, at.stops, |s: blooddb.payload.Span| -> bool { blooddb.field.has_null(text, s) })
+        }
+    }
+}
+
+test "the objects of a list can be entries of their own" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let spec = spec_of("a[].n", r#"{"type":"keyword","nested":"a"}"#)?
+        let x = index_of(spec, [r#"{"a":[{"n":"x"},3,{"m":1},{"n":["y","x"]}]}"#, "", r#"{"a":[{"n":"y"}]}"#])?
+        assert shown(x) == "0:0,2 1:2,3 |0||0,1|1"
+        assert x.entries_of(0) == (0, 3) && x.entries_of(1) == (3, 3) && x.entries_of(2) == (3, 4)
+        assert [x.row_of(e) for e in 0u32..4] == [0u32, 0, 0, 2].to_vec()
+        assert (x.rows, x.entries, x.kept_rows) == (3, 4, 2)
+    }
+}
+
+test "texts are kept as their tokens" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let spec = spec_of("a", r#"{"type":"text","tokenizer":"word","phrase_matching":true,"scoring":true}"#)?
+        let x = index_of(spec, [r#"{"a":["The cat the","dog"]}"#, r#"{"a":1}"#, r#"{"a":"dog"}"#, r#"{"a":""}"#])?
+        assert words(x) == "cat dog the" && shown(x) == "0:0 1:0,2 2:0 |0,1,2||1|"
+        assert [x.has(e, .Kept) for e in 0u32..4] == [true, false, true, true].to_vec()
+        // "The cat the", "dog": there's no phrase from one text to the next.
+        for (phrase, is_there) in [([2u32, 0].to_vec(), true), ([0u32, 2].to_vec(), true), ([2u32, 1].to_vec(), false), ([1u32].to_vec(), true), ([0u32, 2, 1].to_vec(), false), ([2u32, 0, 2].to_vec(), true)] { assert x.has_phrase(0, phrase) == is_there }
+        assert !x.has_phrase(1, [1]) && x.has_phrase(2, [1]) && !x.has_phrase(3, [1]) && !x.has_phrase(2, [])
+        assert x.ranks() && [x.length_of(e) for e in 0u32..4] == [4u32, 0, 1, 0].to_vec() && numbers(x.counts_of(2)) == "2" && numbers(x.counts_of(1)) == "1,1"
+    }
+}
+
+test "a choice has the terms that were chosen, or all others" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let random = std.rand.seeded(seed)
+        let rows: Vec<str> = []
+        // In half of the tests no row has two values, which is looked at in another way.
+        let kinds = if random.below(2) == 0 { 4u64 } else { 1u64 }
+        for _ in 0u64..200 { rows.push(match (if kinds == 1 { random.below(3) * 2 } else { random.below(kinds) }) { 0 => "", 1 => "{\"a\":[${random.below(90)},${random.below(90)}]}", _ => "{\"a\":${random.below(90)}}" }) }
+        let x = index_of(spec_of("a", "\"integer\"")?, rows)?
+        assert x.is_single() == (kinds == 1)
+        let list: Vec<u32> = [random.below(x.terms).to_u32() for _ in 0..[0u64, 1, 2, 7, 40][random.below(5)]]
+        list.sort()
+        list.dedup()
+        let from = random.below(x.terms + 1).to_u32()
+        let to = from + random.below(x.terms + 1 - from.to_u64()).to_u32()
+        let ranges: Vec<(u32, u32)> = [(t, t + 1 + random.below(2).to_u32()) for t in 0..x.terms.to_u32() - 2 if t % 3 == 0 && random.below(3) == 0]
+        for c in [Choice.of(list, false), Choice.of(list, true), Choice.between(from, to), Choice { is_not: true, ..Choice.between(from, to) }, Choice.in_ranges(ranges)] {
+            let wanted: Vec<bool> = [match c.picked { .All => t >= c.from && t < c.to, .Ranges(all) => all.any(|r: (u32, u32)| -> bool { r.0 <= t && t < r.1 }), _ => list.contains(t) } != c.is_not for t in 0..x.terms.to_u32()]
+            assert c.len(x.terms) == wanted.count(|w: bool| -> bool { w })
+            assert [c.has(t) for t in 0..x.terms.to_u32()] == wanted
+            let (entries, pairs): (Vec<u32>, u64) = ([], 0)
+            for e in 0..x.entries.to_u32() {
+                let (terms, hits) = (x.terms_of(e), 0u64)
+                for i in 0..terms.len() / 4 { if wanted[std.bytes.load_u32_le(terms, i * 4).to_u64()] { hits = hits + 1 } }
+                if hits > 0 { entries.push(e) }
+                pairs = pairs + hits
+                assert x.has_any(e, c) == (hits > 0)
+            }
+            assert x.holders_in(c) == pairs && x.entries_in(c) == entries
+            for is_wanted in [true, false] {
+                let some: Vec<u32> = [e for e in 0..x.entries.to_u32() if random.below(3) > 0]
+                let right: Vec<u32> = [e for e in some if entries.contains(e) == is_wanted]
+                x.keep_any(mut some, c, is_wanted)
+                assert some == right
+            }
+        }
+    }
+}
+
+test "a damaged index is refused" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        for (numbers, why) in [(0u64, "the field's index has no head"), (HEAD_NUMBERS, "the parts of the field's index don't fit together")] {
+            let w = blooddb.disk.PartsWriter.in_memory(0)
+            w.begin(blooddb.disk.Key { kind: HEAD })
+            let done = try w.add_u64s(std.Vec.filled<u64>(numbers, 1))
+            let parts = w.finish(.Often)?
+            assert done is .Ok(_)
+            match try FieldIndex.new(move parts, 1, 1) { .Ok(_) => assert false, .Err(e) => assert e.why == why }
+        }
+    }
+}

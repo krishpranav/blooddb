@@ -22,6 +22,41 @@ pub fn distance(from: blooddb.api.GeoPoint, to: blooddb.api.GeoPoint) -> f64 {
     EARTH * (2.0 * std.f64.asin(std.f64.min(a, 1.0).sqrt()))
 }
 
+/// Where the places that the shape has can be. They may also be in none of these areas if the shape has
+/// places that don't exist on earth.
+pub fn Shape.areas(s: Shape) -> Vec<blooddb.terms.Area> {
+    match s {
+        .Circle { lon, lat, radius } => circle_areas(lon, lat, radius),
+        .Box { west, north, east, south } => {
+            if west <= east { return [blooddb.terms.Area { west, south, east, north }] }
+            [blooddb.terms.Area { west, south, east: 180.0, north }, blooddb.terms.Area { west: -180.0, south, east, north }]
+        }
+        .Polygon(rings) => {
+            if rings.len() == 0 || rings[0].len() == 0 { return [] }
+            let first = rings[0][0]
+            let a = blooddb.terms.Area { west: first.lon, south: first.lat, east: first.lon, north: first.lat }
+            for p in rings[0] { a = blooddb.terms.Area { west: std.f64.min(a.west, p.lon), south: std.f64.min(a.south, p.lat), east: std.f64.max(a.east, p.lon), north: std.f64.max(a.north, p.lat) } }
+            [a]
+        }
+    }
+}
+
+priv fn degrees(radians: f64) -> f64 { radians * (180.0 / std.f64.PI) }
+
+priv fn circle_areas(lon: f64, lat: f64, radius: f64) -> Vec<blooddb.terms.Area> {
+    // How large the circle is, seen from the middle of the earth. The margin is for rounding.
+    let size = std.f64.max(radius, 0.0) / EARTH * (1.0 + 1.0e-9) + 1.0e-9
+    let (south, north) = (lat - degrees(size), lat + degrees(size))
+    // With a pole in it, it goes all around the earth.
+    if south <= -90.0 || north >= 90.0 { return [blooddb.terms.Area { west: -180.0, south, east: 180.0, north }] }
+    let width = degrees(std.f64.asin(std.f64.min(std.f64.sin(size) / std.f64.cos(radians(lat)), 1.0))) + 1.0e-7
+    let (west, east) = (lon - width, lon + width)
+    let out: Vec<blooddb.terms.Area> = [blooddb.terms.Area { west, south, east, north }]
+    if west < -180.0 { out.push(blooddb.terms.Area { west: west + 360.0, south, east: 180.0, north }) }
+    if east > 180.0 { out.push(blooddb.terms.Area { west: -180.0, south, east: east - 360.0, north }) }
+    out
+}
+
 pub fn Shape.has(s: Shape, p: blooddb.api.GeoPoint) -> bool {
     match s {
         .Circle { lon, lat, radius } => {

@@ -28,8 +28,10 @@ pub enum Way {
 pub struct FieldCheck {
     pub stops: Vec<blooddb.payload.Stop>,
     pub way: Way,
-    /// The number of the index that can answer instead of the payload.
-    pub field: Option<u32>,
+    /// The mark of the index that can answer instead of the payload, see [[blooddb.field.FieldSpec.mark]].
+    pub field: Option<u64>,
+    /// Which of the answers of a [[Matcher]] is for this check.
+    pub slot: u32 = 0,
 }
 
 pub enum Check {
@@ -39,8 +41,9 @@ pub enum Check {
     /// A vector with this number.
     HasVector(u32),
     Slice { total: u32, index: u32 },
-    /// An object of a list passes. `field` is the number of an index that has an entry for each.
-    Nested { stops: Vec<blooddb.payload.Stop>, rule: Rule, field: Option<u32> },
+    /// An object of a list passes. `field` is the mark of an index that has an entry for each. `slot`:
+    /// see [[FieldCheck.slot]].
+    Nested { stops: Vec<blooddb.payload.Stop>, rule: Rule, field: Option<u64>, slot: u32 },
     Group(Rule),
     Never,
 }
@@ -67,7 +70,43 @@ priv enum Scope {
     Entry(blooddb.api.Path),
 }
 
-pub fn Rule.of(f: blooddb.api.Filter, schema: blooddb.segment.Schema) -> Rule { rule_of(f, schema, .Point) ?? Rule.only(.Never) }
+pub fn Rule.of(f: blooddb.api.Filter, schema: blooddb.segment.Schema) -> Rule {
+    let next = 0u32
+    (rule_of(f, schema, .Point) ?? Rule.only(.Never)).numbered(mut next)
+}
+
+/// Gives each check that an index may answer a slot of its own. Those that no index can answer come last:
+/// most rows don't get that far then.
+priv fn Rule.numbered(move r: Rule, mut next: u32) -> Rule {
+    let Rule { must, must_not, should, few, few_count } = move r
+    Rule { must: number_all(move must, mut next), must_not: number_all(move must_not, mut next), should: number_all(move should, mut next), few: number_all(move few, mut next), few_count }
+}
+
+priv fn number_all(move checks: Vec<Check>, mut next: u32) -> Vec<Check> {
+    let (quick, slow): (Vec<Check>, Vec<Check>) = (Vec.with_capacity<Check>(checks.len()), [])
+    for c in move checks {
+        match move c {
+            .Field(f) => {
+                let numbered: Check = .Field(FieldCheck { slot: next, ..f })
+                next = next + 1
+                if f.field is .Some(_) { quick.push(numbered) } else { slow.push(numbered) }
+            }
+            .Nested { stops, rule, field, .. } => {
+                let slot = next
+                next = next + 1
+                let numbered: Check = .Nested { stops, rule: rule.numbered(mut next), field, slot }
+                if field is .Some(_) { quick.push(numbered) } else { slow.push(numbered) }
+            }
+            .Group(rule) => slow.push(.Group(rule.numbered(mut next))),
+            .Ids(ids) => quick.push(.Ids(ids)),
+            .HasVector(number) => quick.push(.HasVector(number)),
+            .Slice { total, index } => quick.push(.Slice { total, index }),
+            .Never => quick.push(.Never),
+        }
+    }
+    quick.append_move(move slow)
+    quick
+}
 
 /// Nothing if the scope is [[Scope.Entry]] and an index is missing.
 priv fn rule_of(f: blooddb.api.Filter, schema: blooddb.segment.Schema, scope: Scope) -> Option<Rule> {
@@ -121,9 +160,9 @@ priv fn stops_of(p: blooddb.api.Path) -> Vec<blooddb.payload.Stop> {
 
 /// Checks a field that has an index the way the index does.
 priv fn with_index(spec: blooddb.field.FieldSpec, move way: Way) -> Check {
-    let check: Check = .Field(FieldCheck { stops: stops_of(spec.inner_path()), way, field: .Some(spec.number) })
+    let check: Check = .Field(FieldCheck { stops: stops_of(spec.inner_path()), way, field: .Some(spec.mark) })
     match spec.list {
-        .Some(list) => .Nested { stops: stops_of(list), rule: Rule.only(check), field: .Some(spec.number) },
+        .Some(list) => .Nested { stops: stops_of(list), rule: Rule.only(check), field: .Some(spec.mark), slot: 0 },
         .None => check,
     }
 }
@@ -137,7 +176,7 @@ priv fn empty_check(key: blooddb.api.Path, move way: Way, schema: blooddb.segmen
         .Object(_) => .Some(.Field(FieldCheck { stops: stops_of(key), way, field: .None })),
         .Entry(list) => {
             let i = entry_index(list, key, schema)?
-            .Some(.Field(FieldCheck { stops: stops_of(key), way, field: .Some(schema.fields[i].number) }))
+            .Some(.Field(FieldCheck { stops: stops_of(key), way, field: .Some(schema.fields[i].mark) }))
         }
     }
 }
@@ -171,7 +210,7 @@ priv fn field_check(c: blooddb.api.FieldCondition, schema: blooddb.segment.Schem
             // Indexes don't count values: objects without any would have to match as well.
             if c.values_count is .Some(_) { return .None }
             let i = entry_index(list, c.key, schema)?
-            .Some(.Field(FieldCheck { stops: stops_of(c.key), way: index_way(c, schema.fields[i])?, field: .Some(schema.fields[i].number) }))
+            .Some(.Field(FieldCheck { stops: stops_of(c.key), way: index_way(c, schema.fields[i])?, field: .Some(schema.fields[i].mark) }))
         }
     }
 }
@@ -185,21 +224,21 @@ priv fn nested_check(x: blooddb.api.Nested, schema: blooddb.segment.Schema, scop
     }
     if scope is .Point {
         if entry_field(x.filter, own, schema) is .Some(number) {
-            if rule_of(x.filter, schema, .Entry(own.clone())) is .Some(rule) { return .Some(.Nested { stops: stops_of(own), rule, field: .Some(number) }) }
+            if rule_of(x.filter, schema, .Entry(own.clone())) is .Some(rule) { return .Some(.Nested { stops: stops_of(own), rule, field: .Some(number), slot: 0 }) }
         }
     }
-    .Some(.Nested { stops: stops_of(own), rule: rule_of(x.filter, schema, .Object(list))?, field: .None })
+    .Some(.Nested { stops: stops_of(own), rule: rule_of(x.filter, schema, .Object(list))?, field: .None, slot: 0 })
 }
 
 /// The number of the first index with entries for the objects of `list` that the filter needs.
-priv fn entry_field(f: blooddb.api.Filter, list: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u32> {
+priv fn entry_field(f: blooddb.api.Filter, list: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u64> {
     if first_entry(f.should ?? [], list, schema) is .Some(number) { return .Some(number) }
     if f.min_should is .Some(m) { if first_entry(m.conditions, list, schema) is .Some(number) { return .Some(number) } }
     if first_entry(f.must ?? [], list, schema) is .Some(number) { return .Some(number) }
     first_entry(f.must_not ?? [], list, schema)
 }
 
-priv fn first_entry(conditions: [blooddb.api.Condition], list: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u32> {
+priv fn first_entry(conditions: [blooddb.api.Condition], list: blooddb.api.Path, schema: blooddb.segment.Schema) -> Option<u64> {
     for c in conditions {
         let found: Option<u64> = match c {
             .Field(x) => entry_index(list, x.key, schema),
@@ -208,7 +247,7 @@ priv fn first_entry(conditions: [blooddb.api.Condition], list: blooddb.api.Path,
             .Filter(x) => { if entry_field(x, list, schema) is .Some(number) { return .Some(number) }; .None }
             _ => .None,
         }
-        if found is .Some(i) { return .Some(schema.fields[i].number) }
+        if found is .Some(i) { return .Some(schema.fields[i].mark) }
     }
     .None
 }

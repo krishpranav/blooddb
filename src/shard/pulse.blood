@@ -63,7 +63,7 @@ pub fn Shard.outlook(s: Shard, a: Aims) -> Outlook {
         let linked = 0u64
         for p in o.parts { for i in 0..p.piece.indexes.len() { linked = linked + p.piece.indexes[i].count } }
         let c = choose(facts, a.rules, Pace { is_calm: true, is_late: false })
-        out = Outlook { all: sum, pieces: facts.len(), linked, is_behind: if c is .Some(x) { x.why != .Many } else { false } }
+        out = Outlook { all: sum, pieces: facts.len(), linked, is_behind: if c is .Some(x) { x.why == .Links || x.why == .Gone } else { false } }
     })
     out
 }

@@ -21,6 +21,9 @@ pub struct Counted {
     pub values: Vec<u64>,
 }
 
+/// How many rows that are gone have a value that an index keeps.
+priv fn count_gone(p: blooddb.shard.Part, at: u64) -> u64 { p.table.gone_rows().count(|row: u32| -> bool { p.piece.fields[at].keeps(row) }) }
+
 priv fn count(o: blooddb.shard.Opened) -> Counted {
     let values: Vec<u64> = [0u64 for _ in o.schema.fields]
     let ways: Vec<blooddb.payload.Route> = [blooddb.payload.Route.of(f.path) for f in o.schema.fields]
@@ -34,10 +37,10 @@ priv fn count(o: blooddb.shard.Opened) -> Counted {
             }
             if t.vectors(spec) is .Some(v) { for row in 0..t.count().to_u32() { if t.is_visible(row) && v.slot(row) != blooddb.segment.NOWHERE { indexed = indexed + 1 } } }
         }
-        if values.len() == 0 { continue }
-        for row in 0..t.count().to_u32() {
-            if !t.is_visible(row) { continue }
-            for i in 0..values.len() { if o.schema.fields[i].kind.is_in(t.payload(row), ways[i].stops) { values[i] = values[i] + 1 } }
+        for i in 0..values.len() {
+            let f = o.schema.fields[i]
+            if p.piece.field_at(f.mark) is .Some(at) { values[i] = values[i] + p.piece.fields[at].kept_rows - count_gone(p, at); continue }
+            for row in 0..t.count().to_u32() { if t.is_visible(row) && f.kind.is_in(t.payload(row), ways[i].stops) { values[i] = values[i] + 1 } }
         }
     }
     Counted { points: o.count(), indexed, values }

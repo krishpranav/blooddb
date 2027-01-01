@@ -5,15 +5,18 @@ pub struct Matcher {
     pub rule: view Rule,
     pub table: view blooddb.segment.Table,
     priv schema: view blooddb.segment.Schema,
-    priv vectors: Vec<blooddb.segment.Vectors>,
+    /// The indexes of the same rows.
+    priv fields: [blooddb.terms.FieldIndex],
+    /// What the indexes say to each check, by its slot. Checks without an answer go by the payloads.
+    priv answers: Vec<Answer>,
     /// Splits texts whose field has no index of its own.
     priv plain: blooddb.text.Tokenizer,
 }
 
-pub fn Matcher.new(rule: Rule, table: blooddb.segment.Table, schema: blooddb.segment.Schema) -> Matcher {
-    let vectors: Vec<blooddb.segment.Vectors> = []
-    for spec in schema.vectors { if table.vectors(spec) is .Some(v) { vectors.push(v) } }
-    Matcher { rule, table, schema, vectors, plain: blooddb.text.Tokenizer.plain() }
+/// `fields`: the indexes that the rows of the table have. Asking them takes some time at first, so it's only
+/// worth it for many rows.
+pub fn Matcher.new(rule: Rule, table: blooddb.segment.Table, schema: blooddb.segment.Schema, fields: [blooddb.terms.FieldIndex]) -> Matcher {
+    Matcher { rule, table, schema, fields, answers: answers_to(rule, fields), plain: blooddb.text.Tokenizer.plain() }
 }
 
 /// Whether the rule lets a row through. Doesn't tell whether the row is visible.
@@ -23,12 +26,12 @@ pub fn Matcher.has(m: Matcher, row: u32) -> bool { m.passes(m.rule, row, 0) }
 priv fn Matcher.passes(m: Matcher, rule: Rule, row: u32, at: u64) -> bool {
     for c in rule.must { if !m.holds(c, row, at) { return false } }
     for c in rule.must_not { if m.holds(c, row, at) { return false } }
-    if rule.should.len() > 0 && m.count(rule.should, 1, row, at) == 0 { return false }
-    m.count(rule.few, rule.few_count, row, at) >= rule.few_count
+    if rule.should.len() > 0 && m.tally(rule.should, 1, row, at) == 0 { return false }
+    m.tally(rule.few, rule.few_count, row, at) >= rule.few_count
 }
 
 /// How many of the checks hold. Stops at `enough`.
-priv fn Matcher.count(m: Matcher, checks: [Check], enough: u64, row: u32, at: u64) -> u64 {
+priv fn Matcher.tally(m: Matcher, checks: [Check], enough: u64, row: u32, at: u64) -> u64 {
     let n = 0u64
     for c in checks {
         if n >= enough { break }
@@ -37,21 +40,51 @@ priv fn Matcher.count(m: Matcher, checks: [Check], enough: u64, row: u32, at: u6
     n
 }
 
+/// Whether an index answers the check with this slot.
+@inline
+fn Matcher.is_answered(m: Matcher, slot: u32) -> bool { slot.to_u64() < m.answers.len() && !(m.answers[slot.to_u64()] is .Payload) }
+
 priv fn Matcher.holds(m: Matcher, c: Check, row: u32, at: u64) -> bool {
     match c {
-        .Field(f) => m.field_holds(f, row, at),
+        .Field(f) => if m.is_answered(f.slot) { m.answers[f.slot.to_u64()].holds(f.way, m.fields, row) } else { m.field_holds(f, row, at) },
         .Ids(ids) => is_among(ids, m.table.id(row)),
-        .HasVector(number) => {
-            for v in m.vectors { if v.number == number { return v.slot(row) != blooddb.segment.NOWHERE } }
-            false
-        }
+        .HasVector(number) => m.table.has_vector(number, row),
         .Slice { total, index } => hash_of(m.table.id(row)) % total.to_u64() == index.to_u64(),
-        .Nested { stops, rule, .. } => {
+        .Nested { stops, rule, slot, .. } => {
+            if m.is_answered(slot) { return m.any_entry(rule, m.answers[slot.to_u64()], row) }
             let src = m.table.payload(row)
             blooddb.payload.any_at(src, at, stops, |s: blooddb.payload.Span| -> bool { src[s.from.to_u64()] == '{' && m.passes(rule, row, s.from.to_u64()) })
         }
         .Group(rule) => m.passes(rule, row, at),
         .Never => false,
+    }
+}
+
+/// Whether any of the entries of a row passes, as indexes see them.
+priv fn Matcher.any_entry(m: Matcher, rule: Rule, a: Answer, row: u32) -> bool {
+    if a is .Entries { at } {
+        let (from, to) = m.fields[at].entries_of(row)
+        for e in from..to { if m.entry_passes(rule, e) { return true } }
+    }
+    false
+}
+
+/// [[Matcher.passes]] for an entry. Indexes have answers to all checks of the rule then.
+fn Matcher.entry_passes(m: Matcher, rule: Rule, entry: u32) -> bool {
+    for c in rule.must { if !m.entry_holds(c, entry) { return false } }
+    for c in rule.must_not { if m.entry_holds(c, entry) { return false } }
+    if rule.should.len() > 0 && !rule.should.any(|c: Check| -> bool { m.entry_holds(c, entry) }) { return false }
+    let n = 0u64
+    for c in rule.few { if n < rule.few_count && m.entry_holds(c, entry) { n = n + 1 } }
+    n >= rule.few_count
+}
+
+priv fn Matcher.entry_holds(m: Matcher, c: Check, entry: u32) -> bool {
+    match c {
+        .Field(f) => m.is_answered(f.slot) && m.answers[f.slot.to_u64()].holds(f.way, m.fields, entry),
+        .Group(rule) => m.entry_passes(rule, entry),
+        // None of these is about the objects of a list.
+        .Ids(_) | .HasVector(_) | .Slice { .. } | .Nested { .. } | .Never => false,
     }
 }
 

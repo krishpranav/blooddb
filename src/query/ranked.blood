@@ -1,0 +1,228 @@
+/// Ranking texts with the help of their index: it has a list of the texts with each word.
+///
+/// A word that is in many texts adds little to a score. So once there are enough good texts, those that only
+/// have such words can't be among the best any more, and aren't even looked at.
+namespace blooddb.query
+
+/// What the texts of a shard are like, or those that a filter lets through.
+struct Statistics {
+    texts: u64,
+    tokens: u64,
+    /// How many texts have each of the words.
+    holders: Vec<u64>,
+}
+
+/// What each word counts for, and how long texts usually are.
+struct Weights {
+    k: f32,
+    b: f32,
+    rarities: Vec<f32>,
+    /// In which order the words are added up.
+    order: Vec<u64>,
+    usual_len: Option<f32>,
+}
+
+/// The score of a text. `counts`: how often it has each of the words.
+@inline
+fn Weights.score(w: Weights, len: u32, counts: [u32]) -> f32 {
+    let norm = w.k
+    if w.usual_len is .Some(usual) && w.b > 0.0 { norm = w.k * (1.0f32 - w.b + w.b * len.to_f32() / usual) }
+    let score = 0.0f32
+    for i in w.order {
+        let count = counts[i].to_f32()
+        if count > 0.0 { score = score + w.rarities[i] * count * (w.k + 1.0f32) / (count + norm) }
+    }
+    score
+}
+
+/// The best rows, if the texts come in the order of their rows. The best of a row's texts counts. With the
+/// same score, the last row is the best.
+struct BestTexts { best: Best, last: Option<(u32, f32)> = .None }
+
+@inline
+fn BestTexts.see(mut b: BestTexts, row: u32, score: f32) {
+    if b.last is .Some(l) {
+        if l.0 == row { b.last = .Some((row, std.f32.max(l.1, score))); return }
+        b.best.see(blooddb.math.pack(~l.0, l.1))
+    }
+    b.last = .Some((row, score))
+}
+
+/// The rows with their scores, and the score that a better text needs at least.
+fn BestTexts.finish(move b: BestTexts) -> (Vec<(u32, f32)>, f32) {
+    let BestTexts { best, last } = move b
+    if last is .Some(l) { best.see(blooddb.math.pack(~l.0, l.1)) }
+    let least = best.least()
+    ([(~blooddb.math.packed_id(x), blooddb.math.packed_score(x)) for x in best.list()], least)
+}
+
+/// How many texts with any word a row has, and how long they are together.
+priv fn lengths_of(x: blooddb.terms.FieldIndex, row: u32) -> (u64, u64) {
+    let (texts, tokens) = (0u64, 0u64)
+    let (from, to) = x.entries_of(row)
+    for entry in from..to {
+        let len = x.length_of(entry)
+        if len > 0 { texts = texts + 1; tokens = tokens + blooddb.text.kept_length(len).to_u64() }
+    }
+    (texts, tokens)
+}
+
+/// Asking an entry whether it has a word takes about as long as going through so many others that have it.
+priv const ASKING: u64 = 8
+
+/// How many of the texts in some rows have a word.
+priv fn holders_among(x: blooddb.terms.FieldIndex, term: u32, rows: [u32]) -> u64 {
+    let (holders, n) = (x.holders_of(term), 0u64)
+    if rows.len() * ASKING < holders.len() / 4 {
+        for row in rows { let (from, to) = x.entries_of(row); for entry in from..to { if x.has_all(entry, [term]) { n = n + 1 } } }
+        return n
+    }
+    let bits = blooddb.terms.Bits.new(x.rows)
+    for row in rows { bits.set(row.to_u64()) }
+    for i in 0..holders.len() / 4 { if bits.has(x.row_of(std.bytes.load_u32_le(holders, i * 4)).to_u64()) { n = n + 1 } }
+    n
+}
+
+/// Adds the texts of a part. `terms`: the words, as the index knows them. `corpus`: the rows that count, if
+/// not all do.
+fn Statistics.add(mut all: Statistics, t: blooddb.segment.Table, x: blooddb.terms.FieldIndex, terms: [Option<u32>], corpus: Option<Vec<u32>>) {
+    if corpus is .Some(rows) {
+        for row in rows { let (texts, tokens) = lengths_of(x, row); all.texts = all.texts + texts; all.tokens = all.tokens + tokens }
+        for k in 0..terms.len() { if terms[k] is .Some(term) { all.holders[k] = all.holders[k] + holders_among(x, term, rows) } }
+        return
+    }
+    let gone = t.gone_rows()
+    all.texts = all.texts + x.texts
+    all.tokens = all.tokens + x.tokens
+    for row in gone { let (texts, tokens) = lengths_of(x, row); all.texts = all.texts - texts; all.tokens = all.tokens - tokens }
+    for k in 0..terms.len() { if terms[k] is .Some(term) { all.holders[k] = all.holders[k] + x.count_of(term) - holders_among(x, term, gone) } }
+}
+
+/// The texts of a part that have one of the words, and how far a search has got in them.
+priv struct Posted {
+    word: u64,
+    holders: [u8],
+    counts: [u8],
+    /// The place of the next text, and how many there are.
+    next: u64,
+    count: u64,
+    /// No text gets more for this word.
+    most: f32,
+}
+
+/// The entry at a place, [[blooddb.terms.NOTHING]] after the last one.
+@inline
+priv fn Posted.at(p: Posted, i: u64) -> u32 { if i < p.count { std.bytes.load_u32_le(p.holders, i * 4) } else { blooddb.terms.NOTHING } }
+
+/// How often the word is in the next text.
+@inline
+priv fn Posted.often(p: Posted) -> u32 { std.bytes.load_u32_le(p.counts, p.next * 4) }
+
+/// Goes on to the first entry that isn't before `entry`.
+@inline
+priv fn Posted.skip_to(mut p: Posted, entry: u32) {
+    if p.at(p.next) >= entry { return }
+    // It's usually not far: steps that double until they're too long, and then the exact place in the last one.
+    let (low, step) = (p.next, 1u64)
+    while p.at(low + step) < entry { low = low + step; step = step * 2 }
+    let high = std.num.min<u64>(low + step, p.count)
+    while low + 1 < high { let middle = (low + high) / 2; if p.at(middle) < entry { low = middle } else { high = middle } }
+    p.next = high
+}
+
+/// A part that is searched.
+struct TextSearch { t: blooddb.segment.Table, x: view blooddb.terms.FieldIndex, w: view Weights }
+
+/// With a larger `k`, the points for a word may be more than a number can hold.
+priv const LARGEST_K: f32 = 1e30
+
+/// At most so many points may a text get for a word.
+priv fn Weights.most_for(w: Weights, word: u64) -> f32 { if w.k < LARGEST_K { w.rarities[word] * (w.k + 1.0f32) } else { std.f32.INFINITY } }
+
+/// The lists of the words, those that count least first.
+priv fn TextSearch.posted(s: TextSearch, terms: [Option<u32>]) -> Vec<Posted> {
+    let out: Vec<Posted> = []
+    for k in s.w.order {
+        let term = terms[k] ?? { continue }
+        let holders = s.x.holders_of(term)
+        out.push(Posted { word: k, holders, counts: s.x.counts_of(term), next: 0, count: holders.len() / 4, most: s.w.most_for(k) })
+    }
+    out
+}
+
+/// Sums are rounded, and with every word a little more. So what is hoped for may be a bit more than it seems.
+priv fn rounding(words: u64) -> f32 { 1.0001f32 + words.to_f32() * 0.000001f32 }
+
+/// Looks at all texts that have any of the words and can still be among the best, as long as `accepts` wants
+/// their row.
+fn TextSearch.walk(s: TextSearch, terms: [Option<u32>], mut best: BestTexts, accepts: |u32| -> bool) {
+    let all = s.posted(terms)
+    let counts = std.Vec.filled<u32>(terms.len(), 0)
+    // The first few words together can't make a good text. `hope`: what it may get for them.
+    let (first, hope, slack) = (0u64, 0.0f32, rounding(terms.len()))
+    loop {
+        let least = best.best.least()
+        while first < all.len() && (hope + all[first].most) * slack < least { hope = hope + all[first].most; first = first + 1 }
+        let entry = blooddb.terms.NOTHING
+        for i in first..all.len() { entry = std.num.min<u32>(entry, all[i].at(all[i].next)) }
+        if entry == blooddb.terms.NOTHING { return }
+        let most = hope
+        for i in 0..counts.len() { counts[i] = 0 }
+        for i in first..all.len() {
+            if all[i].at(all[i].next) != entry { continue }
+            counts[all[i].word] = all[i].often()
+            most = most + all[i].most
+            all[i].next = all[i].next + 1
+        }
+        if most * slack < least { continue }
+        for i in 0..first { all[i].skip_to(entry); if all[i].at(all[i].next) == entry { counts[all[i].word] = all[i].often() } }
+        let score = s.w.score(blooddb.text.kept_length(s.x.length_of(entry)), counts)
+        if score < least { continue }
+        let row = s.x.row_of(entry)
+        if s.t.is_visible(row) && accepts(row) { best.see(row, score) }
+    }
+}
+
+/// Looks at the texts of some rows, which are in order.
+fn TextSearch.visit(s: TextSearch, terms: [Option<u32>], rows: [u32], mut best: BestTexts) {
+    let all = s.posted(terms)
+    let counts = std.Vec.filled<u32>(terms.len(), 0)
+    for row in rows {
+        let (from, to) = s.x.entries_of(row)
+        for entry in from..to {
+            let has_any = false
+            for i in 0..counts.len() { counts[i] = 0 }
+            for i in 0..all.len() { all[i].skip_to(entry); if all[i].at(all[i].next) == entry { counts[all[i].word] = all[i].often(); has_any = true } }
+            if has_any { best.see(row, s.w.score(blooddb.text.kept_length(s.x.length_of(entry)), counts)) }
+        }
+    }
+}
+
+/// The best texts of a part among the points in the scope.
+fn TextSearch.find(s: TextSearch, o: blooddb.shard.Opened, part: u64, terms: [Option<u32>], scope: Scope, mut best: BestTexts) {
+    if scope.is_all() { s.walk(terms, mut best, |_: u32| -> bool { true }); return }
+    if scope is .Passing(rule) {
+        let m = blooddb.filter.Matcher.new(rule, s.t, o.schema, o.parts[part].piece.fields)
+        let holders = 0u64
+        for t in terms { if t is .Some(term) { holders = holders + s.x.count_of(term) } }
+        if m.most() * ASKING >= holders { s.walk(terms, mut best, |row: u32| -> bool { m.has(row) }); return }
+        s.visit(terms, m.rows(), mut best)
+        return
+    }
+    s.visit(terms, scope.rows(o, part), mut best)
+}
+
+test "a list skips to the next text that isn't before another" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for _ in 0u64..50 {
+        let (bytes, entries, at): (Vec<u8>, Vec<u32>, u32) = ([], [], 0)
+        for _ in 0..random.below(60) { at = at + 1 + random.below(9).to_u32(); entries.push(at); bytes.push_u32_le(at) }
+        let p = Posted { word: 0, holders: bytes, counts: [], next: 0, count: entries.len(), most: 0.0 }
+        let wanted = 0u32
+        while wanted < at + 20 {
+            p.skip_to(wanted)
+            assert p.at(p.next) == (entries.find(|e: u32| -> bool { e >= wanted }) ?? blooddb.terms.NOTHING)
+            wanted = wanted + random.below(30).to_u32()
+        }
+    }
+}

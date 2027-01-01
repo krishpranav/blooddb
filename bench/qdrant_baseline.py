@@ -130,9 +130,7 @@ def fill(dataset, setup):
 
 def check_answers(dataset, server):
     """An exact search must find every true neighbour. If not, the test itself is broken."""
-    requests = load.build_requests(
-        "127.0.0.1", PORT, COLLECTION, dataset.queries[:100], LIMIT, {"exact": True}
-    )
+    requests = load.build_requests(PORT, COLLECTION, dataset.queries[:100], LIMIT, {"exact": True})
     exact = load.measure(requests, dataset.truth, LIMIT, server.pid, port=PORT, clients=4, seconds=1.0)
     if exact.recall < 0.999:
         raise RuntimeError(f"exact search found only {exact.recall:.1%} of the true neighbours")
@@ -152,7 +150,7 @@ def run_setup(dataset, name, busy_seconds, out):
             params = {"hnsw_ef": effort}
             if "search" in setup:
                 params["quantization"] = setup["search"]
-            requests = load.build_requests("127.0.0.1", PORT, COLLECTION, dataset.queries, LIMIT, params)
+            requests = load.build_requests(PORT, COLLECTION, dataset.queries, LIMIT, params)
             load.measure(requests, dataset.truth, LIMIT, server.pid, port=PORT, seconds=busy_seconds / 4)
             busy = load.measure(requests, dataset.truth, LIMIT, server.pid, port=PORT, seconds=busy_seconds)
             alone = load.measure(requests, dataset.truth, LIMIT, server.pid, port=PORT, clients=1, seconds=busy_seconds / 2)

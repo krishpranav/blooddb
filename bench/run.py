@@ -84,6 +84,20 @@ class Server:
         with urllib.request.urlopen(request, timeout=300) as response:
             return json.load(response)["result"]
 
+    def wait_until_calm(self, count):
+        """Wait until nothing is left to do for the `count` points of the collection."""
+        calm = 0
+        while calm < LOOKS:
+            info = self.ask("GET", f"/collections/{COLLECTION}")
+            # Servers may leave a few vectors without an index.
+            is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] > count / 2
+            calm = calm + 1 if is_done else 0
+            time.sleep(LOOK)
+        there = self.ask("POST", f"/collections/{COLLECTION}/points/count", {"exact": True})["count"]
+        if there != count:
+            raise RuntimeError(f"{self.kind} holds {there} points, expected {count}")
+        return info
+
     def stop(self):
         self.process.terminate()
         try:
@@ -111,17 +125,8 @@ def fill(server, dataset, metric, setup):
         COLLECTION, vectors=dataset.base, ids=range(len(dataset.base)), batch_size=256, parallel=4, wait=True
     )
     uploaded = time.perf_counter() - began
-    calm = 0
-    while calm < LOOKS:
-        info = server.ask("GET", f"/collections/{COLLECTION}")
-        # Servers may leave a few vectors without an index.
-        is_done = info["status"] == "green" and info["optimizer_status"] == "ok" and info["indexed_vectors_count"] > len(dataset.base) / 2
-        calm = calm + 1 if is_done else 0
-        time.sleep(LOOK)
+    info = server.wait_until_calm(len(dataset.base))
     ready = time.perf_counter() - began - LOOKS * LOOK
-    count = server.ask("POST", f"/collections/{COLLECTION}/points/count", {"exact": True})["count"]
-    if count != len(dataset.base):
-        raise RuntimeError(f"{server.kind} holds {count} points, expected {len(dataset.base)}")
     return uploaded, ready, info["segments_count"]
 
 
@@ -137,7 +142,7 @@ def memory_of(pid):
 
 
 def measure(server, dataset, params, seconds, clients=16):
-    requests = load.build_requests("127.0.0.1", server.port, COLLECTION, dataset.queries, LIMIT, params)
+    requests = load.build_requests(server.port, COLLECTION, dataset.queries, LIMIT, params)
     return load.measure(requests, dataset.truth, LIMIT, server.process.pid, port=server.port, clients=clients, seconds=seconds)
 
 

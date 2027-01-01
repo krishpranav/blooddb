@@ -1,0 +1,89 @@
+/// Putting points in the order of a field's values with the help of the field's index: its terms are in that
+/// order already.
+namespace blooddb.query
+
+/// An index, and what it's asked for.
+priv struct Ordered {
+    x: view blooddb.terms.FieldIndex,
+    t: blooddb.segment.Table,
+    part: u32,
+    /// The terms that the order may have.
+    from: u32,
+    to: u32,
+    is_float: bool,
+    rank: Rank,
+}
+
+/// The value that an index keeps as this term.
+priv fn Ordered.value(s: Ordered, term: u32) -> OrderValue {
+    let key = s.x.key(term)
+    if s.is_float { .Float(blooddb.terms.float_of(key)) } else { .Int(blooddb.terms.whole_of(key)) }
+}
+
+priv fn Ordered.hit(s: Ordered, row: u32, value: OrderValue) -> Hit {
+    Hit { spot: blooddb.shard.Spot { part: s.part, row }, id: s.t.id(row), version: 0, score: 1.0, order: .Some(value) }
+}
+
+/// Whether the values of two terms are the same. Only 0 and -0 are.
+priv fn Ordered.is_same(s: Ordered, a: u32, b: u32) -> bool { compare_values(s.value(a), s.value(b)) == .Equal }
+
+/// Goes through the values in order, until `limit` points are found. The points with one value come in the
+/// order of their ids.
+priv fn Ordered.walk(s: Ordered, m: blooddb.filter.Matcher, limit: u64, mut out: Vec<Hit>) {
+    if limit == 0 { return }
+    let (found, is_down) = (0u64, s.rank == .Highest)
+    // The rows that have the value of the last term, in the order in which they came.
+    let same: Vec<u32> = []
+    for n in 0..s.to - s.from {
+        let term = if is_down { s.to - 1 - n } else { s.from + n }
+        // With equal values, the ids of both decide.
+        let goes_on = n > 0 && s.is_same(term, if is_down { term + 1 } else { term - 1 })
+        if found >= limit && !goes_on { return }
+        let (value, holders) = (s.value(term), s.x.holders_of(term))
+        let (count, here) = (holders.len() / 4, 0u64)
+        if !goes_on { same.clear() }
+        let at = 0u64
+        let last: Option<u32> = .None
+        for i in 0..count {
+            let row = s.x.row_of(std.bytes.load_u32_le(holders, (if is_down { count - 1 - i } else { i }) * 4))
+            if last == .Some(row) || !s.t.is_visible(row) || !m.has(row) { continue }
+            last = .Some(row)
+            out.push(s.hit(row, value))
+            here = here + 1
+            // A point with 0 and -0 comes only once in the end.
+            while goes_on && at < same.len() && (if is_down { same[at] > row } else { same[at] < row }) { at = at + 1 }
+            if !goes_on || at == same.len() || same[at] != row { found = found + 1 }
+            if !goes_on { same.push(row) }
+            if here == limit { break }
+        }
+    }
+}
+
+/// All values of some rows.
+priv fn Ordered.gather(s: Ordered, rows: [u32], mut out: Vec<Hit>) {
+    for row in rows {
+        each_term(s.x, row, |term: u32| -> () { if term >= s.from && term < s.to { out.push(s.hit(row, s.value(term))) } })
+    }
+}
+
+/// The first `limit` points of a part in the order of a field, and maybe more.
+fn order_by_index(o: blooddb.shard.Opened, part: u64, x: blooddb.terms.FieldIndex, start: Start, rank: Rank, scope: Scope, limit: u64, mut out: Vec<Hit>) {
+    let c = match start { .Whole(range) => blooddb.filter.wholes_in(range, x), .Float(range) => blooddb.filter.floats_in(range, x) }
+    let s = Ordered { x, t: o.parts[part].table, part: part.to_u32(), from: c.from, to: c.to, is_float: start is .Float(_), rank }
+    if let_walk(o, part, s, scope, limit, mut out) { return }
+    s.gather(scope.rows(o, part), mut out)
+}
+
+/// Walks through the values, unless it's quicker to look at all points that count.
+priv fn let_walk(o: blooddb.shard.Opened, part: u64, s: Ordered, scope: Scope, limit: u64, mut out: Vec<Hit>) -> bool {
+    match scope {
+        .Those(_) => false,
+        .Passing(rule) => {
+            let m = blooddb.filter.Matcher.new(rule, s.t, o.schema, o.parts[part].piece.fields)
+            let most = m.most()
+            if most.saturating_mul(most) < limit.saturating_mul(s.t.count()) { return false }
+            s.walk(m, limit, mut out)
+            true
+        }
+    }
+}

@@ -190,7 +190,7 @@ priv fn truths(o: blooddb.shard.Opened, conditions: [blooddb.api.Condition], spo
         let k = 0u64
         while k < spots.len() {
             let part = spots[k].part
-            let matcher = blooddb.filter.Matcher.new(rule, o.parts[part.to_u64()].table, o.schema)
+            let matcher = blooddb.filter.Matcher.new(rule, o.parts[part.to_u64()].table, o.schema, o.parts[part.to_u64()].piece.fields)
             while k < spots.len() && spots[k].part == part { out[k * conditions.len() + i] = matcher.has(spots[k].row); k = k + 1 }
         }
     }

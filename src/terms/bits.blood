@@ -1,0 +1,30 @@
+/// A bit for each of many things.
+namespace blooddb.terms
+
+pub struct Bits { priv words: Vec<u64> }
+
+/// No bit is set at first.
+pub fn Bits.new(count: u64) -> Bits { Bits { words: std.Vec.filled<u64>(blooddb.math.steps(count, 64), 0) } }
+
+@inline
+pub fn Bits.set(mut b: Bits, i: u64) { let w = i / 64; b.words[w] = b.words[w] | 1u64 << (i % 64) }
+
+@inline
+pub fn Bits.has(b: Bits, i: u64) -> bool { b.words[i / 64] >> (i % 64) & 1 == 1 }
+
+/// Calls `f` for every bit that is set, in order.
+fn Bits.each(b: Bits, f: |u64| -> ()) {
+    for w in 0..b.words.len() {
+        let left = b.words[w]
+        while left != 0 { f(w * 64 + left.trailing_zeros()); left = left & (left - 1) }
+    }
+}
+
+test "bits are kept one by one" {
+    let b = Bits.new(200)
+    for i in [0u64, 63, 64, 130, 199] { b.set(i) }
+    let seen: Vec<u64> = []
+    b.each(|i: u64| -> () { seen.push(i) })
+    assert seen == [0u64, 63, 64, 130, 199].to_vec()
+    assert b.has(63) && !b.has(62) && b.has(199)
+}

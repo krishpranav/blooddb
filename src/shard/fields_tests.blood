@@ -1,0 +1,187 @@
+/// Indexes of payload fields that come, go and get lost.
+namespace blooddb.shard
+
+/// How many pieces with files there are, and how many of them have just the indexes that they should have.
+priv fn indexed(s: Shard) -> (u64, u64) {
+    let (saved, right) = (0u64, 0u64)
+    s.read(|o: Opened| -> () { for p in o.parts { if p.piece.is_saved { saved = saved + 1; if p.piece.has_fields(o.schema) { right = right + 1 } } } })
+    (saved, right)
+}
+
+priv fn files_like(end: str) -> u64 needs { std.sys.Fs } { names_in("/shard").count(|f: str| -> bool { std.text.ends_with(f, end) }) }
+
+/// Aims without any links.
+priv fn plain_aims() -> Aims { Aims { graphs: [], rules: Rules { enough: .None, most: .None, gone_share: 1.0, gone_least: 1000 } } }
+
+priv fn put_some(s: Shard, from: u64, count: u64) -> bool needs { std.sys.Fs, blooddb.disk.Files } {
+    let points: Vec<blooddb.segment.NewPoint> = [blooddb.segment.NewPoint { id: blooddb.api.PointId.number(id), payload: std.bytes.of_str("{\"a\":${id % 3},\"b\":$id}"), vectors: [] } for id in from..from + count]
+    (try s.apply(.Put { points, only: .None, mode: .All })) is .Ok(_)
+}
+
+priv fn set_schema(s: Shard, fields: [blooddb.field.FieldSpec]) -> bool needs { std.sys.Fs, blooddb.disk.Files } {
+    (try s.apply(.SetSchema(blooddb.segment.Schema { vectors: test_schema().vectors, fields: fields.to_vec() }))) is .Ok(_)
+}
+
+test "pieces get their indexes with the save, and others when the schema changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        let busy = Pace { is_calm: false, is_late: false }
+        assert put_some(s, 0, 30) && save_it(s) && put_some(s, 30, 7) && save_it(s)
+        assert indexed(s) == (2, 2) && files_like(".field") == 4
+        assert improve_all(s, plain_aims(), busy) == .Some(0)
+        // Another index for one field, none for the other. That changes no rows, and one piece after the other.
+        assert set_schema(s, [test_schema().fields[0].clone(), field_spec("b", 12, "float")])
+        assert indexed(s) == (2, 0) && !s.outlook(plain_aims()).is_behind
+        let rows: Vec<str> = [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".rows")]
+        assert improve_once(s, plain_aims(), busy, u64.MAX) == .Some(true) && indexed(s) == (2, 1)
+        assert improve_all(s, plain_aims(), busy) == .Some(1) && indexed(s) == (2, 2)
+        assert files_like(".field") == 4 && [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".rows")] == rows
+        let there = read_all(s)
+        s.close()
+        s = Shard.open("/shard")?
+        assert indexed(s) == (2, 2) && read_all(s) == there
+        // One merged piece has one index for each field.
+        assert improve_all(s, plain_aims(), Pace { is_calm: true, is_late: false }) is .Some(_)
+        assert put_some(s, 50, 20) && save_it(s) && improve_all(s, plain_aims(), Pace { is_calm: true, is_late: false }) is .Some(n) && n > 0
+        assert indexed(s) == (1, 1) && files_like(".field") == 2
+        assert set_schema(s, []) && improve_all(s, plain_aims(), busy) == .Some(1) && files_like(".field") == 0
+        assert read_all(s).len() == 57
+        s.close()
+    }
+}
+
+test "indexes that are lost or belong to something else are made again, and answers stay right" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        assert put_some(s, 0, 30) && save_it(s) && put_some(s, 30, 9) && save_it(s)
+        let there = read_all(s)
+        s.close()
+        let files: Vec<str> = [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".field")]
+        assert files.len() == 4
+        // One is damaged, one is gone, and two have changed places.
+        assert spoil("/shard/${files[0]}") && (try std.sys.Fs.remove("/shard/${files[1]}")) is .Ok(_)
+        s = Shard.open("/shard")?
+        assert indexed(s) == (2, 1) && read_all(s) == there
+        assert files_like(".field") == 2 && stray_files(s) == []
+        assert improve_all(s, plain_aims(), Pace { is_calm: false, is_late: false }) == .Some(1)
+        assert indexed(s) == (2, 2) && read_all(s) == there && files_like(".field") == 4
+        s.close()
+        let (large, small) = (std.sys.Fs.read("/shard/${files[2]}")?, std.sys.Fs.read("/shard/${files[3]}")?)
+        std.sys.Fs.write("/shard/${files[2]}", small)?
+        std.sys.Fs.write("/shard/${files[3]}", large)?
+        s = Shard.open("/shard")?
+        assert read_all(s) == there
+        s.close()
+    }
+}
+
+test "links stay as they are when only an index is missing" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let (random, m) = (std.rand.seeded(8), Model { points: [] })
+        let s = Shard.create("/shard", test_schema())?
+        for _ in 0u64..40 { assert is_done(s, mut m, mut random) }
+        let calm = Pace { is_calm: true, is_late: false }
+        assert improve_all(s, tiny_aims(), calm) is .Some(n) && n > 0 && links_of(s) is .Some(l) && l.1 == 1
+        let graphs: Vec<str> = [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".graph")]
+        assert set_schema(s, [field_spec("b", 99, "float")])
+        assert improve_all(s, tiny_aims(), calm) == .Some(1) && links_of(s) is .Some(l) && l.1 == 1
+        assert [f.clone() for f in names_in("/shard") if std.text.ends_with(f, ".graph")] == graphs && indexed(s) == (1, 1)
+        assert read_all(s) == m.points
+        s.close()
+    }
+}
+
+/// The files that a shard without any work left has for nothing.
+priv fn stray_files(s: Shard) -> Vec<str> needs { std.sys.Fs } {
+    let m = std.sync.Mutex.with<Manifest, Manifest>(s.saved, |mut m: Manifest| -> Manifest { m.clone() })
+    let kept: Vec<str> = ["manifest.json"]
+    for p in m.pieces {
+        kept.push("${p.number}.rows")
+        for g in p.graphs { kept.push("${g.file}.graph") }
+        for f in p.fields { kept.push("${f.file}.field") }
+    }
+    if m.gone is .Some(n) { kept.push("$n.gone") }
+    [f.clone() for f in names_in("/shard") if !kept.contains(f) && !std.text.ends_with(f, ".log")]
+}
+
+test "no file stays that nobody needs" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        let m = Model { points: [] }
+        for _ in 0u64..120 {
+            assert is_done(s, mut m, mut random)
+            let kind = random.below(6)
+            if kind == 0 { assert save_it(s) }
+            if kind == 1 || kind == 2 {
+                let all_right = true
+                let did: Option<bool> = try s.improve_while(tiny_aims(), some_pace(mut random), u64.MAX, || -> () {
+                    for _ in 0..random.below(8) { all_right = all_right && is_done(s, mut m, mut random) }
+                    if random.below(2) == 0 { all_right = all_right && save_it(s) }
+                })
+                assert all_right && did is .Some(_) && save_it(s)
+                assert stray_files(s) == []
+            }
+            if kind == 3 {
+                s.close()
+                s = Shard.open("/shard")?
+                assert stray_files(s) == [] && read_all(s) == m.points
+            }
+        }
+        s.close()
+    }
+}
+
+test "an index of another piece isn't taken for that of this one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        assert put_some(s, 0, 30) && save_it(s) && put_some(s, 30, 9) && save_it(s)
+        let there = read_all(s)
+        let files: Vec<u64> = []
+        s.read(|o: Opened| -> () { files = [p.piece.field_file(test_schema().fields[0].mark) ?? 0 for p in o.parts] })
+        s.close()
+        std.sys.Fs.write("/shard/${files[1]}.field", std.sys.Fs.read("/shard/${files[0]}.field")?)?
+        s = Shard.open("/shard")?
+        assert indexed(s) == (2, 1) && read_all(s) == there
+        s.close()
+    }
+}
+
+/// Saves or improves a shard while the disk fails at the moment `n`. Tells whether that failed, and which
+/// files stayed for nothing. None if something else went wrong.
+priv fn fail_once(n: u64, is_saving: bool) -> Option<(bool, Vec<str>)> needs { std.sim.Disk, std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+    let made: Option<Shard> = try Shard.create("/shard", test_schema())
+    let s = match move made { .None => return .None, .Some(x) => move x }
+    let is_ready = put_some(s, 0, 20) && save_it(s) && set_schema(s, [field_spec("b", 12, "float"), field_spec("a", 13, "keyword")]) && put_some(s, 20, 20)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+    let did_work = if is_saving { save_it(s) } else { improve_once(s, plain_aims(), Pace { is_calm: false, is_late: false }, u64.MAX) is .Some(_) }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let used: Vec<u64> = []
+    s.read(|o: Opened| -> () { for p in o.parts { used.append_cloned(p.piece.files()) } })
+    let stray: Vec<str> = [f.clone() for f in stray_files(s) if !used.any(|n: u64| -> bool { std.text.starts_with(f, "$n.") })]
+    s.close()
+    if is_ready { .Some((!did_work, stray)) } else { .None }
+}
+
+test "a save or some work that fails leaves no files behind" {
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        for is_saving in [true, false] {
+            let failures = 0u64
+            for n in 1u64..60 {
+                let _ = std.sim.Disk.run(.Reset)?
+                let (has_failed, stray) = fail_once(n, is_saving) ?? (false, ["something else"])
+                if !has_failed { assert stray != ["something else"]; continue }
+                failures = failures + 1
+                // If it was the manifest that failed, it can be there all the same. So all files have to stay.
+                if stray.any(|f: str| -> bool { std.text.ends_with(f, ".rows") }) { continue }
+                assert stray == []
+            }
+            assert failures > 10
+        }
+    }
+}

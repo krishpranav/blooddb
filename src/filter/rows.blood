@@ -1,0 +1,170 @@
+/// Finding all rows that a rule lets through.
+///
+/// Every check that an index answers tells how many rows pass it at most, and which ones. The rows of the
+/// strictest one are looked at, and all others aren't.
+namespace blooddb.filter
+
+/// Where the entries that may pass a rule come from.
+@derive(Copy, Eq, Show)
+priv enum Origin {
+    All,
+    /// One of those that must hold.
+    Must(u64),
+    Should,
+    Few,
+}
+
+/// At most how many entries pass the check, out of `all`.
+priv fn Matcher.most_of(m: Matcher, c: Check, all: u64) -> u64 {
+    match c {
+        .Field(f) => if m.is_answered(f.slot) { m.answers[f.slot.to_u64()].most(m.fields, all) } else { all },
+        .Nested { rule, slot, .. } => if m.is_answered(slot) { m.most_entries(rule, m.answers[slot.to_u64()], all) } else { all },
+        .Ids(ids) => std.num.min<u64>(ids.len(), all),
+        .Group(rule) => m.origin(rule, all).1,
+        .Never => 0,
+        .HasVector(_) | .Slice { .. } => all,
+    }
+}
+
+priv fn Matcher.most_entries(m: Matcher, rule: Rule, a: Answer, all: u64) -> u64 {
+    if a is .Entries { at } { std.num.min<u64>(m.origin(rule, m.fields[at].entries).1, all) } else { all }
+}
+
+priv fn Matcher.most_together(m: Matcher, checks: [Check], all: u64) -> u64 {
+    let n = 0u64
+    for c in checks { n = n.saturating_add(m.most_of(c, all)) }
+    std.num.min<u64>(n, all)
+}
+
+/// The best origin for a rule, and how many of `all` entries it has at most.
+priv fn Matcher.origin(m: Matcher, rule: Rule, all: u64) -> (Origin, u64) {
+    let best: (Origin, u64) = (.All, all)
+    for i in 0..rule.must.len() { let n = m.most_of(rule.must[i], all); if n < best.1 { best = (.Must(i), n) } }
+    if rule.should.len() > 0 { let n = m.most_together(rule.should, all); if n < best.1 { best = (.Should, n) } }
+    if rule.few_count > 0 { let n = m.most_together(rule.few, all); if n < best.1 { best = (.Few, n) } }
+    best
+}
+
+/// At most how many rows the rule lets through, as far as indexes know.
+pub fn Matcher.most(m: Matcher) -> u64 { m.origin(m.rule, m.table.count()).1 }
+
+/// Leaves only entries for which a check holds, or for which it doesn't. False if it takes more than one
+/// look at an index to know.
+priv fn Matcher.narrow(m: Matcher, c: Check, is_wanted: bool, mut entries: Vec<u32>) -> bool {
+    if c is .Field(f) && m.is_answered(f.slot) {
+        if m.answers[f.slot.to_u64()] is .Terms { at, choice, .. } { m.fields[at].keep_any(mut entries, choice, is_wanted); return true }
+    }
+    false
+}
+
+/// Leaves out entries that don't pass the whole rule, as far as that's quickly done for all of them at once.
+/// They come from `origin`, and `is_exact` says whether that one holds for all of them.
+priv fn Matcher.narrow_all(m: Matcher, rule: Rule, origin: Origin, move found: Found) -> Found {
+    let Found { entries, is_exact } = move found
+    let is_sure = true
+    for i in 0..rule.must.len() { if !(is_exact && origin == .Must(i)) && !m.narrow(rule.must[i], true, mut entries) { is_sure = false } }
+    for c in rule.must_not { if !m.narrow(c, false, mut entries) { is_sure = false } }
+    if rule.should.len() > 0 && !(is_exact && origin == .Should) { is_sure = false }
+    if rule.few_count > 0 && !(is_exact && origin == .Few && rule.few_count == 1) { is_sure = false }
+    Found { entries, is_exact: is_sure }
+}
+
+/// The entries out of `all` that may pass a rule.
+priv fn Matcher.find(m: Matcher, rule: Rule, all: u64) -> Found {
+    let (origin, _) = m.origin(rule, all)
+    m.narrow_all(rule, origin, match origin {
+        .All => Found { entries: [i for i in 0..all.to_u32()], is_exact: true },
+        .Must(i) => m.find_for(rule.must[i], all),
+        .Should => m.find_any(rule.should, all),
+        .Few => m.find_any(rule.few, all),
+    })
+}
+
+/// The entries that may pass any of the checks.
+priv fn Matcher.find_any(m: Matcher, checks: [Check], all: u64) -> Found {
+    if checks.len() == 1 { return m.find_for(checks[0], all) }
+    let (out, is_exact): (Vec<u32>, bool) = ([], true)
+    for c in checks {
+        let Found { entries, is_exact: is_this } = m.find_for(c, all)
+        is_exact = is_exact && is_this
+        out.append_cloned(entries)
+    }
+    Found { entries: blooddb.terms.each_once(move out, all), is_exact }
+}
+
+priv fn Matcher.find_for(m: Matcher, c: Check, all: u64) -> Found {
+    match c {
+        .Field(f) => if m.is_answered(f.slot) { return m.answers[f.slot.to_u64()].entries(m.fields, all) },
+        .Nested { rule, slot, .. } => if m.is_answered(slot) { return m.find_rows(rule, m.answers[slot.to_u64()], all) },
+        .Ids(ids) => {
+            // Ids and rows are in the same order.
+            let rows: Vec<u32> = []
+            for id in ids { if m.table.find(id) is .Some(row) { rows.push(row) } }
+            return Found { entries: rows, is_exact: true }
+        }
+        .Group(rule) => return m.find(rule, all),
+        .Never => return Found { entries: [], is_exact: true },
+        .HasVector(_) | .Slice { .. } => (),
+    }
+    Found { entries: [i for i in 0..all.to_u32()], is_exact: false }
+}
+
+/// The rows that have an entry which passes the rule.
+priv fn Matcher.find_rows(m: Matcher, rule: Rule, a: Answer, all: u64) -> Found {
+    if a is .Entries { at } {
+        let x: view blooddb.terms.FieldIndex = m.fields[at]
+        let found = m.find(rule, x.entries)
+        let rows: Vec<u32> = []
+        for e in found.entries {
+            let row = x.row_of(e)
+            if (rows.len() == 0 || rows[rows.len() - 1] != row) && (found.is_exact || m.entry_passes(rule, e)) { rows.push(row) }
+        }
+        return Found { entries: rows, is_exact: true }
+    }
+    Found { entries: [i for i in 0..all.to_u32()], is_exact: false }
+}
+
+/// All rows that can be seen and that the rule lets through, in order.
+pub fn Matcher.rows(m: Matcher) -> Vec<u32> {
+    let found = m.find(m.rule, m.table.count())
+    if found.is_exact && m.table.is_whole() { return found.entries }
+    [row for row in found.entries if m.table.is_visible(row) && (found.is_exact || m.has(row))]
+}
+
+/// The first `limit` of [[Matcher.rows]] from the row `from` on.
+pub fn Matcher.first(m: Matcher, from: u32, limit: u64) -> Vec<u32> {
+    let (count, most) = (m.table.count(), m.most())
+    // If few rows pass, it takes long to come across so many of them, but not to list them all.
+    if most.saturating_mul(most) < limit.saturating_mul(count) {
+        let all = m.rows()
+        let start = all.view_of().partition_point(|row: u32| -> bool { row < from })
+        return all[start..std.num.min<u64>(start.saturating_add(limit), all.len())].to_vec()
+    }
+    let out: Vec<u32> = []
+    for row in from..count.to_u32() {
+        if out.len() == limit { break }
+        if m.table.is_visible(row) && m.has(row) { out.push(row) }
+    }
+    out
+}
+
+/// How many rows that can be seen the rule lets through.
+pub fn Matcher.count(m: Matcher) -> u64 {
+    if m.rule.is_all() { return m.table.visible_count() }
+    let has_one = m.rule.must.len() == 1 && m.rule.must_not.len() == 0 && m.rule.should.len() == 0 && m.rule.few_count == 0
+    if m.table.is_whole() && has_one { if m.exactly(m.rule.must[0]) is .Some(n) { return n } }
+    m.rows().len()
+}
+
+/// How many rows pass a check, if an index knows that without looking at any of them.
+priv fn Matcher.exactly(m: Matcher, c: Check) -> Option<u64> {
+    if c is .Field(f) {
+        if !m.is_answered(f.slot) { return .None }
+        match m.answers[f.slot.to_u64()] {
+            .Terms { at, choice, holders } => if m.fields[at].is_single() || choice.len(m.fields[at].terms) <= 1 { return .Some(holders) },
+            .Marked { .. } => return .Some(m.answers[f.slot.to_u64()].most(m.fields, m.table.count())),
+            _ => (),
+        }
+    }
+    .None
+}

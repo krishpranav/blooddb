@@ -29,7 +29,24 @@ class Result:
     searches: int
 
 
-def build_requests(host, port, collection, queries, limit, params, query_filter=None):
+@dataclass(frozen=True)
+class Sent:
+    """What came of sending requests for a while."""
+
+    elapsed: float
+    times: np.ndarray
+    answers: dict
+    cpu: float
+
+
+def request(port, path, body):
+    """The bytes of one request."""
+    payload = json.dumps(body).encode()
+    head = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n"
+    return head.encode() + payload
+
+
+def build_requests(port, collection, queries, limit, params, query_filter=None):
     requests = []
     for query in queries:
         body = {"query": [float(x) for x in query], "limit": limit, "with_payload": False}
@@ -37,12 +54,7 @@ def build_requests(host, port, collection, queries, limit, params, query_filter=
             body["params"] = params
         if query_filter:
             body["filter"] = query_filter
-        payload = json.dumps(body).encode()
-        head = (
-            f"POST /collections/{collection}/points/query HTTP/1.1\r\nHost: {host}:{port}\r\n"
-            f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n"
-        )
-        requests.append(head.encode() + payload)
+        requests.append(request(port, f"/collections/{collection}/points/query", body))
     return requests
 
 
@@ -75,8 +87,8 @@ def ids_in(body):
     return [point["id"] for point in json.loads(body)["result"]["points"]]
 
 
-def measure(requests, truth, limit, server_pid, port=6333, clients=16, seconds=5.0):
-    """Run `clients` connections for `seconds` and return a Result."""
+def send(requests, server_pid, port=6333, clients=16, seconds=5.0):
+    """Send the requests over and over on `clients` connections."""
     if not SENDER.exists():
         raise RuntimeError(f"build the sender first: blood build blooddb.tools.send.main -o {SENDER}")
     server = psutil.Process(server_pid)
@@ -90,14 +102,20 @@ def measure(requests, truth, limit, server_pid, port=6333, clients=16, seconds=5
         )
         cpu_used = sum(server.cpu_times()[:2]) - cpu_before
         elapsed, times, answers = read_answers(answers_file)
-    hits = [len(set(ids_in(b)[:limit]) & set(truth[i][:limit].tolist())) for i, b in answers.items()]
+    return Sent(elapsed, times, answers, cpu_used)
+
+
+def measure(requests, truth, limit, server_pid, port=6333, clients=16, seconds=5.0):
+    """Run `clients` connections for `seconds` and return a Result."""
+    sent = send(requests, server_pid, port, clients, seconds)
+    hits = [len(set(ids_in(b)[:limit]) & set(truth[i][:limit].tolist())) for i, b in sent.answers.items()]
     return Result(
         recall=float(np.mean(hits)) / limit,
-        qps=len(times) / elapsed,
-        p50_ms=float(np.percentile(times, 50)) / 1e6,
-        p99_ms=float(np.percentile(times, 99)) / 1e6,
-        server_cpu_us=cpu_used * 1e6 / len(times),
-        searches=len(times),
+        qps=len(sent.times) / sent.elapsed,
+        p50_ms=float(np.percentile(sent.times, 50)) / 1e6,
+        p99_ms=float(np.percentile(sent.times, 99)) / 1e6,
+        server_cpu_us=sent.cpu * 1e6 / len(sent.times),
+        searches=len(sent.times),
     )
 
 

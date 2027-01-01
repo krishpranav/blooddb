@@ -1,0 +1,97 @@
+/// The indexes of payload fields that a piece has in files.
+///
+/// Each of them only says again what the payloads say. So one that's missing or can't be read costs time,
+/// but never an answer: conditions go by the payloads until there's a new one.
+namespace blooddb.shard
+
+/// An index that a new piece gets.
+struct FieldWish {
+    spec: blooddb.field.FieldSpec,
+    file: u64,
+    /// Whether the file is there already, for the same rows.
+    is_there: bool,
+}
+
+/// A file with an index of the field that has the mark `of`, see [[blooddb.field.FieldSpec.mark]].
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+struct SavedField { of: u64, file: u64 }
+
+/// The indexes of a new piece, and the marks of fields that have too many values for one.
+struct Indexed { fields: Vec<blooddb.terms.FieldIndex>, unfit: Vec<u64> }
+
+/// The payloads of a segment.
+priv struct PayloadsOf { table: blooddb.segment.Table }
+
+impl blooddb.terms.Source for PayloadsOf {
+    fn count(s: PayloadsOf) -> u64 { s.table.count() }
+    fn payload(s: PayloadsOf, row: u64) -> [u8] { s.table.payload(row.to_u32()) }
+}
+
+/// The file with the index that a piece has of a field.
+fn Piece.field_file(p: Piece, of: u64) -> Option<u64> { let file = p.fields[p.field_at(of)?].file; .Some(file) }
+
+/// Whether a piece with files has just those indexes that it should have.
+fn Piece.has_fields(p: Piece, schema: blooddb.segment.Schema) -> bool {
+    p.fields.len() + p.unfit.len() == schema.fields.len() && schema.fields.all(|f: blooddb.field.FieldSpec| -> bool { p.field_file(f.mark) is .Some(_) || p.unfit.contains(f.mark) })
+}
+
+/// Indexes for everything that the schema wants, in files of their own. Those that `old` has stay.
+fn Writer.wish_fields(mut w: Writer, schema: blooddb.segment.Schema, old: Option<view Piece>) -> Vec<FieldWish> {
+    let out: Vec<FieldWish> = []
+    for spec in schema.fields {
+        let (there, is_unfit): (Option<u64>, bool) = match old { .Some(p) => (p.field_file(spec.mark), p.unfit.contains(spec.mark)), .None => (.None, false) }
+        if !is_unfit { out.push(FieldWish { spec: spec.clone(), file: there ?? w.new_number(), is_there: there is .Some(_) }) }
+    }
+    out
+}
+
+/// Opens the index of a field for these rows.
+fn Home.open_field(h: Home, file: u64, spec: blooddb.field.FieldSpec, rows: blooddb.segment.Segment) -> blooddb.terms.FieldIndex needs { blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(file, "field")
+    let x = try { blooddb.terms.FieldIndex.new(h.open_parts(file, "field")?, spec.mark, file)? } catch {
+        Trouble { why } => fail Trouble { why },
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+    if x.rows != rows.count { fail Trouble { why: "there's an index of other rows: $path" } }
+    x
+}
+
+/// Writes the index of a field. False if it has too many values for one.
+priv fn Home.write_field(h: Home, file: u64, spec: blooddb.field.FieldSpec, rows: blooddb.segment.Segment) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(file, "field")
+    try { write_field_file(path, spec, rows)? } catch {
+        std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+}
+
+priv fn write_field_file(path: str, spec: blooddb.field.FieldSpec, rows: blooddb.segment.Segment) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.to_file(path)?
+    match try fits_into(mut w, spec, rows) {
+        .Ok(true) => { let _ = w.finish(.Often)?; true }
+        .Ok(false) => { w.abandon(); false }
+        .Err(e) => { w.abandon(); fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    }
+}
+
+priv fn fits_into(mut w: blooddb.disk.PartsWriter, spec: blooddb.field.FieldSpec, rows: blooddb.segment.Segment) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { blooddb.terms.write<PayloadsOf>(PayloadsOf { table: rows.table(0) }, spec, mut w)?; true } catch {
+        blooddb.terms.TooMany { .. } => false,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+}
+
+/// Makes the indexes of a new piece, or opens those that are there. None if it had to stop.
+fn Home.index_fields(h: Home, rows: blooddb.segment.Segment, wishes: [FieldWish], stop: blooddb.graph.Stopper) -> Option<Indexed> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let out = Indexed { fields: [], unfit: [] }
+    for x in wishes {
+        if stop.is_set() { return .None }
+        if x.is_there { if (try h.open_field(x.file, x.spec, rows)) is .Ok(there) { out.fields.push(there); continue } }
+        if !h.write_field(x.file, x.spec, rows)? { out.unfit.push(x.spec.mark); continue }
+        out.fields.push(h.open_field(x.file, x.spec, rows)?)
+    }
+    .Some(out)
+}
+
+/// Removes the files of indexes that were made for nothing.
+fn Home.remove_fields(h: Home, wishes: [FieldWish]) needs { std.sys.Fs } { h.remove([Named { number: x.file, kind: "field" } for x in wishes if !x.is_there]) }

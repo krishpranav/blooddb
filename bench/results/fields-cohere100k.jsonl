@@ -1,0 +1,66 @@
+{"round": 1, "server": "blooddb", "request": "count, 0.1% match", "qps": 115318.9, "p99_ms": 0.2003, "alone_p50_ms": 0.0207}
+{"round": 1, "server": "blooddb", "request": "count, 10% match", "qps": 114641.0, "p99_ms": 0.2011, "alone_p50_ms": 0.0204}
+{"round": 1, "server": "blooddb", "request": "count, two conditions", "qps": 97186.3, "p99_ms": 0.4935, "alone_p50_ms": 0.0555}
+{"round": 1, "server": "blooddb", "request": "page of 10, 0.1% match", "qps": 112991.0, "p99_ms": 0.2064, "alone_p50_ms": 0.0234}
+{"round": 1, "server": "blooddb", "request": "page of 10 in order", "qps": 113388.4, "p99_ms": 0.2049, "alone_p50_ms": 0.0234}
+{"round": 1, "server": "blooddb", "request": "page of 10 in order, 10% match", "qps": 111283.2, "p99_ms": 0.2182, "alone_p50_ms": 0.0334}
+{"round": 1, "server": "blooddb", "request": "facet of 100 values", "qps": 111397.4, "p99_ms": 0.2318, "alone_p50_ms": 0.028}
+{"round": 1, "server": "blooddb", "request": "facet of 100 values, exact", "qps": 112518.0, "p99_ms": 0.2088, "alone_p50_ms": 0.0279}
+{"round": 1, "server": "blooddb", "request": "facet, 10% match", "qps": 47642.7, "p99_ms": 1.3402, "alone_p50_ms": 0.1295}
+{"round": 1, "server": "blooddb", "request": "facet, 10% match, exact", "qps": 47957.2, "p99_ms": 1.3656, "alone_p50_ms": 0.13}
+{"round": 1, "server": "blooddb", "request": "best texts for 2 words", "qps": 55743.6, "p99_ms": 1.2069, "alone_p50_ms": 0.0866}
+{"round": 1, "server": "qdrant", "request": "count, 0.1% match", "qps": 9314.4, "p99_ms": 3.3023, "alone_p50_ms": 0.0726}
+{"round": 1, "server": "qdrant", "request": "count, 10% match", "qps": 2553.7, "p99_ms": 16.9701, "alone_p50_ms": 0.3979}
+{"round": 1, "server": "qdrant", "request": "count, two conditions", "qps": 4827.9, "p99_ms": 11.1494, "alone_p50_ms": 0.45}
+{"round": 1, "server": "qdrant", "request": "page of 10, 0.1% match", "qps": 10363.4, "p99_ms": 3.731, "alone_p50_ms": 0.104}
+{"round": 1, "server": "qdrant", "request": "page of 10 in order", "qps": 18110.2, "p99_ms": 2.0555, "alone_p50_ms": 0.0808}
+{"round": 1, "server": "qdrant", "request": "page of 10 in order, 10% match", "qps": 7470.7, "p99_ms": 5.7126, "alone_p50_ms": 0.1159}
+{"round": 1, "server": "qdrant", "request": "facet of 100 values", "qps": 4689.8, "p99_ms": 10.8283, "alone_p50_ms": 0.1498}
+{"round": 1, "server": "qdrant", "request": "facet of 100 values, exact", "qps": 78.0, "p99_ms": 432.6033, "alone_p50_ms": 13.0835}
+{"round": 1, "server": "qdrant", "request": "facet, 10% match", "qps": 176.8, "p99_ms": 185.1915, "alone_p50_ms": 1.327}
+{"round": 1, "server": "qdrant", "request": "facet, 10% match, exact", "qps": 43.9, "p99_ms": 557.1845, "alone_p50_ms": 14.9183}
+{"round": 1, "server": "qdrant", "request": "best texts for 2 words", "qps": 12935.9, "p99_ms": 5.0453, "alone_p50_ms": 0.1564}
+{"round": 2, "server": "qdrant", "request": "count, 0.1% match", "qps": 9041.6, "p99_ms": 3.3838, "alone_p50_ms": 0.073}
+{"round": 2, "server": "qdrant", "request": "count, 10% match", "qps": 2507.6, "p99_ms": 16.4093, "alone_p50_ms": 0.4008}
+{"round": 2, "server": "qdrant", "request": "count, two conditions", "qps": 4675.2, "p99_ms": 12.142, "alone_p50_ms": 0.4505}
+{"round": 2, "server": "qdrant", "request": "page of 10, 0.1% match", "qps": 10100.3, "p99_ms": 3.7006, "alone_p50_ms": 0.1043}
+{"round": 2, "server": "qdrant", "request": "page of 10 in order", "qps": 17661.0, "p99_ms": 2.0455, "alone_p50_ms": 0.0907}
+{"round": 2, "server": "qdrant", "request": "page of 10 in order, 10% match", "qps": 7338.5, "p99_ms": 5.6276, "alone_p50_ms": 0.117}
+{"round": 2, "server": "qdrant", "request": "facet of 100 values", "qps": 4675.7, "p99_ms": 9.5417, "alone_p50_ms": 0.1491}
+{"round": 2, "server": "qdrant", "request": "facet of 100 values, exact", "qps": 79.9, "p99_ms": 366.8042, "alone_p50_ms": 12.9724}
+{"round": 2, "server": "qdrant", "request": "facet, 10% match", "qps": 173.3, "p99_ms": 179.585, "alone_p50_ms": 1.4007}
+{"round": 2, "server": "qdrant", "request": "facet, 10% match, exact", "qps": 43.2, "p99_ms": 624.816, "alone_p50_ms": 14.8826}
+{"round": 2, "server": "qdrant", "request": "best texts for 2 words", "qps": 11619.1, "p99_ms": 3.5047, "alone_p50_ms": 0.1678}
+{"round": 2, "server": "blooddb", "request": "count, 0.1% match", "qps": 120373.6, "p99_ms": 0.23, "alone_p50_ms": 0.0205}
+{"round": 2, "server": "blooddb", "request": "count, 10% match", "qps": 122021.3, "p99_ms": 0.1925, "alone_p50_ms": 0.0202}
+{"round": 2, "server": "blooddb", "request": "count, two conditions", "qps": 100345.7, "p99_ms": 0.4227, "alone_p50_ms": 0.0554}
+{"round": 2, "server": "blooddb", "request": "page of 10, 0.1% match", "qps": 118642.4, "p99_ms": 0.2009, "alone_p50_ms": 0.023}
+{"round": 2, "server": "blooddb", "request": "page of 10 in order", "qps": 118562.8, "p99_ms": 0.2343, "alone_p50_ms": 0.0236}
+{"round": 2, "server": "blooddb", "request": "page of 10 in order, 10% match", "qps": 113082.1, "p99_ms": 0.2522, "alone_p50_ms": 0.0334}
+{"round": 2, "server": "blooddb", "request": "facet of 100 values", "qps": 117459.0, "p99_ms": 0.1998, "alone_p50_ms": 0.0278}
+{"round": 2, "server": "blooddb", "request": "facet of 100 values, exact", "qps": 116864.6, "p99_ms": 0.2062, "alone_p50_ms": 0.0279}
+{"round": 2, "server": "blooddb", "request": "facet, 10% match", "qps": 51397.1, "p99_ms": 0.8668, "alone_p50_ms": 0.1288}
+{"round": 2, "server": "blooddb", "request": "facet, 10% match, exact", "qps": 51148.6, "p99_ms": 0.9354, "alone_p50_ms": 0.1294}
+{"round": 2, "server": "blooddb", "request": "best texts for 2 words", "qps": 60186.2, "p99_ms": 1.1098, "alone_p50_ms": 0.0832}
+{"round": 3, "server": "blooddb", "request": "count, 0.1% match", "qps": 119490.4, "p99_ms": 0.1905, "alone_p50_ms": 0.021}
+{"round": 3, "server": "blooddb", "request": "count, 10% match", "qps": 119725.9, "p99_ms": 0.1888, "alone_p50_ms": 0.0205}
+{"round": 3, "server": "blooddb", "request": "count, two conditions", "qps": 99149.5, "p99_ms": 0.6781, "alone_p50_ms": 0.0553}
+{"round": 3, "server": "blooddb", "request": "page of 10, 0.1% match", "qps": 115526.0, "p99_ms": 0.204, "alone_p50_ms": 0.0234}
+{"round": 3, "server": "blooddb", "request": "page of 10 in order", "qps": 117801.0, "p99_ms": 0.1974, "alone_p50_ms": 0.0232}
+{"round": 3, "server": "blooddb", "request": "page of 10 in order, 10% match", "qps": 115844.5, "p99_ms": 0.2171, "alone_p50_ms": 0.0333}
+{"round": 3, "server": "blooddb", "request": "facet of 100 values", "qps": 116556.4, "p99_ms": 0.2057, "alone_p50_ms": 0.0277}
+{"round": 3, "server": "blooddb", "request": "facet of 100 values, exact", "qps": 116621.8, "p99_ms": 0.2043, "alone_p50_ms": 0.0278}
+{"round": 3, "server": "blooddb", "request": "facet, 10% match", "qps": 49046.8, "p99_ms": 1.2982, "alone_p50_ms": 0.13}
+{"round": 3, "server": "blooddb", "request": "facet, 10% match, exact", "qps": 48377.7, "p99_ms": 1.6423, "alone_p50_ms": 0.1306}
+{"round": 3, "server": "blooddb", "request": "best texts for 2 words", "qps": 58150.8, "p99_ms": 1.3678, "alone_p50_ms": 0.0847}
+{"round": 3, "server": "qdrant", "request": "count, 0.1% match", "qps": 9410.3, "p99_ms": 3.2909, "alone_p50_ms": 0.0725}
+{"round": 3, "server": "qdrant", "request": "count, 10% match", "qps": 2550.6, "p99_ms": 16.0753, "alone_p50_ms": 0.3975}
+{"round": 3, "server": "qdrant", "request": "count, two conditions", "qps": 4797.1, "p99_ms": 12.2254, "alone_p50_ms": 0.4526}
+{"round": 3, "server": "qdrant", "request": "page of 10, 0.1% match", "qps": 10297.6, "p99_ms": 3.6187, "alone_p50_ms": 0.1036}
+{"round": 3, "server": "qdrant", "request": "page of 10 in order", "qps": 17054.2, "p99_ms": 2.1026, "alone_p50_ms": 0.081}
+{"round": 3, "server": "qdrant", "request": "page of 10 in order, 10% match", "qps": 7296.4, "p99_ms": 5.8198, "alone_p50_ms": 0.1172}
+{"round": 3, "server": "qdrant", "request": "facet of 100 values", "qps": 4753.0, "p99_ms": 10.6691, "alone_p50_ms": 0.1488}
+{"round": 3, "server": "qdrant", "request": "facet of 100 values, exact", "qps": 76.9, "p99_ms": 395.594, "alone_p50_ms": 13.0595}
+{"round": 3, "server": "qdrant", "request": "facet, 10% match", "qps": 176.1, "p99_ms": 156.6181, "alone_p50_ms": 1.3283}
+{"round": 3, "server": "qdrant", "request": "facet, 10% match, exact", "qps": 45.4, "p99_ms": 558.0747, "alone_p50_ms": 14.0411}
+{"round": 3, "server": "qdrant", "request": "best texts for 2 words", "qps": 11766.6, "p99_ms": 3.732, "alone_p50_ms": 0.1574}

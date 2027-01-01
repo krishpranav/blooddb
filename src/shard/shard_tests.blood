@@ -12,8 +12,36 @@ priv fn test_schema() -> blooddb.segment.Schema {
             blooddb.segment.VectorSpec { name: "", number: 0, form: .Dense { dim: 2, metric: .Dot, number: .F32, is_multi: false } },
             blooddb.segment.VectorSpec { name: "s", number: 4, form: .Sparse { number: .F32 } },
         ],
-        fields: [],
+        fields: [field_spec("a", 10, "integer"), field_spec("c[]", 11, "integer")],
     }
+}
+
+priv fn field_spec(path: str, number: u32, kind: str) -> blooddb.field.FieldSpec {
+    let schema = blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str("\"$kind\"")) ?? blooddb.api.PayloadFieldSchema.FieldType(.Keyword)
+    blooddb.field.FieldSpec.new(blooddb.api.Path.parse(path) ?? blooddb.api.Path.key(path), number, schema)
+}
+
+/// The schema of the tests with other indexes.
+priv fn other_schema(mut random: std.rand.Rng, op: u64) -> blooddb.segment.Schema {
+    if random.below(3) == 0 { return test_schema() }
+    let fields: Vec<blooddb.field.FieldSpec> = []
+    for (path, kind) in [("a", "integer"), ("a", "keyword"), ("b", "float"), ("c", "integer")] {
+        if random.below(2) == 0 && !fields.any(|f: blooddb.field.FieldSpec| -> bool { f.path.text() == path }) { fields.push(field_spec(path, (op * 4 + fields.len() + 20).to_u32(), kind)) }
+    }
+    blooddb.segment.Schema { vectors: test_schema().vectors, fields }
+}
+
+/// Whether filters let the same rows through with the indexes of the pieces and without them.
+priv fn has_right_indexes(o: Opened) -> bool {
+    for text in [r#"{"key":"a","match":{"value":1}}"#, r#"{"key":"a","range":{"gte":1}}"#, r#"{"is_empty":{"key":"a"}}"#, r#"{"key":"b","range":{"lt":8}}"#, r#"{"key":"c[]","match":{"value":1}}"#, r#"{"is_empty":{"key":"c"}}"#] {
+        let condition: Option<blooddb.api.Condition> = try blooddb.json.parse<blooddb.api.Condition>(std.bytes.of_str(text))
+        let rule = blooddb.filter.Rule.of(blooddb.api.Filter.all_of([condition ?? { return false }]), o.schema)
+        for p in o.parts {
+            let plain = blooddb.filter.Matcher.new(rule, p.table, o.schema, [])
+            if blooddb.filter.Matcher.new(rule, p.table, o.schema, p.piece.fields).rows() != [row for row in 0..p.table.count().to_u32() if p.table.is_visible(row) && plain.has(row)] { return false }
+        }
+    }
+    true
 }
 
 priv fn some_id(mut random: std.rand.Rng) -> blooddb.api.PointId {
@@ -69,7 +97,7 @@ priv fn read_all(s: Shard) -> Vec<(blooddb.segment.NewPoint, u64)> {
             assert o.find(t.id) is .Some(found) && found == spot
             out.push((t, m.version(row)))
         }
-        assert out.len() == o.count()
+        assert out.len() == o.count() && has_right_indexes(o)
     })
     out
 }
@@ -84,7 +112,8 @@ fn Model.step(mut m: Model, mut random: std.rand.Rng, op: u64) -> (Change, Optio
     let ids: Option<Vec<blooddb.api.PointId>> = if random.below(2) == 0 { .None } else { .Some([some_id(mut random) for _ in 0..1 + random.below(3)]) }
     let of: Which = match ids { .Some(list) => .Ids(list.clone()), .None => .Matching(filter_of(a)) }
     let (hit, missing) = m.which(ids, a)
-    let kind = random.below(12)
+    let kind = random.below(13)
+    if kind == 12 { return (.SetSchema(other_schema(mut random, op)), .None) }
     if kind < 5 { return (m.put(mut random, a, op), .None) }
     if kind == 5 {
         m.points = [m.points[i].clone() for i in 0..m.points.len() if !hit.contains(i)]

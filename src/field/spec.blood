@@ -19,6 +19,9 @@ pub struct FieldSpec {
     pub path: blooddb.api.Path,
     /// Tells this index from all others that the collection ever had.
     pub number: u32,
+    /// Tells this index from any other one, also if that had the same number because a change of the schema
+    /// didn't get to its end.
+    pub mark: u64,
     pub schema: blooddb.api.PayloadFieldSchema,
     pub kind: Kind,
     /// The list whose objects count one by one, if the index is wanted that way: a condition then
@@ -27,7 +30,8 @@ pub struct FieldSpec {
 }
 
 pub fn FieldSpec.new(path: blooddb.api.Path, number: u32, schema: blooddb.api.PayloadFieldSchema) -> FieldSpec {
-    FieldSpec { path: path.clone(), number, schema: schema.clone(), kind: kind_of(schema), list: if schema.nested() is .Some(list) { .Some(list.array_key()) } else { .None } }
+    let mark = std.hash.wyhash(std.bytes.of_str("${path.text()}\0${blooddb.json.to_text(schema)}"), number.to_u64())
+    FieldSpec { path: path.clone(), number, mark, schema: schema.clone(), kind: kind_of(schema), list: if schema.nested() is .Some(list) { .Some(list.array_key()) } else { .None } }
 }
 
 priv fn kind_of(schema: blooddb.api.PayloadFieldSchema) -> Kind {

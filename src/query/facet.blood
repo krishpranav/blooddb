@@ -1,22 +1,8 @@
 /// Counting how often a field has each of its values.
 namespace blooddb.query
 
-/// A value that is counted. Its order decides between values that are equally frequent.
-@derive(Eq, Ord, Hash, Show)
-pub enum FacetValue { Word(str), Whole(i64), Uuid(blooddb.api.PointId), Flag(bool) }
-
 /// How many values are counted if nobody says.
 priv const USUAL_FACETS: u64 = 10
-
-priv fn facet_value(k: blooddb.field.Kind, text: [u8]) -> Option<FacetValue> {
-    match k {
-        .Word => .Some(.Word(blooddb.field.text_of(text)?)),
-        .Whole { .. } => .Some(.Whole(blooddb.field.whole_of(text)?)),
-        .Uuid => .Some(.Uuid(blooddb.api.PointId.uuid(blooddb.field.uuid_of(text)?))),
-        .Bool => if text[0] == 't' { .Some(.Flag(true)) } else if text[0] == 'f' { .Some(.Flag(false)) } else { .None },
-        _ => .None,
-    }
-}
 
 /// The place of an index that knows the values one by one.
 priv fn counting_field(schema: blooddb.segment.Schema, key: blooddb.api.Path) -> Option<u64> {
@@ -29,35 +15,13 @@ priv fn no_facet(key: blooddb.api.Path) -> blooddb.store.Failure {
     blooddb.store.bad_input("No appropriate index for faceting: `${key.text()}`. Please create one to facet on this field. Check https://qdrant.tech/documentation/concepts/indexing/#payload-index to see which payload schemas support Match conditions")
 }
 
-/// In how many of the points that the filter lets through the field has each value.
-priv fn count_values(o: blooddb.shard.Opened, field: blooddb.field.FieldSpec, filter: Option<blooddb.api.Filter>) -> std.Map<FacetValue, u64> {
-    let counts = std.Map.new<FacetValue, u64>()
-    let (scope, route) = (passing(filter, o.schema), blooddb.payload.Route.of(field.path))
-    for i in 0..o.parts.len() {
-        for row in scope.rows(o, i) {
-            let payload = o.parts[i].table.payload(row)
-            if payload.len() == 0 { continue }
-            let values: Vec<FacetValue> = []
-            let _ = blooddb.payload.any_item_at(payload, 0, route.stops, |x: blooddb.payload.Span| -> bool {
-                // A point counts once for each of its values.
-                if facet_value(field.kind, x.of(payload)) is .Some(v) && !values.contains(v) { values.push(v) }
-                false
-            })
-            for v in move values { counts.with_value_mut(counts.ensure(move v, 0), |mut n: u64| -> () { n = n + 1 }) }
-        }
-    }
-    counts
-}
-
-/// A value, and how many points have it.
-priv struct Counted { value: FacetValue, count: u64 }
-
-priv fn FacetValue.write(v: FacetValue, mut out: std.bytes.Bytes) {
-    match v {
-        .Word(x) => std.json.push_str(mut out, x),
-        .Whole(x) => blooddb.json.write(mut out, x),
-        .Uuid(x) => write_id(x, mut out),
-        .Flag(x) => blooddb.json.write(mut out, x),
+/// Writes a value that an index keeps as `key`.
+priv fn write_key(kind: blooddb.field.Kind, key: [u8], mut out: std.bytes.Bytes) {
+    match kind {
+        .Whole { .. } => blooddb.json.write(mut out, blooddb.terms.whole_of(key)),
+        .Uuid => write_id(blooddb.api.PointId.uuid(blooddb.terms.uuid_of(key)), mut out),
+        .Bool => blooddb.json.write(mut out, blooddb.terms.flag_of(key)),
+        _ => std.json.push_str(mut out, std.text.from_utf8_lossy(key)),
     }
 }
 
@@ -70,17 +34,17 @@ pub fn write_facet(s: blooddb.store.State, r: blooddb.api.FacetRequest, mut out:
     s.read(places, |o: blooddb.shard.Opened| -> () {
         has_points = o.count() > 0
         let field = s.schema.fields[at ?? { return }]
-        let counts = count_values(o, field, r.filter).into_entries()
-        for (value, count) in move counts { all.push(Counted { value, count }) }
+        // In how many of the points that the filter lets through the field has each value.
+        let scope = passing(r.filter, o.schema)
+        let tallies: Vec<Tally> = [tally(o, i, field, scope) for i in 0..o.parts.len()]
+        all = most_frequent(o.parts, tallies, r.limit ?? USUAL_FACETS)
     })
     // Without points, nobody notices that there is no index, unless the count has to be exact.
     if at is .None && places.len() > 0 && (has_points || (r.exact ?? false)) { fail no_facet(r.key) }
-    all.sort_by(|a: Counted, b: Counted| -> std.Ordering { b.count.cmp(a.count).then(a.value.cmp(b.value)) })
-    all.truncate(r.limit ?? USUAL_FACETS)
     out.push_str("{\"hits\":[")
     for i in 0..all.len() {
         out.push_str(if i > 0 { ",{\"value\":" } else { "{\"value\":" })
-        all[i].value.write(mut out)
+        write_key(s.schema.fields[at ?? 0].kind, all[i].key, mut out)
         out.push_str(",\"count\":")
         out.push_u64(all[i].count)
         out.push_byte('}')

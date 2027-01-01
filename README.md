@@ -161,7 +161,20 @@ Settings have Qdrant's names, in a file (`--config-path config.yaml`) or in the 
   number is the median of three rounds.
 - **The price:** right after loading, BloodDB holds about 0.5 GB of memory of its own, and Qdrant 0.1 to 0.3 GB.
 
-Not measured over the network yet: searches with filters, millions of vectors, Linux, and other databases.
+Requests about payloads, with an index for every field and the same 100,000 points. Both servers give the same
+answers, except that Qdrant only estimates facets unless they have to be exact:
+
+| Request | BloodDB per second | Qdrant per second | BloodDB, one client | Qdrant, one client |
+|---|--:|--:|--:|--:|
+| Count the points with a value, 10% have it | **119,726** | 2,551 | **0.020 ms** | 0.398 ms |
+| Count with two conditions | **99,150** | 4,797 | **0.055 ms** | 0.451 ms |
+| The first 10 points with a value | **115,526** | 10,298 | **0.023 ms** | 0.104 ms |
+| The first 10 points, ordered by a number | **117,801** | 17,661 | **0.023 ms** | 0.081 ms |
+| The 10 most frequent values of a field | **116,556** | 4,690 | **0.028 ms** | 0.149 ms |
+| The same, exact | **116,622** | 78 | **0.028 ms** | 13.059 ms |
+| The 10 best texts for two words (BM25) | **58,151** | 11,767 | **0.085 ms** | 0.157 ms |
+
+Not measured over the network yet: vector searches with filters, millions of vectors, Linux, and other databases.
 
 <details>
 <summary>Measure it yourself</summary>
@@ -180,6 +193,7 @@ curl -fsSL https://github.com/qdrant/qdrant/releases/download/v1.21.0/qdrant-aar
 uv run --project bench bench/prepare.py .data/cohere100k
 BLOOD_CPU=native blood build blooddb.tools.send.main -o build/send
 uv run --project bench bench/compare.py cohere100k
+uv run --project bench bench/fields.py cohere100k
 ```
 
 Every single result is in `bench/results`.
@@ -193,7 +207,7 @@ Every single result is in `bench/results`.
 | **API** | REST with Qdrant's requests, answers and errors, for collections, points, queries, aliases and settings | gRPC, access keys and TLS, requests from web pages (CORS), compressed answers, the dashboard |
 | **Vectors** | Dense, sparse, several per point (MaxSim) and named ones, as 32-bit and 16-bit floats or bytes; cosine, dot product, Euclid, Manhattan | Fast search for sparse vectors and for several per point: they are compared one by one |
 | **Queries** | Nearest, recommend, discover, context, hybrid (RRF, DBSF), BM25, formulas, order by, random, MMR, relevance feedback, groups, facets, distance matrices, nested prefetch | Models that turn texts and pictures into vectors |
-| **Filters** | Every condition that Qdrant has, also on nested objects | Payload indexes that make filtered searches faster: today every candidate's payload is read |
+| **Filters** | Every condition that Qdrant has, also on nested objects. All eight types of payload index, used by filters, counts, orders, facets and BM25 | Vector searches that are just as fast with a filter |
 | **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas | Snapshots, metrics, clusters of several servers |
 | **Languages** | Qdrant's Python client, over REST | Own client libraries |
 
@@ -226,7 +240,7 @@ More about it is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
 | **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
 | **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
-| **Unit tests** | 250 of them run with `blood test`, many with random data. |
+| **Unit tests** | 280 of them run with `blood test`, many with random data. |
 
 ## Phases
 
@@ -253,6 +267,7 @@ Each phase builds on the one before it, and each has a pull request. What comes 
 | [16](https://github.com/krishpranav/blooddb/pull/16) | **Recall:** finding nearly everything, on every kind of data |
 | [17](https://github.com/krishpranav/blooddb/pull/17) | **Linked search** in the server |
 | [18](https://github.com/krishpranav/blooddb/pull/18) | **Measured and documented:** the comparison with Qdrant, the design and the differences |
+| [19](https://github.com/krishpranav/blooddb/pull/19) | **Payload indexes:** counts, orders, facets and text search without reading payloads |
 
 ## Where it differs from Qdrant
 

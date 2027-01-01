@@ -1,0 +1,262 @@
+/// What the indexes of a part say to the checks of a rule.
+///
+/// An index knows the values of its field as terms, and a check lets some of them through. Which ones that
+/// are is found out once. After that, it's only a question of numbers whether a row passes.
+namespace blooddb.filter
+
+/// How one check is answered. `at`: the place of the index.
+enum Answer {
+    /// There is no index here, so the payloads have to be looked at.
+    Payload,
+    /// Entries with any of the terms pass. They have so many holders.
+    Terms { at: u64, choice: blooddb.terms.Choice, holders: u64 },
+    /// Like `Terms`, but the places still have to be looked at.
+    Near { at: u64, choice: blooddb.terms.Choice, holders: u64 },
+    /// Entries with all of the terms pass.
+    Together { at: u64, terms: Vec<u32> },
+    /// The terms follow each other.
+    Phrase { at: u64, terms: Vec<u32> },
+    /// Entries with the mark pass or, if `is_set` is false, those without it.
+    Marked { at: u64, mark: blooddb.terms.Mark, is_set: bool },
+    /// Every object of the list is an entry.
+    Entries { at: u64 },
+}
+
+/// The place of the index with this mark.
+priv fn place_of(fields: [blooddb.terms.FieldIndex], mark: Option<u64>) -> Option<u64> {
+    let of = mark?
+    for i in 0..fields.len() { if fields[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// The answers to all checks of a rule, by their slots.
+fn answers_to(rule: Rule, fields: [blooddb.terms.FieldIndex]) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    if fields.len() > 0 { let _ = answer_rule(rule, fields, mut out) }
+    out
+}
+
+/// Whether indexes can answer every check.
+priv fn answer_rule(rule: Rule, fields: [blooddb.terms.FieldIndex], mut out: Vec<Answer>) -> bool {
+    let is_whole = true
+    for c in rule.must { if !answer_check(c, fields, mut out) { is_whole = false } }
+    for c in rule.must_not { if !answer_check(c, fields, mut out) { is_whole = false } }
+    for c in rule.should { if !answer_check(c, fields, mut out) { is_whole = false } }
+    for c in rule.few { if !answer_check(c, fields, mut out) { is_whole = false } }
+    is_whole
+}
+
+/// Keeps the answer for a slot.
+priv fn put(mut out: Vec<Answer>, slot: u32, move a: Answer) {
+    while out.len() <= slot.to_u64() { out.push(.Payload) }
+    out[slot.to_u64()] = move a
+}
+
+priv fn answer_check(c: Check, fields: [blooddb.terms.FieldIndex], mut out: Vec<Answer>) -> bool {
+    match c {
+        .Field(f) => {
+            let at = place_of(fields, f.field) ?? { put(mut out, f.slot, .Payload); return false }
+            put(mut out, f.slot, answer_of(f.way, fields[at], at))
+            !(out[f.slot.to_u64()] is .Payload)
+        }
+        .Nested { rule, field, slot, .. } => {
+            let is_whole = answer_rule(rule, fields, mut out)
+            if is_whole { if place_of(fields, field) is .Some(at) { put(mut out, slot, .Entries { at }); return true } }
+            // The checks in it are about entries. They can't be answered for payloads.
+            forget(rule, mut out)
+            put(mut out, slot, .Payload)
+            false
+        }
+        .Group(rule) => answer_rule(rule, fields, mut out),
+        .Ids(_) | .HasVector(_) | .Slice { .. } | .Never => true,
+    }
+}
+
+priv fn forget(rule: Rule, mut out: Vec<Answer>) {
+    for c in rule.must { forget_check(c, mut out) }
+    for c in rule.must_not { forget_check(c, mut out) }
+    for c in rule.should { forget_check(c, mut out) }
+    for c in rule.few { forget_check(c, mut out) }
+}
+
+priv fn forget_check(c: Check, mut out: Vec<Answer>) {
+    match c {
+        .Field(f) => put(mut out, f.slot, .Payload),
+        .Nested { rule, slot, .. } => { forget(rule, mut out); put(mut out, slot, .Payload) }
+        .Group(rule) => forget(rule, mut out),
+        .Ids(_) | .HasVector(_) | .Slice { .. } | .Never => (),
+    }
+}
+
+priv fn answer_of(way: Way, x: blooddb.terms.FieldIndex, at: u64) -> Answer {
+    match way {
+        .Typed(asked) => match asked {
+            .Place(shape) => places_in(shape, x, at),
+            _ => match terms_for(asked, x) { .Some(choice) => .Terms { at, holders: x.holders_in(choice), choice }, .None => .Payload },
+        },
+        .Together(asked) => tokens_for(asked, x, at),
+        .Empty(flag) => .Marked { at, mark: .Filled, is_set: !flag },
+        .Null(flag) => .Marked { at, mark: .Null, is_set: flag },
+        .Any(_) | .Count(_) | .AnyEmpty(_) | .AnyNull(_) => .Payload,
+    }
+}
+
+priv fn nobody() -> blooddb.terms.Choice { blooddb.terms.Choice.between(0, 0) }
+
+/// The terms of texts that are written like those in payloads.
+priv fn terms_of_words(words: std.Set<str>, x: blooddb.terms.FieldIndex) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in words.items_view() {
+        let text = std.bytes.of_str(w)
+        if blooddb.field.text_of(text) is .Some(plain) { if x.find(std.bytes.of_str(plain)) is .Some(t) { out.push(t) } }
+    }
+    out.sort()
+    out
+}
+
+/// Which terms pass a test. None if the index can't tell.
+priv fn terms_for(asked: Test, x: blooddb.terms.FieldIndex) -> Option<blooddb.terms.Choice> {
+    match asked {
+        .Word(word) => {
+            let plain = blooddb.field.text_of(word) ?? { return .Some(nobody()) }
+            .Some(match x.find(std.bytes.of_str(plain)) { .Some(t) => blooddb.terms.Choice.between(t, t + 1), .None => nobody() })
+        }
+        .Words { words, is_not } => .Some(blooddb.terms.Choice.of(terms_of_words(words, x), is_not)),
+        .Beginning(start) => {
+            let plain = blooddb.json.unquote(start[1..]) ?? { return .Some(nobody()) }
+            let (from, to) = x.starting_with(std.bytes.of_str(plain))
+            .Some(blooddb.terms.Choice.between(from, to))
+        }
+        .Part(part) => .Some(blooddb.terms.Choice.of([t for t in 0..x.terms.to_u32() if has_bytes(x.key(t), part)], false)),
+        .Wholes(range) => .Some(wholes_in(range, x)),
+        .Dates(range) => .Some(wholes_in(range, x)),
+        .WholeSet { numbers, is_not } => {
+            let found: Vec<u32> = []
+            for n in numbers { let key: Vec<u8> = []; blooddb.terms.push_whole(mut key, n); if x.find(key) is .Some(t) { found.push(t) } }
+            .Some(blooddb.terms.Choice.of(found, is_not))
+        }
+        .Floats(range) => .Some(floats_in(range, x)),
+        .Uuids { ids, is_not } => {
+            let found: Vec<u32> = []
+            for id in ids { let key: Vec<u8> = []; blooddb.terms.push_uuid(mut key, id); if x.find(key) is .Some(t) { found.push(t) } }
+            .Some(blooddb.terms.Choice.of(found, is_not))
+        }
+        .Flag(flag) => {
+            let key: Vec<u8> = []
+            blooddb.terms.push_flag(mut key, flag)
+            .Some(match x.find(key) { .Some(t) => blooddb.terms.Choice.between(t, t + 1), .None => nobody() })
+        }
+        .Place(_) | .Tokens(_) => .None,
+    }
+}
+
+/// The terms of the whole numbers, or of the dates, in a range.
+pub fn wholes_in(r: WholeRange, x: blooddb.terms.FieldIndex) -> blooddb.terms.Choice {
+    if r.low > r.high { return nobody() }
+    let (low, high): (Vec<u8>, Vec<u8>) = ([], [])
+    blooddb.terms.push_whole(mut low, r.low)
+    blooddb.terms.push_whole(mut high, r.high)
+    blooddb.terms.Choice.between(x.first_from(low), x.first_after(high))
+}
+
+/// The terms of the floats in a range. 0 and -0 are the same number, but not the same term.
+pub fn floats_in(r: FloatRange, x: blooddb.terms.FieldIndex) -> blooddb.terms.Choice {
+    let (low, high): (Vec<u8>, Vec<u8>) = ([], [])
+    blooddb.terms.push_float(mut low, if r.low == 0.0 { if r.has_low { -0.0 } else { 0.0 } } else { r.low })
+    blooddb.terms.push_float(mut high, if r.high == 0.0 { if r.has_high { 0.0 } else { -0.0 } } else { r.high })
+    let from = if r.has_low { x.first_from(low) } else { x.first_after(low) }
+    let to = if r.has_high { x.first_after(high) } else { x.first_from(high) }
+    blooddb.terms.Choice.between(from, to)
+}
+
+/// With so few places near a shape, each is looked at right away.
+priv const FEW_PLACES: u64 = 1024
+/// Parts of the map with so many places aren't cut any further, or with this part of all places.
+priv const PLACES_LEAST: u64 = 16
+priv const PLACES_PART: u64 = 4096
+
+priv fn places_in(shape: Shape, x: blooddb.terms.FieldIndex, at: u64) -> Answer {
+    let few = std.num.max<u64>(PLACES_LEAST, x.terms / PLACES_PART).to_u32()
+    let near = blooddb.terms.cover(shape.areas(), x.terms.to_u32(), few, |code: u64| -> u32 { x.places_before(code) })
+    let count = 0u64
+    for r in near { count = count + (r.1 - r.0).to_u64() }
+    if count > FEW_PLACES { let choice = blooddb.terms.Choice.in_ranges(near); return .Near { at, holders: x.holders_in(choice), choice } }
+    let inside: Vec<u32> = []
+    for r in near { for t in r.0..r.1 { if shape.has(blooddb.terms.place_of(x.key(t))) { inside.push(t) } } }
+    let choice = blooddb.terms.Choice.of(inside, false)
+    .Terms { at, holders: x.holders_in(choice), choice }
+}
+
+priv fn tokens_for(asked: TokenTest, x: blooddb.terms.FieldIndex, at: u64) -> Answer {
+    let (terms, is_complete): (Vec<u32>, bool) = ([], asked.tokens.len() > 0)
+    for token in asked.tokens { match x.find(std.bytes.of_str(token)) { .Some(t) => terms.push(t), .None => { is_complete = false } } }
+    if asked.together == .Any {
+        terms.sort()
+        terms.dedup()
+        let choice = blooddb.terms.Choice.of(terms, false)
+        return .Terms { at, holders: x.holders_in(choice), choice }
+    }
+    if !is_complete { return .Terms { at, choice: nobody(), holders: 0 } }
+    if asked.together == .Phrase { .Phrase { at, terms } } else { .Together { at, terms } }
+}
+
+/// Whether an entry passes. `way`: what was asked.
+@inline
+fn Answer.holds(a: Answer, way: Way, fields: [blooddb.terms.FieldIndex], entry: u32) -> bool {
+    match a {
+        .Terms { at, choice, .. } => fields[at].has_any(entry, choice),
+        .Near { at, choice, .. } => fields[at].has_any(entry, choice) && is_place_in(way, fields[at], entry),
+        .Together { at, terms } => fields[at].has_all(entry, terms),
+        .Phrase { at, terms } => fields[at].has_phrase(entry, terms),
+        .Marked { at, mark, is_set } => fields[at].has(entry, mark) == is_set,
+        .Payload | .Entries { .. } => false,
+    }
+}
+
+/// Whether any of the places of an entry is in the shape that was asked for.
+priv fn is_place_in(way: Way, x: blooddb.terms.FieldIndex, entry: u32) -> bool {
+    match way {
+        .Typed(asked) => match asked {
+            .Place(shape) => {
+                let terms = x.terms_of(entry)
+                for i in 0..terms.len() / 4 { if shape.has(blooddb.terms.place_of(x.key(std.bytes.load_u32_le(terms, i * 4)))) { return true } }
+                false
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// At most how many entries pass.
+fn Answer.most(a: Answer, fields: [blooddb.terms.FieldIndex], all: u64) -> u64 {
+    match a {
+        .Terms { holders, .. } => std.num.min<u64>(holders, all),
+        .Near { holders, .. } => std.num.min<u64>(holders, all),
+        .Together { at, terms } => fields[at].count_of(rarest(fields[at], terms)),
+        .Phrase { at, terms } => fields[at].count_of(rarest(fields[at], terms)),
+        .Marked { at, mark, is_set } => { let n = fields[at].count_marked(mark); if is_set { n } else { all - std.num.min<u64>(n, all) } }
+        .Payload | .Entries { .. } => all,
+    }
+}
+
+priv fn rarest(x: blooddb.terms.FieldIndex, terms: [u32]) -> u32 {
+    let best = terms[0]
+    for t in terms { if x.count_of(t) < x.count_of(best) { best = t } }
+    best
+}
+
+/// Entries in order. Everything that passes is among them, and nothing else if `is_exact`.
+struct Found { entries: Vec<u32>, is_exact: bool }
+
+/// The entries that may pass.
+fn Answer.entries(a: Answer, fields: [blooddb.terms.FieldIndex], all: u64) -> Found {
+    match a {
+        .Terms { at, choice, .. } => Found { entries: fields[at].entries_in(choice), is_exact: true },
+        .Near { at, choice, .. } => Found { entries: fields[at].entries_in(choice), is_exact: false },
+        .Together { at, terms } => { let t = rarest(fields[at], terms); Found { entries: fields[at].entries_in(blooddb.terms.Choice.between(t, t + 1)), is_exact: terms.len() == 1 } }
+        .Phrase { at, terms } => { let t = rarest(fields[at], terms); Found { entries: fields[at].entries_in(blooddb.terms.Choice.between(t, t + 1)), is_exact: false } }
+        .Marked { at, mark, is_set } => Found { entries: fields[at].marked(mark, is_set), is_exact: true },
+        .Payload | .Entries { .. } => Found { entries: [i for i in 0..all.to_u32()], is_exact: false },
+    }
+}

@@ -1,0 +1,200 @@
+namespace blooddb.filter
+
+/// The paths of payload fields, and the indexes that they get.
+priv fn known_fields() -> Vec<(str, str)> {
+    [
+        ("w", r#""keyword""#), ("n", r#""integer""#), ("r", r#"{"type":"integer","lookup":false,"range":true}"#), ("f", r#""float""#), ("d", r#""datetime""#), ("u", r#""uuid""#),
+        ("b", r#""bool""#), ("p", r#""geo""#), ("t", r#"{"type":"text","phrase_matching":true}"#), ("l[].n", r#""integer""#), ("l[].w", r#"{"type":"keyword","nested":"l"}"#),
+        ("l[].f", r#"{"type":"float","nested":"l"}"#), ("l[].p", r#"{"type":"geo","nested":"l"}"#), ("l[].t", r#"{"type":"text","phrase_matching":true,"nested":"l"}"#),
+    ]
+}
+
+priv fn pick(mut random: std.rand.Rng, all: [str]) -> str { all[random.below(all.len())].clone() }
+
+priv fn geo(mut random: std.rand.Rng) -> str {
+    // Some of them meet at a few places, and some aren't on earth.
+    if random.below(3) == 0 { return pick(mut random, [r#"{"lon":180,"lat":0}"#, r#"{"lon":-180,"lat":-90}"#, r#"{"lon":0,"lat":90}"#, r#"{"lon":13.4,"lat":52.5}"#, r#"{"lon":200,"lat":5}"#, r#"{"lon":3}"#]) }
+    "{\"lon\":${blooddb.api.plain_number(random.unit() * 360.0 - 180.0)},\"lat\":${blooddb.api.plain_number(random.unit() * 180.0 - 90.0)}}"
+}
+
+priv fn words(mut random: std.rand.Rng, least: u64) -> str { std.text.join([pick(mut random, ["red", "blue", "the", "cat", "dog"]) for _ in 0..least + random.below(4)], " ") }
+
+/// Mostly a value that an index of the field keeps.
+priv fn value(mut random: std.rand.Rng, field: str) -> str {
+    if random.below(8) == 0 { return pick(mut random, ["null", "{}", "[]", "\"x\"", "true", "7", "-0.0", "[[1]]", "[null]"]) }
+    match field {
+        "w" => pick(mut random, ["\"red\"", "\"reddish\"", "\"blue\"", "\"a\\\"b\"", "\"\"", "\"\\u00e9t\\u00e9\""]),
+        "n" | "r" => pick(mut random, ["0", "1", "2", "3.0", "-5", "9223372036854775807", "2.5"]),
+        "f" => pick(mut random, ["0", "-0.0", "1.5", "-1.5", "1e300", "2", "0.1"]),
+        "d" => pick(mut random, ["\"2020-01-01\"", "\"2020-01-01T10:00:00Z\"", "\"1969-05-05\"", "\"2021-07-01T00:00:00+02:00\""]),
+        "u" => pick(mut random, ["\"550e8400-e29b-41d4-a716-446655440000\"", "\"550E8400E29B41D4A716446655440001\"", "\"00000000-0000-0000-0000-000000000000\""]),
+        "b" => pick(mut random, ["true", "false"]),
+        "p" => geo(mut random),
+        _ => "\"${words(mut random, 0)}\"",
+    }
+}
+
+/// One value, several of them, or none at all.
+priv fn member(mut random: std.rand.Rng, field: str) -> str {
+    match random.below(5) {
+        0 => "",
+        1 => "\"$field\":[${std.text.join([value(mut random, field) for _ in 0..random.below(4)], ",")}]",
+        _ => "\"$field\":${value(mut random, field)}",
+    }
+}
+
+priv fn object(mut random: std.rand.Rng, fields: [str]) -> str {
+    let all: Vec<str> = []
+    for f in fields { let m = member(mut random, f); if m != "" { all.push(m) } }
+    std.text.join(all, ",")
+}
+
+priv fn payload(mut random: std.rand.Rng) -> str {
+    if random.below(12) == 0 { return "{}" }
+    let own = object(mut random, ["w", "n", "r", "f", "d", "u", "b", "p", "t"])
+    let items: Vec<str> = [if random.below(9) == 0 { "3" } else { "{${object(mut random, ["n", "w", "f", "p", "t"])}}" } for _ in 0..random.below(4)]
+    if own == "" { "{\"l\":[${std.text.join(items, ",")}]}" } else { "{$own,\"l\":[${std.text.join(items, ",")}]}" }
+}
+
+priv fn range(mut random: std.rand.Rng, ends: [str]) -> str {
+    let all: Vec<str> = []
+    for name in ["gt", "gte", "lt", "lte"] { if random.below(3) == 0 { all.push("\"$name\":${pick(mut random, ends)}") } }
+    "\"range\":{${std.text.join(all, ",")}}"
+}
+
+priv fn shape(mut random: std.rand.Rng) -> str {
+    let (lon, lat) = (random.unit() * 360.0 - 180.0, random.unit() * 180.0 - 90.0)
+    match random.below(3) {
+        0 => "\"geo_radius\":{\"center\":${point_text(lon, lat)},\"radius\":${blooddb.api.plain_number([5.0f64, 50_000.0, 1_500_000.0, 9_000_000.0, 30_000_000.0][random.below(5)] * random.unit())}}",
+        1 => "\"geo_bounding_box\":{\"top_left\":${point_text(lon, lat)},\"bottom_right\":${point_text(random.unit() * 360.0 - 180.0, -90.0 + (lat + 90.0) * random.unit())}}",
+        _ => {
+            let (a, b, c) = (point_text(lon, lat), point_text(lon + 60.0 * random.unit(), lat + 20.0), point_text(lon + 20.0, lat - 60.0 * random.unit()))
+            "\"geo_polygon\":{\"exterior\":{\"points\":[$a,$b,$c,$a]}}"
+        }
+    }
+}
+
+priv fn point_text(lon: f64, lat: f64) -> str {
+    "{\"lon\":${blooddb.api.plain_number(std.f64.max(std.f64.min(lon, 180.0), -180.0))},\"lat\":${blooddb.api.plain_number(std.f64.max(std.f64.min(lat, 90.0), -90.0))}}"
+}
+
+/// A question that an index of the field can answer.
+priv fn question(mut random: std.rand.Rng, field: str) -> str {
+    match random.below(12) { 0 => return "\"is_empty\":${random.below(2) == 0}", 1 => return "\"is_null\":${random.below(2) == 0}", 2 => return "\"values_count\":{\"gte\":${random.below(3)}}", _ => () }
+    match field {
+        "w" => "\"match\":${pick(mut random, [r#"{"value":"red"}"#, r#"{"value":"none"}"#, r#"{"any":["red","été","q"]}"#, r#"{"except":["red","blue"]}"#, r#"{"except":["q"]}"#, r#"{"prefix":"red"}"#, r#"{"prefix":""}"#, r#"{"substring":"e"}"#, r#"{"substring":"\"b"}"#])}",
+        "n" => if random.below(2) == 0 { range(mut random, ["0", "1", "2.5", "3", "-5", "1e300"]) } else { "\"match\":${pick(mut random, [r#"{"value":3}"#, r#"{"any":[0,2,8]}"#, r#"{"except":[0,1]}"#, r#"{"value":"x"}"#, r#"{"value":true}"#])}" },
+        "r" => range(mut random, ["0", "1", "2", "3", "-5"]),
+        "f" => range(mut random, ["0", "-0.0", "1.5", "-1.5", "2"]),
+        "d" => range(mut random, ["\"2020-01-01\"", "\"2021-01-01\"", "\"1960-01-01\""]),
+        "u" => "\"match\":${pick(mut random, [r#"{"value":"550e8400-e29b-41d4-a716-446655440000"}"#, r#"{"any":["550e8400-e29b-41d4-a716-446655440001","00000000000000000000000000000000"]}"#, r#"{"except":["550e8400-e29b-41d4-a716-446655440000"]}"#, r#"{"value":"x"}"#])}",
+        "b" => "\"match\":{\"value\":${random.below(2) == 0}}",
+        "p" => shape(mut random),
+        _ => "\"match\":{\"${pick(mut random, ["text", "text_any", "phrase"])}\":\"${words(mut random, 0)}\"}",
+    }
+}
+
+/// One condition. `prefix`: where the fields are.
+priv fn condition(mut random: std.rand.Rng, fields: [str], prefix: str, depth: u64) -> str {
+    if depth > 0 && random.below(4) == 0 { return filter(mut random, fields, prefix, depth - 1) }
+    if prefix == "" && depth > 0 && random.below(4) == 0 {
+        // All of the fields "w", "f", "p" and "t" have an entry for each object, "n" hasn't.
+        let inner: Vec<str> = if random.below(3) == 0 { ["n", "w", "f", "p", "t"] } else { ["w", "f", "p", "t"] }
+        return "{\"nested\":{\"key\":\"l\",\"filter\":${filter(mut random, inner, "", 0)}}}"
+    }
+    if prefix == "" && random.below(12) == 0 { return pick(mut random, [r#"{"has_id":[3,1,2,77,5000]}"#, r#"{"slice":{"total":3,"index":1}}"#, r#"{"is_empty":{"key":"w"}}"#, r#"{"is_null":{"key":"l[].w"}}"#, r#"{"key":"other","match":{"value":1}}"#, r#"{"has_id":[]}"#]) }
+    let f = pick(mut random, fields)
+    "{\"key\":\"$prefix$f\",${question(mut random, f)}}"
+}
+
+priv fn filter(mut random: std.rand.Rng, fields: [str], prefix: str, depth: u64) -> str {
+    let all: Vec<str> = []
+    // Sometimes there's nothing but `min_should`.
+    let is_few = random.below(6) == 0
+    for name in ["must", "must_not", "should"] {
+        if !is_few && random.below(2) == 0 { all.push("\"$name\":[${std.text.join([condition(mut random, fields, prefix, depth) for _ in 0..1 + random.below(2)], ",")}]") }
+    }
+    if is_few || random.below(8) == 0 { all.push("\"min_should\":{\"conditions\":[${std.text.join([condition(mut random, fields, prefix, depth) for _ in 0u64..3], ",")}],\"min_count\":${random.below(4)}}") }
+    "{${std.text.join(all, ",")}}"
+}
+
+/// The payloads of a table.
+pub struct TableRows { pub table: view blooddb.segment.Table }
+impl blooddb.terms.Source for TableRows {
+    fn count(s: TableRows) -> u64 { s.table.count() }
+    fn payload(s: TableRows, row: u64) -> [u8] { s.table.payload(row.to_u32()) }
+}
+
+priv fn index_for(t: blooddb.segment.Table, spec: blooddb.field.FieldSpec) -> blooddb.terms.FieldIndex needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.in_memory(0)
+    let done: Option<()> = try blooddb.terms.write<TableRows>(TableRows { table: t }, spec, mut w)
+    let parts = w.finish(.Often)?
+    if done is .None { fail blooddb.disk.Damaged { why: "the index wasn't written" } }
+    blooddb.terms.FieldIndex.new(move parts, spec.mark, 0)?
+}
+
+@timeout(ms: 180000)
+test "a filter lets the same rows through with and without indexes" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let random = std.rand.seeded(seed)
+        let specs: Vec<blooddb.field.FieldSpec> = []
+        for (path, kind) in known_fields() {
+            specs.push(blooddb.field.FieldSpec.new(blooddb.api.Path.parse(path) ?? { fail blooddb.json.bad_value("path") }, specs.len().to_u32(), blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str(kind))?))
+        }
+        let schema = blooddb.segment.Schema { vectors: [], fields: specs }
+        let points: Vec<blooddb.segment.NewPoint> = []
+        for id in 0u64..150 + random.below(500) {
+            let blooddb.api.Payload { text } = blooddb.json.parse<blooddb.api.Payload>(std.bytes.of_str(payload(mut random)))?
+            points.push(blooddb.segment.NewPoint { id: blooddb.api.PointId.number(id * 2), payload: text, vectors: [] })
+        }
+        let segment = blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, 1), [])?
+        if seed % 2 == 0 { for _ in 0u64..40 { let _ = segment.mark_gone(random.below(segment.count).to_u32(), 2 + random.below(3)) } }
+        let t = segment.table(3)
+        let fields: Vec<blooddb.terms.FieldIndex> = []
+        // Sometimes an index isn't there yet.
+        for s in schema.fields { if seed % 4 != 3 || random.below(5) > 0 { fields.push(index_for(t, s)?) } }
+        let found = 0u64
+        for _ in 0u64..400 {
+            let asked = filter(mut random, ["w", "n", "r", "f", "d", "u", "b", "p", "t"], "", 2)
+            if random.below(5) == 0 { asked = "{\"must\":[${condition(mut random, ["n", "w", "f", "p", "t"], "l[].", 0)}]}" }
+            let rule = Rule.of(blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str(asked))?, schema)
+            let (plain, m) = (Matcher.new(rule, t, schema, []), Matcher.new(rule, t, schema, fields))
+            for row in 0..t.count().to_u32() { if plain.has(row) != m.has(row) { dbg("$asked $row ${std.text.from_utf8_lossy(t.payload(row))}"); assert false } }
+            let wanted: Vec<u32> = [row for row in 0..t.count().to_u32() if t.is_visible(row) && plain.has(row)]
+            if m.rows() != wanted || m.count() != wanted.len() { dbg(asked); assert false }
+            assert plain.rows() == wanted && m.most() >= wanted.len()
+            let (from, limit) = (random.below(t.count()).to_u32(), 1 + random.below(30))
+            let start = wanted.view_of().partition_point(|row: u32| -> bool { row < from })
+            assert m.first(from, limit) == wanted[start..std.num.min<u64>(start + limit, wanted.len())].to_vec()
+            found = found + wanted.len()
+        }
+        assert found > 1000
+    }
+}
+
+test "places are found among many" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let random = std.rand.seeded(seed)
+        let spec = blooddb.field.FieldSpec.new(blooddb.api.Path.parse("p") ?? { fail blooddb.json.bad_value("path") }, 0, blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str("\"geo\""))?)
+        let schema = blooddb.segment.Schema { vectors: [], fields: [spec.clone()] }
+        let points: Vec<blooddb.segment.NewPoint> = []
+        for id in 0u64..5000 {
+            // Many of them are close together.
+            let place = if random.below(2) == 0 { point_text(13.0 + random.unit(), 52.0 + random.unit()) } else { geo(mut random) }
+            points.push(blooddb.segment.NewPoint { id: blooddb.api.PointId.number(id), payload: std.bytes.of_str("{\"p\":$place}"), vectors: [] })
+        }
+        let segment = blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, 1), [])?
+        let t = segment.table(1)
+        let fields = [index_for(t, spec)?]
+        let near = 0u64
+        for i in 0u64..30 {
+            let asked = if i % 3 == 0 { "\"geo_radius\":{\"center\":${point_text(13.0 + random.unit(), 52.0 + random.unit())},\"radius\":${blooddb.api.plain_number(random.unit() * 90_000.0)}}" } else { shape(mut random) }
+            let rule = Rule.of(blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str("{\"must\":[{\"key\":\"p\",$asked}]}"))?, schema)
+            let (plain, m) = (Matcher.new(rule, t, schema, []), Matcher.new(rule, t, schema, fields))
+            if m.answers[0] is .Near { .. } { near = near + 1 }
+            let wanted = plain.rows()
+            if m.rows() != wanted || m.count() != wanted.len() { dbg(asked); assert false }
+        }
+        assert near > 5
+    }
+}

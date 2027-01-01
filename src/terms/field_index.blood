@@ -1,0 +1,243 @@
+/// Indexes of payload fields: which values a field has in the rows of a segment, and which rows have each
+/// of them.
+///
+/// The different values are sorted, and the place of a value among them is its term. So everything that a
+/// condition lets through is a range of terms or a few of them, and whether a row passes is a question
+/// about small numbers.
+namespace blooddb.terms
+
+pub struct FieldIndex {
+    /// Which field, see [[blooddb.field.FieldSpec.mark]].
+    pub of: u64,
+    /// The number of the file.
+    pub file: u64,
+    pub rows: u64,
+    /// What has terms: the rows, or the objects that a list has in each of them.
+    pub entries: u64,
+    /// How many different values there are.
+    pub terms: u64,
+    /// How many terms all entries have together.
+    pub pairs: u64,
+    /// How many entries have any value, and how many have a null.
+    pub filled: u64,
+    pub nulls: u64,
+    /// How many rows have a value that the index keeps.
+    pub kept_rows: u64,
+    /// For ranking: how many entries have any token, and how long their texts are together, see
+    /// [[blooddb.text.kept_length]].
+    pub texts: u64,
+    pub tokens: u64,
+    priv width: u64,
+    priv parts: blooddb.disk.Parts,
+    priv places: Places,
+}
+
+@derive(Copy)
+priv struct Places {
+    keys: blooddb.disk.Place,
+    key_ends: blooddb.disk.Place,
+    holders: blooddb.disk.Place,
+    holder_ends: blooddb.disk.Place,
+    terms: blooddb.disk.Place,
+    term_ends: blooddb.disk.Place,
+    marks: blooddb.disk.Place,
+    entry_ends: blooddb.disk.Place,
+    entry_rows: blooddb.disk.Place,
+    counts: blooddb.disk.Place,
+    lengths: blooddb.disk.Place,
+    tokens: blooddb.disk.Place,
+    token_ends: blooddb.disk.Place,
+}
+
+priv fn places_of(parts: blooddb.disk.Parts) -> Places {
+    Places {
+        keys: parts.place(blooddb.disk.Key { kind: KEYS }),
+        key_ends: parts.place(blooddb.disk.Key { kind: KEY_ENDS }),
+        holders: parts.place(blooddb.disk.Key { kind: HOLDERS }),
+        holder_ends: parts.place(blooddb.disk.Key { kind: HOLDER_ENDS }),
+        terms: parts.place(blooddb.disk.Key { kind: TERMS }),
+        term_ends: parts.place(blooddb.disk.Key { kind: TERM_ENDS }),
+        marks: parts.place(blooddb.disk.Key { kind: MARKS }),
+        entry_ends: parts.place(blooddb.disk.Key { kind: ENTRY_ENDS }),
+        entry_rows: parts.place(blooddb.disk.Key { kind: ENTRY_ROWS }),
+        counts: parts.place(blooddb.disk.Key { kind: COUNTS }),
+        lengths: parts.place(blooddb.disk.Key { kind: LENGTHS }),
+        tokens: parts.place(blooddb.disk.Key { kind: TOKENS }),
+        token_ends: parts.place(blooddb.disk.Key { kind: TOKEN_ENDS }),
+    }
+}
+
+/// The index in the file with the number `file`. It has to be that of the field with the mark `of`.
+pub fn FieldIndex.new(move parts: blooddb.disk.Parts, of: u64, file: u64) -> FieldIndex fails { blooddb.disk.Damaged } {
+    let head = parts.get(blooddb.disk.Key { kind: HEAD })
+    if head.len() != HEAD_NUMBERS * 8 { fail blooddb.disk.Damaged { why: "the field's index has no head" } }
+    let n: Vec<u64> = [std.bytes.load_u64_le(head, i * 8) for i in 0..HEAD_NUMBERS]
+    if n[9] != of { fail blooddb.disk.Damaged { why: "it's the index of another field" } }
+    let places = places_of(parts)
+    let x = FieldIndex { of, file, rows: n[0], entries: n[1], terms: n[2], pairs: n[3], width: n[4], filled: n[5], nulls: n[6], kept_rows: n[7], texts: n[10], tokens: n[11], parts, places }
+    if !x.fits_together(n[8] == HAS_ENTRIES) { fail blooddb.disk.Damaged { why: "the parts of the field's index don't fit together" } }
+    x
+}
+
+/// Whether all parts are as long as they should be.
+priv fn FieldIndex.fits_together(x: FieldIndex, has_entries: bool) -> bool {
+    let p = x.places
+    let has_several = x.parts.at(p.term_ends).len() > 0
+    (if x.width > 0 { x.parts.at(p.keys).len() == x.terms * x.width } else { x.parts.at(p.key_ends).len() == x.terms * 8 })
+        && x.parts.at(p.holders).len() == x.pairs * 4
+        && x.parts.at(p.holder_ends).len() == (if x.pairs > x.terms { x.terms * 4 } else { 0u64 })
+        && x.parts.at(p.terms).len() == (if has_several { x.pairs } else { x.entries }) * 4
+        && (!has_several || x.parts.at(p.term_ends).len() == x.entries * 4)
+        && x.parts.at(p.marks).len() == blooddb.math.steps(x.entries, 64) * 24
+        && x.parts.at(p.entry_ends).len() == (if has_entries { x.rows * 4 } else { 0u64 })
+        && x.parts.at(p.entry_rows).len() == (if has_entries { x.entries * 4 } else { 0u64 })
+        && (has_entries || x.entries == x.rows)
+        && (x.parts.at(p.token_ends).len() == 0 || x.parts.at(p.token_ends).len() == x.entries * 4)
+        && (!x.ranks() || (x.parts.at(p.counts).len() == x.pairs * 4 && x.parts.at(p.lengths).len() == x.entries * 4))
+}
+
+/// Whether the index knows how often each text has a word, and how long the texts are.
+pub fn FieldIndex.ranks(x: FieldIndex) -> bool { x.parts.has(blooddb.disk.Key { kind: LENGTHS }) }
+
+/// Whether no entry has more than one term.
+pub fn FieldIndex.is_single(x: FieldIndex) -> bool { x.parts.at(x.places.term_ends).len() == 0 }
+
+/// Whether every row is an entry of its own.
+pub fn FieldIndex.is_by_row(x: FieldIndex) -> bool { !x.parts.has(blooddb.disk.Key { kind: ENTRY_ENDS }) }
+
+/// The value of a term as a key.
+@inline
+pub fn FieldIndex.key(x: FieldIndex, term: u32) -> [u8] {
+    let i = term.to_u64()
+    let keys = x.parts.at(x.places.keys)
+    if x.width > 0 { return keys[i * x.width..(i + 1) * x.width] }
+    let ends = x.parts.at(x.places.key_ends)
+    keys[(if i == 0 { 0u64 } else { std.bytes.load_u64_le(ends, i * 8 - 8) })..std.bytes.load_u64_le(ends, i * 8)]
+}
+
+/// How many terms `is_before` holds for, which must be the first ones.
+priv fn FieldIndex.count_before(x: FieldIndex, is_before: |[u8]| -> bool) -> u32 {
+    let (low, high) = (0u32, x.terms.to_u32())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if is_before(x.key(middle)) { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The first term whose value isn't less than `key`.
+pub fn FieldIndex.first_from(x: FieldIndex, key: [u8]) -> u32 { x.count_before(|k: [u8]| -> bool { std.bytes.cmp(k, key) == .Less }) }
+/// The first term whose value is more than `key`.
+pub fn FieldIndex.first_after(x: FieldIndex, key: [u8]) -> u32 { x.count_before(|k: [u8]| -> bool { std.bytes.cmp(k, key) != .Greater }) }
+
+pub fn FieldIndex.find(x: FieldIndex, key: [u8]) -> Option<u32> {
+    let t = x.first_from(key)
+    if t.to_u64() < x.terms && x.key(t) == key { .Some(t) } else { .None }
+}
+
+/// The terms whose values start with `start`: from the first up to but without the second.
+pub fn FieldIndex.starting_with(x: FieldIndex, start: [u8]) -> (u32, u32) {
+    let end = x.count_before(|k: [u8]| -> bool { std.bytes.cmp(k, start) == .Less || (k.len() >= start.len() && k[0..start.len()] == start) })
+    (x.first_from(start), end)
+}
+
+/// How many of the sorted places come before a code.
+pub fn FieldIndex.places_before(x: FieldIndex, code: u64) -> u32 { x.count_before(|k: [u8]| -> bool { std.bytes.load_u64_be(k, 0) < code }) }
+
+/// The places among the holders of those that have a term from `from` up to but without `to`.
+@inline
+fn FieldIndex.holder_span(x: FieldIndex, from: u32, to: u32) -> (u64, u64) {
+    let ends = x.parts.at(x.places.holder_ends)
+    if ends.len() == 0 { return (from.to_u64(), to.to_u64()) }
+    (if from == 0 { 0u64 } else { std.bytes.load_u32_le(ends, from.to_u64() * 4 - 4).to_u64() }, if to == 0 { 0u64 } else { std.bytes.load_u32_le(ends, to.to_u64() * 4 - 4).to_u64() })
+}
+
+/// The entries that have a term, one after another and 4 bytes each.
+pub fn FieldIndex.holders_of(x: FieldIndex, term: u32) -> [u8] {
+    let (from, to) = x.holder_span(term, term + 1)
+    x.parts.at(x.places.holders)[from * 4..to * 4]
+}
+
+/// How often each of the entries that have a term has it, in the same order as [[FieldIndex.holders_of]].
+pub fn FieldIndex.counts_of(x: FieldIndex, term: u32) -> [u8] {
+    let (from, to) = x.holder_span(term, term + 1)
+    x.parts.at(x.places.counts)[from * 4..to * 4]
+}
+
+/// How many tokens an entry has.
+@inline
+pub fn FieldIndex.length_of(x: FieldIndex, entry: u32) -> u32 { std.bytes.load_u32_le(x.parts.at(x.places.lengths), entry.to_u64() * 4) }
+
+/// Whether the terms follow each other in the text of an entry, just like that.
+pub fn FieldIndex.has_phrase(x: FieldIndex, entry: u32, terms: [u32]) -> bool {
+    let (tokens, ends, i) = (x.parts.at(x.places.tokens), x.parts.at(x.places.token_ends), entry.to_u64())
+    if ends.len() == 0 || terms.len() == 0 { return false }
+    let at = if i == 0 { 0u64 } else { std.bytes.load_u32_le(ends, i * 4 - 4).to_u64() }
+    let end = std.bytes.load_u32_le(ends, i * 4).to_u64()
+    while at + terms.len() <= end {
+        let n = 0u64
+        while n < terms.len() && std.bytes.load_u32_le(tokens, (at + n) * 4) == terms[n] { n = n + 1 }
+        if n == terms.len() { return true }
+        at = at + 1
+    }
+    false
+}
+
+/// How many entries have a term.
+pub fn FieldIndex.count_of(x: FieldIndex, term: u32) -> u64 { let (from, to) = x.holder_span(term, term + 1); to - from }
+
+/// The terms of an entry, sorted, 4 bytes each.
+@inline
+pub fn FieldIndex.terms_of(x: FieldIndex, entry: u32) -> [u8] {
+    let i = entry.to_u64()
+    let (terms, ends) = (x.parts.at(x.places.terms), x.parts.at(x.places.term_ends))
+    if ends.len() > 0 { return terms[(if i == 0 { 0u64 } else { std.bytes.load_u32_le(ends, i * 4 - 4).to_u64() }) * 4..std.bytes.load_u32_le(ends, i * 4).to_u64() * 4] }
+    terms[i * 4..if std.bytes.load_u32_le(terms, i * 4) == NOTHING { i * 4 } else { i * 4 + 4 }]
+}
+
+/// The entries of a row: from the first up to but without the second.
+@inline
+pub fn FieldIndex.entries_of(x: FieldIndex, row: u32) -> (u32, u32) {
+    let ends = x.parts.at(x.places.entry_ends)
+    if ends.len() == 0 { return (row, row + 1) }
+    let i = row.to_u64()
+    (if i == 0 { 0u32 } else { std.bytes.load_u32_le(ends, i * 4 - 4) }, std.bytes.load_u32_le(ends, i * 4))
+}
+
+/// The row of an entry.
+@inline
+pub fn FieldIndex.row_of(x: FieldIndex, entry: u32) -> u32 {
+    let rows = x.parts.at(x.places.entry_rows)
+    if rows.len() == 0 { entry } else { std.bytes.load_u32_le(rows, entry.to_u64() * 4) }
+}
+
+/// What can be asked about an entry without its terms.
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    /// It has a value that is neither null nor an empty list.
+    Filled,
+    /// It has a null.
+    Null,
+    /// It has a value that the index keeps.
+    Kept,
+}
+
+@inline
+pub fn FieldIndex.has(x: FieldIndex, entry: u32, mark: Mark) -> bool {
+    let first = blooddb.math.steps(x.entries, 64) * 8 * (match mark { .Filled => 0u64, .Null => 1, .Kept => 2 })
+    let i = entry.to_u64()
+    std.bytes.load_u64_le(x.parts.at(x.places.marks), first + i / 64 * 8) >> (i % 64) & 1 == 1
+}
+
+/// Whether a row has a value that the index keeps.
+pub fn FieldIndex.keeps(x: FieldIndex, row: u32) -> bool {
+    let (from, to) = x.entries_of(row)
+    for entry in from..to { if x.has(entry, .Kept) { return true } }
+    false
+}
+
+/// How many entries have a mark, apart from [[Mark.Kept]].
+pub fn FieldIndex.count_marked(x: FieldIndex, mark: Mark) -> u64 { match mark { .Filled => x.filled, .Null => x.nulls, .Kept => x.entries } }
+
+/// The entries that have a mark or, if `is_set` is false, those that don't.
+pub fn FieldIndex.marked(x: FieldIndex, mark: Mark, is_set: bool) -> Vec<u32> { [e for e in 0..x.entries.to_u32() if x.has(e, mark) == is_set] }

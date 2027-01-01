@@ -25,11 +25,19 @@ priv fn Shard.restore(s: Shard, h: Home, m: Manifest, logs: [u64]) needs { std.s
     for n in logs { s.redo_all(h, n, mut trail)? }
     std.sync.Mutex.with<Writer, Result<(), Trouble>>(s.writer, |mut w: Writer| -> Result<(), Trouble> {
         // The numbers of changes that did nothing are only in the log, which goes now.
-        if w.op > m.op || !trail.is_whole { w.is_changed = true }
+        if w.op > m.op || !trail.is_whole || !s.has_all_files(m) { w.is_changed = true }
         try s.start_log(h, mut w)
     })?
     s.save()?
     h.keep_only(s)?
+}
+
+/// Whether every file that a manifest tells of is in use. Those that can't be read or aren't wanted any more
+/// have to go.
+priv fn Shard.has_all_files(s: Shard, m: Manifest) -> bool {
+    let there: Vec<SavedPiece> = []
+    s.read(|o: Opened| -> () { for p in o.parts { if p.piece.is_saved { there.push(p.piece.saved()) } } })
+    there == m.pieces
 }
 
 /// Repeats the changes of one log.
@@ -80,6 +88,7 @@ priv fn Home.keep_only(h: Home, s: Shard) needs { std.sys.Fs } fails { Trouble }
     for p in m.pieces {
         kept.push("${p.number}.rows")
         for g in p.graphs { kept.push("${g.file}.graph") }
+        for f in p.fields { kept.push("${f.file}.field") }
     }
     if m.gone is .Some(n) { kept.push("$n.gone") }
     for e in entries {

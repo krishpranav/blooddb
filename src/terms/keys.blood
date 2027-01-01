@@ -1,0 +1,89 @@
+/// Values as bytes whose order is the order of the values.
+///
+/// An index keeps everything in the same way, whether it's words, numbers, dates, UUIDs or places: as
+/// keys that are compared byte by byte.
+namespace blooddb.terms
+
+priv const SIGN: u64 = 0x8000_0000_0000_0000
+
+/// How many bytes each key of an index has, 0 if that differs from one to the next.
+pub fn key_bytes(k: blooddb.field.Kind) -> u64 {
+    match k {
+        .Word | .Text { .. } => 0,
+        .Whole { .. } | .Float | .Date => 8,
+        .Uuid => 16,
+        .Bool => 1,
+        .Place => PLACE_BYTES,
+    }
+}
+
+/// Also for dates, which are whole numbers of microseconds.
+pub fn push_whole(mut out: Vec<u8>, x: i64) { out.push_u64_be(x.to_u64() ^ SIGN) }
+pub fn whole_of(key: [u8]) -> i64 { (std.bytes.load_u64_be(key, 0) ^ SIGN).to_i64() }
+
+/// -0 comes right before 0.
+pub fn push_float(mut out: Vec<u8>, x: f64) {
+    let bits = x.to_bits()
+    out.push_u64_be(if bits & SIGN != 0 { ~bits } else { bits ^ SIGN })
+}
+pub fn float_of(key: [u8]) -> f64 {
+    let bits = std.bytes.load_u64_be(key, 0)
+    std.f64.from_bits(if bits & SIGN != 0 { bits ^ SIGN } else { ~bits })
+}
+
+pub fn push_uuid(mut out: Vec<u8>, x: std.Uuid) { out.push_u64_be(x.hi); out.push_u64_be(x.lo) }
+pub fn uuid_of(key: [u8]) -> std.Uuid { std.Uuid { hi: std.bytes.load_u64_be(key, 0), lo: std.bytes.load_u64_be(key, 8) } }
+
+pub fn push_flag(mut out: Vec<u8>, x: bool) { out.push(if x { 1u8 } else { 0u8 }) }
+pub fn flag_of(key: [u8]) -> bool { key[0] != 0 }
+
+/// Writes the key of a value of a payload to `out`. False if the index doesn't keep the value.
+pub fn push_key(k: blooddb.field.Kind, text: [u8], mut out: Vec<u8>) -> bool {
+    match k {
+        .Word => match blooddb.field.text_of(text) { .Some(x) => { out.push_str(x); true }, .None => false },
+        .Whole { .. } => match blooddb.field.whole_of(text) { .Some(x) => { push_whole(mut out, x); true }, .None => false },
+        .Float => match blooddb.field.number_of(text) { .Some(x) => { push_float(mut out, x); true }, .None => false },
+        .Date => match blooddb.field.date_of(text) { .Some(x) => { push_whole(mut out, x); true }, .None => false },
+        .Uuid => match blooddb.field.uuid_of(text) { .Some(x) => { push_uuid(mut out, x); true }, .None => false },
+        .Bool => if text[0] == 't' || text[0] == 'f' { push_flag(mut out, text[0] == 't'); true } else { false },
+        .Place => match blooddb.field.place_of(text) { .Some(p) => if blooddb.field.is_on_earth(p) { push_place(mut out, p); true } else { false }, .None => false },
+        .Text { .. } => false,
+    }
+}
+
+priv fn are_in_order<T>(all: [T], key: |T, mut Vec<u8>| -> ()) -> bool {
+    for i in 1..all.len() {
+        let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+        key(all[i - 1], mut a)
+        key(all[i], mut b)
+        if std.bytes.cmp(a, b) != .Less { return false }
+    }
+    true
+}
+
+test "keys are in the order of their values" {
+    assert are_in_order<i64>([i64.MIN, -5, -1, 0, 1, 255, 256, i64.MAX], |x: i64, mut out: Vec<u8>| -> () { push_whole(mut out, x) })
+    assert are_in_order<f64>([std.f64.NEG_INFINITY, -1.0e300, -2.5, -1.0e-300, -0.0, 0.0, 1.0e-300, 0.5, 1.0, 1.5, 256.0, std.f64.INFINITY], |x: f64, mut out: Vec<u8>| -> () { push_float(mut out, x) })
+    assert are_in_order<bool>([false, true], |x: bool, mut out: Vec<u8>| -> () { push_flag(mut out, x) })
+    let low = std.Uuid { hi: 1, lo: 9 }
+    assert are_in_order<std.Uuid>([std.Uuid { hi: 0, lo: 3 }, low, std.Uuid { hi: 1, lo: 256 }, std.Uuid { hi: 256, lo: 0 }], |x: std.Uuid, mut out: Vec<u8>| -> () { push_uuid(mut out, x) })
+}
+
+test "values can be read from their keys" {
+    for x in [i64.MIN, -5, 0, 7, i64.MAX] { let k: Vec<u8> = []; push_whole(mut k, x); assert whole_of(k) == x }
+    for x in [std.f64.NEG_INFINITY, -2.5, -0.0, 0.0, 0.1, 1.0e300] { let k: Vec<u8> = []; push_float(mut k, x); assert float_of(k).to_bits() == x.to_bits() }
+    let (k, id): (Vec<u8>, std.Uuid) = ([], std.Uuid { hi: 77, lo: 1 << 60 })
+    push_uuid(mut k, id)
+    assert uuid_of(k) == id
+}
+
+priv fn is_kept(k: blooddb.field.Kind, text: str) -> bool { let out: Vec<u8> = []; push_key(k, std.bytes.of_str(text), mut out) }
+
+test "only values of its type have a key for an index" {
+    for (text, word, whole, float, flag) in [("\"a\"", true, false, false, false), ("5", false, true, true, false), ("5.0", false, true, true, false), ("5.5", false, false, true, false), ("true", false, false, false, true), ("null", false, false, false, false), ("{}", false, false, false, false)] {
+        assert is_kept(.Word, text) == word && is_kept(.Whole { finds: true, ranges: true }, text) == whole && is_kept(.Float, text) == float && is_kept(.Bool, text) == flag
+    }
+    assert is_kept(.Date, "\"2020-02-15\"") && !is_kept(.Date, "\"x\"") && !is_kept(.Uuid, "\"x\"")
+    assert is_kept(.Uuid, "\"550e8400-e29b-41d4-a716-446655440000\"")
+    assert is_kept(.Place, "{\"lon\":1.5,\"lat\":2}") && !is_kept(.Place, "{\"lon\":1.5,\"lat\":91}") && !is_kept(.Place, "{\"lon\":1.5}")
+}

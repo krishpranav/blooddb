@@ -40,6 +40,7 @@ storage/
     manifest.json                which of the other files count, and the last change they have
     X.rows                       the rows of a piece
     X.graph                      the links between its vectors, and their sketches
+    X.field                      the index of one payload field for the rows of a piece
     X.gone                       which rows are gone
     X.log                        changes that the pieces don't know of yet
 ```
@@ -100,6 +101,36 @@ Payloads stay JSON text, with their keys in the order they came in, as Qdrant re
 
 A filter is first turned into a rule that is quick to check (`src/filter/rule.blood`). Some conditions mean something
 slightly different in Qdrant if the field has an index, so both meanings are there (`src/filter/way.blood`).
+
+## Indexes of payload fields
+
+All eight types of index have one form (`src/terms`). Each piece has one file for each indexed field, and like
+everything else it never changes:
+
+- **Keys:** all different values, sorted. Numbers, dates, ids and places are turned into bytes that sort the same way, so
+  a range of values is a range of keys. Places are numbered along a curve, so a shape on the map is a few ranges. For
+  texts, the keys are the words.
+- **Holders:** for each key, the rows that have it, in order.
+- **Terms:** for each row, which keys it has. So one row can be checked without reading its payload.
+- **Marks:** which rows have no value, a null, or one of the index's type. For texts also the order of the words, how
+  often each comes, and how long the text is.
+
+If the objects of a list are indexed one by one, all of this is kept for each object.
+
+With that, every condition can do three things (`src/filter/answer.blood`): say how many rows pass at most, list them, and
+check one row. A filter starts from its strictest condition and checks the others on those rows only
+(`src/filter/rows.blood`). A count that one condition decides needs no row at all. Facets count keys
+(`src/query/tally.blood`), and an order walks along the sorted keys until the page is full (`src/query/ordered.blood`).
+
+BM25 goes through the lists of the query's words (`src/query/ranked.blood`). A word that most texts have adds little to a
+score. So once there are enough good texts, those that have only such words can't be among the best any more, and nobody
+looks at them. How rare a word is comes from the lengths of the lists, less the texts that are deleted. With a filter that
+lets few points through, it's the other way round: their texts are looked up in the lists.
+
+Points that are only in memory and in the log have no index. Their payloads are read, which gives the same answers, and
+there are never many of them. The file is written together with the rows when they are saved. When an index is created for
+points that are there already, one piece after the other gets it in the background. An index file that is lost, damaged
+or belongs to another field is made again.
 
 ## Requests
 

@@ -25,6 +25,9 @@ pub fn passing(filter: Option<blooddb.api.Filter>, schema: blooddb.segment.Schem
     .Passing(if filter is .Some(f) { blooddb.filter.Rule.of(f, schema) } else { blooddb.filter.Rule.all() })
 }
 
+/// Whether that's all points.
+fn Scope.is_all(s: Scope) -> bool { match s { .Passing(rule) => rule.is_all(), .Those(_) => false } }
+
 /// The points that are in some lists, each of them once, sorted by part and by row.
 pub fn spots_of(lists: [Vec<Hit>]) -> Vec<blooddb.shard.Spot> {
     let spots: Vec<blooddb.shard.Spot> = []
@@ -46,12 +49,7 @@ pub fn Scope.rows(s: Scope, o: blooddb.shard.Opened, part: u64) -> Vec<u32> {
             let to = spots.view_of().partition_point(|x: blooddb.shard.Spot| -> bool { x.part.to_u64() <= part })
             [x.row for x in spots[from..to]]
         }
-        .Passing(rule) => {
-            let count = t.count().to_u32()
-            if rule.is_all() { return [row for row in 0..count if t.is_visible(row)] }
-            let matcher = blooddb.filter.Matcher.new(rule, t, o.schema)
-            [row for row in 0..count if t.is_visible(row) && matcher.has(row)]
-        }
+        .Passing(rule) => blooddb.filter.Matcher.new(rule, t, o.schema, o.parts[part].piece.fields).rows(),
     }
 }
 

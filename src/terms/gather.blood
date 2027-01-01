@@ -1,0 +1,162 @@
+/// Collecting from payloads what an index keeps of a field.
+namespace blooddb.terms
+
+/// Rows that an index is made for.
+pub trait Source {
+    fn count(s: Self) -> u64
+    /// The payload of a row as JSON, nothing if it has none.
+    fn payload(s: Self, row: u64) -> [u8]
+}
+
+/// Stands between tokens that aren't neighbours, and for "no term".
+pub const NOTHING: u32 = 0xFFFF_FFFF
+
+/// All entries together can't have more terms, nor more tokens: their places are kept in 4 bytes.
+priv const MOST: u64 = 0xFFFF_FFFE
+
+/// What a number of entries have. Usually an entry is the whole payload of a row. If the objects of a list
+/// count one by one, each of them is an entry.
+struct Gathered {
+    keys: Dictionary,
+    /// The numbers of the keys that the entries have, those of the first entry first. None has the same one
+    /// twice.
+    found: Vec<u32>,
+    /// Where the numbers of each entry end in `found`.
+    ends: Vec<u32>,
+    /// A bit for each entry: whether it has a value at all, a null, and a value that the index keeps.
+    filled: Vec<u64>,
+    nulls: Vec<u64>,
+    kept: Vec<u64>,
+    /// Where the entries of each row end, if rows can have more or fewer than one.
+    rows: Vec<u32>,
+    /// How many rows have a value that the index keeps.
+    kept_rows: u64,
+    /// For phrases: all tokens of the entries in order, with [[NOTHING]] where a phrase can't go on, and where
+    /// those of each entry end.
+    tokens: Vec<u32>,
+    token_ends: Vec<u32>,
+    /// For ranking: how often an entry has each of the keys in `found`, and how many tokens it has.
+    counts: Vec<u32>,
+    lengths: Vec<u32>,
+    /// There was more than an index can keep, and the rest is missing.
+    is_cut: bool,
+}
+
+/// What is known about the entry that is being looked at, and room for its tokens and for a key.
+priv struct Entry { is_filled: bool, has_null: bool, is_kept: bool, tokens: Vec<u32>, room: Vec<u8> }
+
+/// What the index of a field takes from the objects that are entries.
+priv struct Look { kind: view blooddb.field.Kind, stops: [blooddb.payload.Stop] }
+
+fn gather<S: Source>(s: S, spec: blooddb.field.FieldSpec) -> Gathered {
+    let g = Gathered {
+        keys: Dictionary.new(), found: [], ends: [], filled: [], nulls: [], kept: [], rows: [], kept_rows: 0,
+        tokens: [], token_ends: [], counts: [], lengths: [], is_cut: false,
+    }
+    let route = blooddb.payload.Route.of(spec.inner_path())
+    let list: Option<blooddb.payload.Route> = match spec.list { .Some(path) => .Some(blooddb.payload.Route.of(path)), .None => .None }
+    let look = Look { kind: spec.kind, stops: route.stops }
+    let e = Entry { is_filled: false, has_null: false, is_kept: false, tokens: [], room: [] }
+    for row in 0..s.count() {
+        let src = s.payload(row)
+        let has_kept = false
+        match list {
+            .None => { if g.add_entry(src, 0, look, mut e) { has_kept = true } }
+            .Some(way) => {
+                let _ = blooddb.payload.any_at(src, 0, way.stops, |x: blooddb.payload.Span| -> bool {
+                    // Nothing but an object has fields.
+                    if src[x.from.to_u64()] == '{' && g.add_entry(src, x.from.to_u64(), look, mut e) { has_kept = true }
+                    false
+                })
+                g.rows.push(g.ends.len().to_u32())
+            }
+        }
+        if has_kept { g.kept_rows = g.kept_rows + 1 }
+        if g.found.len() > MOST || g.tokens.len() > MOST || g.ends.len() > MOST { g.is_cut = true; break }
+    }
+    g
+}
+
+/// Adds the object that starts at `at`. Returns whether it has a value that the index keeps.
+priv fn Gathered.add_entry(mut g: Gathered, src: [u8], at: u64, look: Look, mut e: Entry) -> bool {
+    e.is_filled = false
+    e.has_null = false
+    e.is_kept = false
+    e.tokens.clear()
+    let first = g.found.len()
+    let _ = blooddb.payload.any_at(src, at, look.stops, |x: blooddb.payload.Span| -> bool {
+        if src[x.from.to_u64()] != '[' { g.add_value(x.of(src), look.kind, mut e); return false }
+        let items = blooddb.payload.Items.of(src, x)
+        loop {
+            let item = items.next(src) ?? { return false }
+            // A list with a null isn't empty.
+            e.is_filled = true
+            g.add_value(item.of(src), look.kind, mut e)
+        }
+    })
+    let entry = g.ends.len()
+    if look.kind is .Text { has_phrases, ranks, .. } { g.add_tokens(mut e.tokens, has_phrases, ranks) } else { g.leave_once(first) }
+    g.ends.push(g.found.len().to_u32())
+    push_bit(mut g.filled, entry, e.is_filled)
+    push_bit(mut g.nulls, entry, e.has_null)
+    push_bit(mut g.kept, entry, e.is_kept)
+    e.is_kept
+}
+
+/// Adds the bit number `i` to those before it.
+priv fn push_bit(mut words: Vec<u64>, i: u64, bit: bool) {
+    if i % 64 == 0 { words.push(0) }
+    if bit { words[i / 64] = words[i / 64] | 1u64 << (i % 64) }
+}
+
+/// Adds one value, which may be a list only if that is in another list.
+priv fn Gathered.add_value(mut g: Gathered, text: [u8], kind: blooddb.field.Kind, mut e: Entry) {
+    if text[0] == 'n' { e.has_null = true; return }
+    e.is_filled = true
+    if kind is .Text { splitter, .. } {
+        if text[0] != '"' { return }
+        e.is_kept = true
+        // No phrase goes from one text to the next.
+        if e.tokens.len() > 0 { e.tokens.push(NOTHING) }
+        let plain = blooddb.field.text_of(text) ?? { return }
+        splitter.each(.Document, std.bytes.of_str(plain), |token: [u8], is_apart: bool| -> () {
+            if is_apart { e.tokens.push(NOTHING) }
+            e.tokens.push(g.keys.number(token))
+        })
+        return
+    }
+    e.room.clear()
+    if !push_key(kind, text, mut e.room) { return }
+    e.is_kept = true
+    g.found.push(g.keys.number(e.room))
+}
+
+/// Leaves each of the numbers from `first` on only once.
+priv fn Gathered.leave_once(mut g: Gathered, first: u64) {
+    if g.found.len() - first < 2 { return }
+    let all = g.found[first..].to_vec()
+    all.sort()
+    all.dedup()
+    g.found.truncate(first)
+    g.found.append_cloned(all)
+}
+
+/// Adds the tokens of an entry.
+priv fn Gathered.add_tokens(mut g: Gathered, mut tokens: Vec<u32>, has_phrases: bool, ranks: bool) {
+    if has_phrases {
+        g.tokens.append_cloned(tokens)
+        g.token_ends.push(g.tokens.len().to_u32())
+    }
+    // Gaps come last.
+    tokens.sort()
+    let (from, length) = (g.found.len(), 0u32)
+    for t in tokens {
+        if t == NOTHING { break }
+        length = length + 1
+        let is_new = g.found.len() == from || g.found[g.found.len() - 1] != t
+        if is_new { g.found.push(t) }
+        if !ranks { continue }
+        if is_new { g.counts.push(1) } else { g.counts[g.counts.len() - 1] = g.counts[g.counts.len() - 1] + 1 }
+    }
+    if ranks { g.lengths.push(length) }
+}

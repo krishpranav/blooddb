@@ -1,0 +1,17 @@
+/// How long texts are, for ranking.
+namespace blooddb.text
+
+/// The length that Qdrant keeps for a text: the 13 highest bits of it, and at most 15 more.
+pub fn kept_length(len: u32) -> u32 {
+    if len < 4096 { return len }
+    if len >= 134_217_728 { return 134_201_344 }
+    let extra = 19 - len.leading_zeros()
+    (len >> extra) << extra
+}
+
+test "long texts keep only the highest bits of their length" {
+    for pair in [(0u32, 0u32), (4095, 4095), (4096, 4096), (8191, 8191), (8193, 8192), (8194, 8194), (100_001, 100_000), (134_217_727, 134_201_344), (4_000_000_000, 134_201_344)] {
+        let (len, kept) = pair
+        assert kept_length(len) == kept
+    }
+}
