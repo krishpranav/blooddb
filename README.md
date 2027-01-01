@@ -73,9 +73,6 @@ written from scratch in Blood.
 > [!NOTE]
 > BloodDB is young and grows phase by phase. [What works](#what-works) says what is still missing. So far it has
 > only been tried on Macs with Apple silicon.
->
-> The code comes in through [one pull request per phase](#phases), and `main` holds what has been merged. To
-> get the newest state: `git fetch origin pull/18/head:newest && git switch newest`
 
 ## Quick start
 
@@ -218,6 +215,8 @@ Every single result is in `bench/results`.
 - **A log for the worst case.** With `wait=true`, a change is in the log on the disk before it's confirmed. After
   a crash or a power cut, the server reads the log and goes on where it was.
 
+More about it is in [docs/DESIGN.md](docs/DESIGN.md).
+
 ## How it is tested
 
 | Test | What it shows |
@@ -231,7 +230,8 @@ Every single result is in `bench/results`.
 
 ## Phases
 
-Each phase builds on the one before it, and each has a pull request.
+Each phase builds on the one before it, and each has a pull request. What comes next is in
+[docs/PROGRESS.md](docs/PROGRESS.md).
 
 | Pull request | What it adds |
 |---|---|
@@ -254,9 +254,6 @@ Each phase builds on the one before it, and each has a pull request.
 | [17](https://github.com/krishpranav/blooddb/pull/17) | **Linked search** in the server |
 | [18](https://github.com/krishpranav/blooddb/pull/18) | **Measured and documented:** the comparison with Qdrant, the design and the differences |
 
-Next: fast filtered search and sparse search, snapshots, metrics, gRPC, access keys, then clusters, client
-libraries and the dashboard.
-
 ## Where it differs from Qdrant
 
 BloodDB gives another answer than Qdrant only on purpose: where Qdrant's depends on chance, loses precision, or
@@ -267,6 +264,8 @@ where a request makes it crash. For example:
 - If one point of an upload has a vector with a wrong name, nothing of the upload is stored. Qdrant stores some
   of the other points, and which ones is a matter of chance.
 - Files have a format of their own. Reading Qdrant's snapshots is planned.
+
+All of them are in [docs/DIFFERENCES.md](docs/DIFFERENCES.md).
 
 ## Licence
 

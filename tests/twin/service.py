@@ -182,3 +182,5 @@ METHODS = [
 ]
 
 REQUESTS = MAKE + STATE + CLUSTER + CHANGES + COLLECTIONS + SHARDS + SNAPSHOTS + METHODS
+
+MEANT = {4: "The server says its own name.", 89: "The ids of segments are random."}

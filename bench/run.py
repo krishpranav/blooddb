@@ -28,6 +28,7 @@ from qdrant_baseline import SETUPS
 
 BINARIES = {"qdrant": data.DATA / "qdrant-bin" / "x" / "qdrant", "blooddb": data.ROOT / "build" / "blooddb"}
 PORTS = {"qdrant": 6433, "blooddb": 6443}
+RESULTS = Path(__file__).resolve().parent / "results"
 COLLECTION = "bench"
 LIMIT = 10
 # Nothing has to be left to do for so many looks, each so many seconds after the one before.
@@ -140,6 +141,34 @@ def measure(server, dataset, params, seconds, clients=16):
     return load.measure(requests, dataset.truth, LIMIT, server.process.pid, port=server.port, clients=clients, seconds=seconds)
 
 
+def measured(kind, dataset, metric, setup_name, efforts, seconds):
+    """Give a new server the dataset, and yield one row of results for each search effort."""
+    setup = SETUPS[setup_name]
+    server = Server(kind, data.DATA / "run" / f"{kind}-{dataset.name}-{setup_name}")
+    try:
+        uploaded, ready, segments = fill(server, dataset, metric, setup)
+        memory, own = memory_of(server.process.pid)
+        used = psutil.Process(server.process.pid).cpu_times()
+        work = used.user + used.system
+        print(f"{kind} {dataset.name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {work:.1f} s of processor time, {segments} segments, "
+              f"{memory / 1e9:.2f} GB in memory, {own / 1e9:.2f} GB of them its own", flush=True)
+        for ef in efforts:
+            params = {"hnsw_ef": ef, **({"quantization": setup["search"]} if "search" in setup else {})}
+            # A short run first, so that caches are warm.
+            measure(server, dataset, params, 1.0)
+            result = measure(server, dataset, params, seconds)
+            alone = measure(server, dataset, params, 2.0, clients=1)
+            print(f"  ef {ef:4}  recall {result.recall:.4f}  {result.qps:9,.0f}/s  p50 {result.p50_ms:.2f} ms  p99 {result.p99_ms:.2f} ms"
+                  f"  cpu {result.server_cpu_us:.0f} us  alone {alone.p50_ms:.3f} ms, p99 {alone.p99_ms:.3f} ms", flush=True)
+            yield {
+                **load.as_row(setup_name, result), "ef": ef, "alone_p50_ms": round(alone.p50_ms, 4), "alone_p99_ms": round(alone.p99_ms, 4),
+                "uploaded_s": round(uploaded, 1), "ready_s": round(ready, 1), "segments": segments, "memory_bytes": memory,
+                "own_memory_bytes": own, "processor_s": round(work, 1),
+            }
+    finally:
+        server.stop()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("server", choices=BINARIES)
@@ -149,35 +178,11 @@ def main():
     parser.add_argument("--seconds", type=float, default=5.0)
     options = parser.parse_args()
     dataset, metric = read_dataset(options.dataset)
-    name = dataset.folder.name
-    out = Path(__file__).resolve().parent / "results" / f"{options.server}-{name}.jsonl"
+    out = RESULTS / f"{options.server}-{dataset.folder.name}.jsonl"
     for setup_name in options.setup:
-        server = Server(options.server, data.DATA / "run" / f"{options.server}-{name}-{setup_name}")
-        try:
-            setup = SETUPS[setup_name]
-            uploaded, ready, segments = fill(server, dataset, metric, setup)
-            memory, own = memory_of(server.process.pid)
-            used = psutil.Process(server.process.pid).cpu_times()
-            work = used.user + used.system
-            print(f"{options.server} {name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {work:.1f} s of processor time, {segments} segments, "
-                  f"{memory / 1e9:.2f} GB in memory, {own / 1e9:.2f} GB of them its own", flush=True)
-            for ef in options.ef:
-                params = {"hnsw_ef": ef, **({"quantization": setup["search"]} if "search" in setup else {})}
-                # A short run first, so that caches are warm.
-                measure(server, dataset, params, 1.0)
-                result = measure(server, dataset, params, options.seconds)
-                alone = measure(server, dataset, params, 2.0, clients=1)
-                row = {
-                    **load.as_row(setup_name, result), "ef": ef, "alone_p50_ms": round(alone.p50_ms, 4), "alone_p99_ms": round(alone.p99_ms, 4),
-                    "uploaded_s": round(uploaded, 1), "ready_s": round(ready, 1), "segments": segments, "memory_bytes": memory,
-                    "own_memory_bytes": own, "processor_s": round(work, 1),
-                }
-                with open(out, "a") as f:
-                    f.write(json.dumps(row) + "\n")
-                print(f"  ef {ef:4}: recall {result.recall:.4f}  {result.qps:8.0f}/s  p50 {result.p50_ms:.3f}  p99 {result.p99_ms:.3f} ms   alone p50 {alone.p50_ms:.3f}  p99 {alone.p99_ms:.3f} ms", flush=True)
-        finally:
-            server.stop()
-            shutil.rmtree(server.folder / "storage")
+        for row in measured(options.server, dataset, metric, setup_name, options.ef, options.seconds):
+            with open(out, "a") as f:
+                f.write(json.dumps(row) + "\n")
 
 
 if __name__ == "__main__":

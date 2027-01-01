@@ -1,46 +1,116 @@
 # Design
 
-How BloodDB works inside, and why it differs from Qdrant where it does. The API is Qdrant's; the engine is not.
+How BloodDB works inside, and why it differs from Qdrant where it does. The API is Qdrant's, the engine is not.
 
-## One idea: data that is written never changes
+## One idea: written data never changes
 
-Qdrant guards each segment with a lock, so a write makes searches wait and a search makes writes wait. Here every write creates new read-only data and then publishes a new **view** of the shard. A search takes the current view (one atomic step) and works on it undisturbed. Writers never wait for searches, and searches never wait for writers.
+Qdrant guards each segment with a lock, so a write makes searches wait and a search makes writes wait. Here every
+change makes new read-only data and then publishes a new **view** of the shard. A search takes the current view
+and works on it undisturbed. Writers never wait for searches, and searches never wait for writers.
 
-- **Segment**: rows with everything about them: ids, vectors, payloads, indexes. A single upsert makes a tiny segment; merging makes large ones. There is only one kind.
-- **View**: the list of segments, and the number of the last operation in it.
-- **Gone marks**: the one thing in a segment that changes. Each row has the number of the operation that replaced or deleted it, 0 while it lives. A search sees a row unless its mark is at or below the search's own view. So a search sees exactly one version of each point, also while it is being replaced.
-- **Overlay**: changed payloads of rows that stay where they are. Setting a payload never moves vectors or touches the graph. (Qdrant copies the whole point to another segment when an indexed field changes.)
+- **Segment** (`src/segment`): points sorted by id, with payloads and vectors, as numbered parts of one file. A single
+  point makes a tiny segment, and merging makes large ones. There is only one kind.
+- **Piece** (`src/shard/view.blood`): a segment and what was built for it, above all the links between its vectors.
+- **View**: the list of pieces, the schema, and the number of the last change that it shows. Whoever reads a view keeps
+  everything in it alive.
+- **Gone marks**: the one thing that does change. Each row has the number of the change that replaced or deleted it.
+  A search ignores marks that are newer than its view, so it sees exactly one version of every point, also while the
+  point is being replaced.
 
 ## Writing
 
-1. Outside any lock: parse, check, normalize, encode, and build the new segment.
-2. Under the shard's writer lock: give it the next operation number, append it to the log, mark replaced rows, publish the new view.
-3. Later, by a background worker: merge small segments, build graphs, drop gone rows, fold overlays in.
+1. Without any lock, parse the request, check it and convert it (`src/rest`, `src/strict`, `src/store`).
+2. As the shard's only writer: find the rows that it's about, make a segment of the new ones, add it to the log, mark
+   the old rows, and publish the new view (`src/shard/shard.blood`).
+3. With `wait=true`, bring the log to the disk before the answer. Threads that wait at the same time share one trip
+   (`src/disk/log_sync.blood`).
 
-A merge works from a view. When it is done, rows that went away meanwhile are marked in the new segment too, under the writer lock, before it is published.
+The bytes in the log are the bytes of the new segment, so reading the log after a crash needs no work that could go
+differently the second time.
 
 ## Files
 
 ```
 storage/
-  collections/NAME/config.json
-  collections/NAME/SHARD/manifest.json     which segments exist, and the last operation they contain
-  collections/NAME/SHARD/log/*.log         operations since then
-  collections/NAME/SHARD/segments/ID/*     read-only files, mapped into memory
+  .blooddb.lock                  held while a server uses the folder
+  state.json                     what the server has to remember about itself
+  aliases/data.json
+  collections/N/collection.json  settings. Folders have numbers, because names can be too long for a file
+  collections/N/M/               the shard with the number M:
+    manifest.json                which of the other files count, and the last change they have
+    X.rows                       the rows of a piece
+    X.graph                      the links between its vectors, and their sketches
+    X.gone                       which rows are gone
+    X.log                        changes that the pieces don't know of yet
 ```
 
-Segment files are written under a temporary name, synced, renamed, and only then listed in the manifest, which is itself replaced in one step. After a crash the manifest is loaded and the log is replayed from the operation it names.
+New files are written and brought to the disk first. Then the manifest is replaced in one step, and from that moment
+on they count. After a crash the manifest is read, then the logs that are newer. Files that the manifest doesn't name
+are removed.
+
+## Background work
+
+A search looks into every piece, so there should be few. But each merge writes all rows again and links them anew. So a
+piece takes in those smaller than itself once they have become a fair share of its size (`src/shard/plan.blood`). Then
+there are only ever a few pieces, and a row is written again only a few times, however slowly a collection grows.
+
+Work is done from a fixed view. When it's finished, rows that were replaced or deleted meanwhile are marked in the new
+piece too, and then it takes the place of the old ones (`src/shard/improve.blood`). If there's a lot to do, it starts at
+once, otherwise when nobody changes anything (`src/shard/pulse.blood`). One thread does only small jobs, so they never
+wait for a large one.
+
+## Links
+
+Qdrant adds vectors to its graph one by one, and each of them has to search for its neighbours. BloodDB builds all links
+of a piece at once (`src/graph`), much like the PiPNN method:
+
+1. Split the vectors into small overlapping groups of near ones, at most 1,024 each.
+2. In each group, compare everything with everything, by 8-bit copies. That's what processors are fastest at.
+3. For each vector, keep the best candidates in each direction, and link those that lead somewhere new.
+4. Make smaller layers above, each with one of 16 vectors, until 512 are left. Searches start by looking at those.
+
+Then the weak spots that real data has:
+
+- Groups that no link leads to are lifted into the upper layers (`rescue.blood`).
+- Vectors that look the same once they are rounded are compared exactly (`exact.blood`).
+- With the dot product, a few long vectors are the answer to many queries. The best answers to sample queries are
+  linked with each other (`together.blood`).
+
+The same vectors always get the same links, on any number of processors.
 
 ## Searching
 
-- A graph is walked with 1-bit sketches (`src/sketch`), then about 100 candidates are compared in full. The walk stops by distance, not after a fixed count.
-- Segments without a graph are scanned: sketches first when they are large, exact when small.
-- Filters use the payload indexes to find out how many rows match. Few matches: score just those. Many: walk the graph and skip the others.
+Each vector also has a **sketch**: its direction from the centre of the data, with one bit per number (`src/sketch`, after
+RaBitQ). Comparing two of them takes a few instructions, and it's known how wrong the result can be.
+
+1. Walk along the links, comparing sketches. Stop by distance: when what's left is so far behind that it can't matter.
+2. Compare the candidates in full, best estimate first, until no other one can still be better.
+3. If the vectors are so close together that sketches can't tell them apart, walk on from the best ones with exact
+   comparisons.
+
+So scores are always exact. One number sets the effort, `hnsw_ef` (`src/index/near.blood`).
+
+Pieces without links, and everything that asks for more than the nearest few, are searched by looking at all vectors.
+With a filter, a walk skips what doesn't fit, and if that turns out to be nearly everything, all vectors that fit are
+compared instead (`src/query/linked.blood`).
+
+## Payloads and filters
+
+Payloads stay JSON text, with their keys in the order they came in, as Qdrant returns them. Returning one is a copy.
+
+A filter is first turned into a rule that is quick to check (`src/filter/rule.blood`). Some conditions mean something
+slightly different in Qdrant if the field has an index, so both meanings are there (`src/filter/way.blood`).
+
+## Requests
+
+Types say what JSON they stand for, and the code that reads, checks and writes them is made while compiling
+(`src/json/derive.blood`). It behaves like Rust's serde, down to the text and the place of an error. `src/api` has the
+types of the whole REST API.
+
+All addresses are in one table, in Qdrant's order, so a wrong one is refused the same way (`src/rest/routes.blood`).
 
 ## Serving
 
-Plain threads each take one connection, answer its requests until it goes quiet, and then hand it to a single thread that watches all quiet ones. A slow request occupies one thread and nobody else waits. HTTP parsing is Blood's `http.Conn`.
-
-## Payloads
-
-Kept as JSON text, in the order the keys came in, as Qdrant returns them. Returning one is a copy.
+A thread takes one client and answers its requests for as long as they keep coming. A client that goes quiet is handed to
+the one thread that watches all quiet ones, and comes back when it speaks again (`src/net/serve.blood`). A slow request
+holds up nobody else, and idle clients cost no thread.

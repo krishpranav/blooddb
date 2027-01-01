@@ -27,20 +27,25 @@ priv fn folder_trouble(name: str, what: str) -> Option<str> {
     .Some("$what cannot be ${blooddb.json.in_quotes(name)}, it is used as a directory name on disk")
 }
 
-/// Why a new collection can't have this name.
-pub fn new_name_troubles(name: str) -> Vec<str> {
+/// Why a collection can't have a name of this length.
+pub fn length_trouble(name: str) -> Option<str> {
+    if name != "" && name.char_count() <= LONGEST_NAME { return .None }
+    .Some("value ${blooddb.json.in_quotes(name)} invalid, must be from 1 to $LONGEST_NAME characters")
+}
+
+priv fn name_troubles_with(name: str, refused: [u8]) -> Vec<str> {
     let out: Vec<str> = []
-    if name == "" || name.char_count() > LONGEST_NAME { out.push("value ${blooddb.json.in_quotes(name)} invalid, must be from 1 to $LONGEST_NAME characters") }
-    let why = refused_character(name, REFUSED, "collection name") ?? folder_trouble(name, "collection name") ?? { return out }
+    if length_trouble(name) is .Some(why) { out.push(why) }
+    let why = refused_character(name, refused, "collection name") ?? folder_trouble(name, "collection name") ?? { return out }
     out.push(why)
     out
 }
 
-/// Why there can't be a collection with this name at all.
-pub fn name_trouble(name: str) -> Option<str> {
-    if refused_character(name, "/\u{0}", "collection name") is .Some(why) { return .Some(why) }
-    folder_trouble(name, "collection name")
-}
+/// Why a new collection can't have this name.
+pub fn new_name_troubles(name: str) -> Vec<str> { name_troubles_with(name, REFUSED) }
+
+/// Why there can't be a collection with this name at all. Older ones may have characters that new ones can't.
+pub fn name_troubles(name: str) -> Vec<str> { name_troubles_with(name, "/\u{0}") }
 
 /// Why a vector can't have this name. An empty one is fine, it means the unnamed vector.
 pub fn vector_name_trouble(name: str) -> Option<str> {

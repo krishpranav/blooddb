@@ -1,0 +1,67 @@
+# Where BloodDB differs from Qdrant on purpose
+
+BloodDB gives the same answers as Qdrant 1.21.0. Where it doesn't, it's either listed here or a mistake. What is
+still missing is in [PROGRESS.md](PROGRESS.md).
+
+## Qdrant leaves it to chance
+
+| | Qdrant | BloodDB |
+|---|---|---|
+| Points with equal scores | In any order | By id, the larger one first where higher scores are better |
+| Groups that are equally good | In any order | The one that was found first comes first |
+| Points with equal `order_by` values | In any order | By id |
+| Named vectors of a point | In any order | By name |
+| An upload in which one point has a vector with a wrong name or of a wrong kind | Some of the other points are stored | Nothing is stored |
+| Two names of vectors that don't exist | Either of them is named in the error | The first one |
+| Several fields lack an index that strict mode asks for | Any of them is named | The first one |
+| Several mistakes in the points or defaults of a formula | Any of them is named | The first one |
+
+## Qdrant isn't exact
+
+- **Scores** are always exact, also with quantization and with `rescore: false`.
+- **Counts** are exact, also with `exact: false`, and so are facets.
+- **Sparse vectors** keep their weights as they came, whatever the index settings say, and their scores are added
+  up in a fixed order.
+- **BM25** never counts texts that are deleted.
+- **Dates** are compared to the microsecond, with an index and without. A leap second (`23:59:60`) is the start of
+  the next minute.
+- **Groups** read their values from the whole payload, also if the path has the index of a list.
+
+## Qdrant closes the connection
+
+- A query to a collection with custom sharding that has no shards yet finds nothing, instead of ending in a crash.
+- `discover` with a pair of examples, one of which doesn't have the vector, answers
+  `404 Vector with name "x" for point not found`.
+
+## Requests
+
+- **A list isn't taken for an object.** Qdrant also accepts the fields of an object as a list, which nobody uses
+  but which has a price: it reads the multivector `[[1, 2], [3, 4]]` as a sparse vector with the indices 1 and 2.
+  BloodDB reads it as a multivector.
+- **`GET /`** says `blooddb - vector search engine`. The version is that of the Qdrant whose API it speaks, so that
+  clients know what they can use. There's no `commit`.
+- **`PATCH /debugger`** answers `false`, because there is no profiler to switch on. Qdrant does the same on macOS.
+
+## Settings and files
+
+- **Nothing is ever sent** to anybody. There's no usage report to switch off.
+- **Names of settings:** `BLOODDB__A__B` works in the environment as well as `QDRANT__A__B`. If both are there,
+  BloodDB's own counts.
+- **Files** have their own format, and the folders of collections have numbers instead of names. So BloodDB can't
+  open a folder of Qdrant's. Importing snapshots is planned.
+
+## What a collection says about itself
+
+- The status is never `grey`.
+- `segments_count` is at least as high as Qdrant's would be. Inside, there are usually fewer pieces.
+- Once vectors have links, a few new ones without any get some in a calm moment, from an eighth of
+  `indexing_threshold` on. So `indexed_vectors_count` can be higher than Qdrant's.
+- `full_scan_threshold` is compared with all vectors of a name in a shard, not with those of one segment.
+
+## Strict mode
+
+- Limits on the size of a collection count at once. Qdrant looks at the size again after every 32 checks.
+- If the budget of one shard refuses a change, no shard changes anything.
+- What a change by filter costs is guessed like in Qdrant. Only for conditions on ranges, texts, places and lists
+  whose field has an index, BloodDB takes the real number of points.
+- Payloads count by their size as plain JSON text. Qdrant counts them compressed.
