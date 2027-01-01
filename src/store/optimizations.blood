@@ -1,0 +1,37 @@
+/// What a collection tells about the work on its segments.
+namespace blooddb.store
+
+/// What somebody wants to see besides the sums.
+pub struct OptimizationsWanted {
+    pub queued: bool,
+    /// So many finished ones, if any.
+    pub completed: Option<u64>,
+    pub idle: bool,
+}
+
+/// An identifier for a segment: the same one every time.
+priv fn segment_uuid(shard: u32, i: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36)
+    let high = std.crypto.siphash24(1, i, std.bytes.of_str("$shard"))
+    let low = std.crypto.siphash24(2, i, std.bytes.of_str("$shard"))
+    let id = blooddb.api.PointId { is_uuid: true, high, low }
+    out.push_str(id.text())
+    out.into_str_lossy()
+}
+
+pub fn State.optimizations(s: State, wanted: OptimizationsWanted, processors: u64) -> blooddb.api.OptimizationsResponse {
+    let each = segments_wanted(s.config.optimizer_config, processors)
+    let idle: Vec<blooddb.api.OptimizationSegmentInfo> = []
+    for at in 0..s.slots.len() {
+        let n = 0u64
+        s.read([at], |o: blooddb.shard.Opened| -> () { n = o.count() })
+        for i in 0..each { idle.push(blooddb.api.OptimizationSegmentInfo { uuid: segment_uuid(s.slots[at].number, i), points_count: if i == 0 { n } else { 0 } }) }
+    }
+    blooddb.api.OptimizationsResponse {
+        summary: blooddb.api.OptimizationsSummary { queued_optimizations: 0, queued_segments: 0, queued_points: 0, idle_segments: idle.len() },
+        running: [],
+        queued: if wanted.queued { .Some([]) } else { .None },
+        completed: if wanted.completed is .Some(_) { .Some([]) } else { .None },
+        idle_segments: if wanted.idle { .Some(move idle) } else { .None },
+    }
+}

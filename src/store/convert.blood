@@ -21,7 +21,7 @@ pub fn stored_payload(payload: Option<blooddb.api.Payload>) -> Vec<u8> {
 
 /// What a text or a picture needs before it can be searched.
 @cold
-priv fn no_model() -> Failure { service_error("InferenceService URL not configured - please provide valid address in config") }
+pub fn no_model() -> Failure { service_error("InferenceService URL not configured - please provide valid address in config") }
 
 @cold
 priv fn wrong_size(wanted: u64, got: u64) -> Failure { bad_input("Vector dimension error: expected dim: $wanted, got $got") }
@@ -136,6 +136,15 @@ priv fn stored_rows(rows: Vec<Vec<f32>>, spec: blooddb.segment.VectorSpec) -> bl
             blooddb.segment.NewVector { number: spec.number, values, dims: [] }
         }
     }
+}
+
+/// A vector of a query, in the same form. Whether its length is right is found out before whether the
+/// name takes several vectors.
+pub fn stored_query(v: blooddb.api.Vector, spec: blooddb.segment.VectorSpec) -> blooddb.segment.NewVector fails { Failure } {
+    if v is .MultiDense(rows) && spec.form is .Dense { dim, .. } {
+        for row in rows { if row.len() != dim { fail wrong_size(dim, row.len()) } }
+    }
+    stored_vector(v, spec)?
 }
 
 /// A sparse vector, sorted by dimension.

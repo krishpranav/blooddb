@@ -1,24 +1,91 @@
-/// Requests about the shards of a collection.
+/// Requests about a single shard. They come from tools that move points between servers.
 namespace blooddb.rest
 
-@derive(blooddb.json.Write)
-priv struct ShardKeyDescription { key: blooddb.api.ShardKey }
+@derive(Copy, Eq, Show)
+pub enum ShardTask { Points, Scroll, Count, CleanUp }
 
-@derive(blooddb.json.Write)
-priv struct ShardKeys {
-    /// Only collections that are sharded by hand have keys.
-    @blooddb.json.Read(omit: true)
-    shard_keys: Option<Vec<ShardKeyDescription>>,
+/// Only points that belong to this shard, wherever they are.
+@derive(blooddb.json.Read)
+priv struct HashRingFilter { expected_shard_id: u32 }
+
+@derive(blooddb.json.Read)
+@blooddb.json.Read(flat: "request")
+priv struct ShardPoints {
+    ids: Vec<blooddb.api.PointId>,
+    with_payload: Option<blooddb.api.WithPayloadInterface>,
+    @blooddb.json.Read(alias: "with_vectors")
+    with_vector: blooddb.api.WithVector = .Bool(false),
 }
 
-/// The number of a shard in an address.
-priv fn shard_number(text: str) -> u32 fails { Refusal } {
-    let n: Option<u64> = try whole(text)
-    if n is .Some(x) && x <= u32.MAX.to_u64() { return x.to_u32() }
-    fail unread_path("can not parse ${blooddb.json.in_quotes(text)} to a u32")
+@derive(blooddb.json.Read)
+@blooddb.json.Read(flat: "request")
+priv struct ShardScroll {
+    offset: Option<blooddb.api.PointId>,
+    limit: Option<u64>,
+    filter: Option<blooddb.api.Filter>,
+    with_payload: Option<blooddb.api.WithPayloadInterface>,
+    @blooddb.json.Read(alias: "with_vectors")
+    with_vector: blooddb.api.WithVector = .Bool(false),
+    order_by: Option<blooddb.api.OrderByInterface>,
+    @blooddb.json.Read(own: true)
+    hash_ring_filter: Option<HashRingFilter>,
 }
 
-pub fn Server.shards(s: Server, r: Request, mut reply: Reply) fails { Refusal } {
-    let _ = shard_number(r.path[3])?
-    fail .NoPath
+@derive(blooddb.json.Read)
+@blooddb.json.Read(flat: "request")
+priv struct ShardCount {
+    filter: Option<blooddb.api.Filter>,
+    exact: bool = true,
+    @blooddb.json.Read(own: true)
+    hash_ring_filter: Option<HashRingFilter>,
+}
+
+/// `filter`, and no points at all if the shard isn't the one where they belong: as long as there's
+/// one server, every point is where it belongs.
+priv fn belonging(c: blooddb.store.State, name: str, shard: u32, wanted: Option<HashRingFilter>, filter: Option<blooddb.api.Filter>) -> Option<blooddb.api.Filter> fails { blooddb.store.Failure } {
+    let w = wanted ?? { return filter.clone() }
+    if c.slot(w.expected_shard_id) is .None { fail blooddb.store.bad_request("shard ${w.expected_shard_id} does not exist in collection $name") }
+    if w.expected_shard_id == shard { return filter.clone() }
+    .Some(blooddb.api.Filter { should: .None, min_should: .None, must: .Some([blooddb.api.Condition.HasId(blooddb.api.HasIdCondition { has_id: [] })]), must_not: .None })
+}
+
+pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply) fails { Refusal } {
+    let shard = plain_number(r.path[3], u32.MAX.to_u64(), "u32")?.to_u32()
+    let name = r.path[1].clone()
+    let o = Options.plainly(r.query)
+    match t {
+        .Points => {
+            let (_, x) = (o.of_read()?, r.read_plainly<ShardPoints>()?)
+            let wanted = blooddb.api.PointRequest { ids: x.ids.clone(), with_payload: x.with_payload.clone(), with_vector: x.with_vector.clone(), shard_key: .None }
+            s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_points(c, .Some(shard), wanted, mut reply.body) })?
+        }
+        .Scroll => {
+            let (_, x) = (o.of_read()?, r.read_plainly<ShardScroll>()?)
+            s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try scroll_shard(c, own, shard, x, mut reply) })?
+        }
+        .Count => {
+            let (_, x) = (o.of_read()?, r.read_plainly<ShardCount>()?)
+            s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try count_shard(c, own, shard, x, mut reply) })?
+        }
+        .CleanUp => {
+            let is_waiting = o.flag("wait")? ?? false
+            let _ = o.nonzero("timeout")?
+            s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { if c.slot(shard) is .None { .Err(blooddb.store.not_found("Shard $shard not found not found")) } else { .Ok(()) } })?
+            // Nothing is where it doesn't belong.
+            reply.result(blooddb.api.UpdateResult { operation_id: .None, status: if is_waiting { .Completed } else { .Acknowledged } })
+        }
+    }
+}
+
+priv fn scroll_shard(c: blooddb.store.State, name: str, shard: u32, x: ShardScroll, mut reply: Reply) fails { blooddb.store.Failure } {
+    let wanted = blooddb.api.ScrollRequest {
+        offset: x.offset, limit: x.limit, filter: belonging(c, name, shard, x.hash_ring_filter, x.filter)?,
+        with_payload: x.with_payload.clone(), with_vector: x.with_vector.clone(), order_by: x.order_by.clone(), shard_key: .None,
+    }
+    blooddb.query.write_scroll(c, .Some(shard), wanted, mut reply.body)?
+}
+
+priv fn count_shard(c: blooddb.store.State, name: str, shard: u32, x: ShardCount, mut reply: Reply) fails { blooddb.store.Failure } {
+    let wanted = blooddb.api.CountRequest { filter: belonging(c, name, shard, x.hash_ring_filter, x.filter)?, exact: x.exact, shard_key: .None }
+    reply.result(blooddb.api.CountResult { count: blooddb.query.count_points(c, .Some(shard), wanted)? })
 }

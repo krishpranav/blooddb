@@ -1,22 +1,12 @@
 """Every kind of query over a few points whose scores are all different."""
 
-import random
+from twin_data import WORDS, Data
 
-R = random.Random(7)
+DATA = Data(7)
+R, vec, sparse = DATA.random, DATA.vec, DATA.sparse
 C = "/collections/q"
 Q = f"{C}/points/query"
 W = "?wait=true"
-
-
-def vec(n, digits=3):
-    return [round(R.uniform(-1, 1), digits) for _ in range(n)]
-
-
-def sparse(n=4):
-    return {"indices": sorted(R.sample(range(12), n)), "values": [round(R.uniform(0.1, 2), 3) for _ in range(n)]}
-
-
-WORDS = "red green blue dark light warm cold old new small large round flat".split()
 
 
 def point(i):
@@ -276,7 +266,7 @@ TEXT = [
     ask(query={"text": "red"}, using="g"),
     ask(query={"text": "red"}, using="nope"),
     ask(query={"text": "red old"}, using="t", filter={"must": [{"key": "num", "match": {"value": 1}}]}),
-    ask(query={"fusion": "rrf"}, prefetch=[{"query": {"text": "red"}, "using": "t", "limit": 5}, *TWO]),
+    ask(query={"fusion": "rrf"}, prefetch=[{"query": {"text": "red blue dark"}, "using": "t", "limit": 5}, *TWO]),
 ]
 
 G = f"{C}/points/query/groups"

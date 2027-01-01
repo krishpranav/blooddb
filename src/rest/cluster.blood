@@ -1,0 +1,75 @@
+/// Requests about the servers that work together, and about where the shards of a collection are.
+namespace blooddb.rest
+
+@derive(Copy, Eq, Show)
+pub enum ClusterTask {
+    Status, Recover, RemovePeer, Telemetry, Keys, Key, SetKey, DropKey, Consensus, PatchConsensus, Lag, SharedIndexing, SetSharedIndexing,
+    OfCollection, ChangeCollection, ShardKeys, CreateShardKey, DropShardKey,
+}
+
+/// What a server says about its cluster.
+@derive(blooddb.json.Write)
+priv struct ClusterStatus { status: str }
+
+/// Any JSON object.
+@derive(blooddb.json.Read)
+priv struct AnyObject { }
+
+priv fn alone() -> Refusal { failed(blooddb.store.standalone()) }
+
+pub fn Server.about_cluster(s: Server, t: ClusterTask, r: Request, mut reply: Reply) fails { Refusal } {
+    match t {
+        .Status => reply.result(ClusterStatus { status: "disabled" }),
+        .Recover | .Keys | .Key | .Consensus | .DropKey => { if t == .DropKey { let _ = Options.of(r.query).flag("wait")? }; fail alone() }
+        .RemovePeer => s.remove_peer(r)?,
+        .Telemetry => {
+            let o = Options.of(r.query)
+            let _ = (o.number("details_level")?, o.at_least_one("timeout")?)
+            fail failed(blooddb.store.service_error("Could not get telemetry from cluster"))
+        }
+        .SetKey => {
+            let _ = (Options.of(r.query).flag("wait")?, r.read_plainly<blooddb.api.Json>()?)
+            fail alone()
+        }
+        .PatchConsensus => s.patch_consensus(r)?,
+        .Lag => {
+            let _ = Options.of(r.query).at_least_one("timeout")?
+            fail failed(blooddb.store.bad_request("Consensus lag is only available in distributed mode"))
+        }
+        .SharedIndexing => reply.result(blooddb.api.SharedIndexingStatus { configured: false, enabled: false }),
+        .SetSharedIndexing => {
+            let _ = (Options.of(r.query).flag("wait")?, r.read<blooddb.api.SetSharedIndexing>()?)
+            fail failed(blooddb.store.bad_request("Shared indexing is not configured on this peer, see `indexing_service` in the settings"))
+        }
+        .OfCollection => {
+            let name = r.collection_name()?
+            reply.result(s.with<blooddb.api.CollectionClusterInfo>(name, |c: blooddb.store.State| -> blooddb.api.CollectionClusterInfo { c.cluster_info(s.peer) })?)
+        }
+        .ChangeCollection => s.change_shards<blooddb.api.ClusterOperations>(r)?,
+        .ShardKeys => {
+            let name = r.collection_name()?
+            reply.result(s.with<blooddb.api.ShardKeysResponse>(name, |c: blooddb.store.State| -> blooddb.api.ShardKeysResponse { c.shard_keys() })?)
+        }
+        .CreateShardKey => s.change_shards<blooddb.api.CreateShardingKey>(r)?,
+        .DropShardKey => s.change_shards<blooddb.api.DropShardingKey>(r)?,
+    }
+}
+
+priv fn Server.remove_peer(_s: Server, r: Request) fails { Refusal } {
+    let _ = plain_number(r.path[2], u64.MAX, "u64")?
+    let o = Options.of(r.query)
+    let _ = (o.flag("force")?, o.at_least_one("timeout")?)
+    fail alone()
+}
+
+priv fn Server.patch_consensus(_s: Server, r: Request) fails { Refusal } {
+    let _ = (Options.plainly(r.query).flag("dry_run")?, r.read_plainly<AnyObject>()?)
+    fail failed(blooddb.store.forbidden("Consensus state patch API is disabled in the configuration, enable it with `service.enable_consensus_state_patch`"))
+}
+
+/// Changes where the shards of a collection are. That needs more servers than one.
+priv fn Server.change_shards<T: blooddb.json.Read + blooddb.json.Check>(_s: Server, r: Request) fails { Refusal } {
+    let _ = r.collection_name()?
+    let _ = (Options.of(r.query).at_least_one("timeout")?, r.read<T>()?)
+    fail alone()
+}

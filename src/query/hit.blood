@@ -1,0 +1,146 @@
+/// The points of an answer, and how they are ranked.
+namespace blooddb.query
+
+/// What a point is ordered by if that isn't its score.
+@derive(Copy, Show)
+pub enum OrderValue { Int(i64), Float(f64) }
+
+/// What an earlier search thought of a point: its score, if it has any, and what the searches
+/// before that one thought.
+@derive(Show)
+pub struct Opinion { pub score: Option<f32>, pub before: Vec<Option<Opinion>> }
+
+/// A point that was found.
+@derive(Show)
+pub struct Hit {
+    pub spot: blooddb.shard.Spot,
+    pub id: blooddb.api.PointId,
+    pub version: u64,
+    pub score: f32,
+    pub order: Option<OrderValue> = .None,
+    /// What the searches before the last one thought, one after the other. Empty if nobody asked.
+    pub before: Vec<Option<Opinion>> = [],
+}
+
+/// How a list of points is sorted.
+@derive(Copy, Eq, Show)
+pub enum Rank {
+    /// The highest value first, and the highest id among equals.
+    Highest,
+    /// The lowest value first, and the lowest id among equals.
+    Lowest,
+    /// The lowest id first, whatever the values are.
+    Ids,
+}
+
+/// The first float that is too large for an `i64`.
+priv const TOO_LARGE: f64 = 9_223_372_036_854_775_808.0
+
+priv fn compare_floats(a: f64, b: f64) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    // Either they are equal, or one isn't a number. Those come after all others.
+    std.f64.is_nan(a).cmp(std.f64.is_nan(b))
+}
+
+priv fn compare_mixed(a: i64, b: f64) -> std.Ordering {
+    if std.f64.is_nan(b) || b >= TOO_LARGE { return .Less }
+    if b < -TOO_LARGE { return .Greater }
+    let whole = std.f64.trunc(b)
+    let order = a.cmp(whole.to_i64())
+    if order == .Equal { compare_floats(whole, b) } else { order }
+}
+
+/// Compares exactly, also whole numbers with others.
+pub fn compare_values(a: OrderValue, b: OrderValue) -> std.Ordering {
+    match a {
+        .Int(x) => match b { .Int(y) => x.cmp(y), .Float(y) => compare_mixed(x, y) },
+        .Float(x) => match b { .Int(y) => compare_mixed(y, x).reverse(), .Float(y) => compare_floats(x, y) },
+    }
+}
+
+/// Lower values and then lower ids first. A point that has something to be ordered by counts more
+/// than one that only has a score.
+priv fn compare_hits(a: Hit, b: Hit) -> std.Ordering {
+    let order: std.Ordering = match a.order {
+        .Some(x) => match b.order { .Some(y) => compare_values(x, y), .None => .Greater },
+        .None => match b.order { .Some(_) => .Less, .None => compare_floats(a.score.to_f64(), b.score.to_f64()) },
+    }
+    if order == .Equal { a.id.cmp(b.id) } else { order }
+}
+
+pub fn Rank.compare(r: Rank, a: Hit, b: Hit) -> std.Ordering {
+    match r { .Highest => compare_hits(b, a), .Lowest => compare_hits(a, b), .Ids => a.id.cmp(b.id) }
+}
+
+/// The best `limit` points of several lists, each of them sorted by `rank`. The same point with the
+/// same value counts once.
+pub fn merge(move lists: Vec<Vec<Hit>>, rank: Rank, limit: u64) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    let count = lists.len()
+    for list in move lists { all.append_move(move list) }
+    if count > 1 { each_once(move all, rank, limit) } else { first(move all, limit) }
+}
+
+/// Sorts points and keeps the first `limit` of them. The same point with the same value counts once.
+pub fn each_once(move hits: Vec<Hit>, rank: Rank, limit: u64) -> Vec<Hit> {
+    hits.sort_by(|a: Hit, b: Hit| -> std.Ordering { rank.compare(a, b) })
+    hits.dedup_by(|a: Hit, b: Hit| -> bool { rank.compare(a, b) == .Equal })
+    first(move hits, limit)
+}
+
+/// The first `count` points of a list.
+pub fn first(move hits: Vec<Hit>, count: u64) -> Vec<Hit> { hits.truncate(count); hits }
+
+/// Sorts points, and keeps the best ones, as long as they're better than the threshold.
+pub fn best_hits(move hits: Vec<Hit>, rank: Rank, limit: u64, threshold: Option<f32>) -> Vec<Hit> {
+    hits.sort_by(|a: Hit, b: Hit| -> std.Ordering { rank.compare(a, b) })
+    let t = threshold ?? { return first(move hits, limit) }
+    let count = hits.find_index(|h: Hit| -> bool { !(if rank == .Lowest { h.score < t } else { h.score > t }) }) ?? hits.len()
+    first(move hits, std.num.min<u64>(count, limit))
+}
+
+test "whole numbers and others are compared exactly" {
+    assert compare_values(.Int(3), .Float(3.0)) == .Equal
+    assert compare_values(.Int(3), .Float(3.5)) == .Less
+    assert compare_values(.Int(-3), .Float(-3.5)) == .Greater
+    assert compare_values(.Float(-3.5), .Int(-3)) == .Less
+    // As a float, the first one would be the same as the second.
+    assert compare_values(.Int(9_007_199_254_740_993), .Float(9_007_199_254_740_992.0)) == .Greater
+    assert compare_values(.Int(i64.MAX), .Float(9_223_372_036_854_775_808.0)) == .Less
+    assert compare_values(.Int(i64.MIN), .Float(-9_223_372_036_854_775_808.0)) == .Equal
+    assert compare_values(.Int(0), .Float(std.f64.NEG_INFINITY)) == .Greater
+    assert compare_values(.Float(std.f64.NAN), .Int(i64.MAX)) == .Greater
+    assert compare_values(.Float(std.f64.NAN), .Float(std.f64.NAN)) == .Equal
+}
+
+priv fn hit_of(id: u64, score: f32, order: Option<OrderValue>) -> Hit {
+    Hit { spot: blooddb.shard.Spot { part: 0, row: 0 }, id: blooddb.api.PointId.number(id), version: 1, score, order }
+}
+
+priv fn ids_of(hits: [Hit]) -> Vec<u64> { [h.id.low for h in hits] }
+
+test "lists are merged by value and then by id" {
+    let (a, b) = (hit_of(1, 2.0, .None), hit_of(2, 1.0, .None))
+    let (c, d) = (hit_of(3, 2.0, .None), hit_of(4, 0.5, .None))
+    assert ids_of(merge([[a.clone(), b.clone()], [c.clone(), d.clone()]], .Highest, 3)) == [3u64, 1, 2].to_vec()
+    assert ids_of(merge([[b.clone(), a.clone()], [d.clone(), c.clone()]], .Lowest, 9)) == [4u64, 2, 1, 3].to_vec()
+    assert ids_of(merge([[a.clone(), b.clone()], [c.clone(), d.clone()]], .Ids, 9)) == [1u64, 2, 3, 4].to_vec()
+}
+
+test "the same point with the same value counts once" {
+    let (a, b) = (hit_of(1, 2.0, .None), hit_of(1, 1.0, .None))
+    assert ids_of(merge([[a.clone(), b.clone()], [a.clone()]], .Highest, 9)) == [1u64, 1].to_vec()
+}
+
+test "a point with something to be ordered by comes before one that only has a score" {
+    let (a, b) = (hit_of(1, 9.0, .None), hit_of(2, 1.0, .Some(.Int(-5))))
+    assert ids_of(merge([[a], [b]], .Highest, 9)) == [2u64, 1].to_vec()
+}
+
+test "only what's better than the threshold is kept" {
+    let all: Vec<Hit> = [hit_of(1, 1.0, .None), hit_of(2, 3.0, .None), hit_of(3, 2.0, .None)]
+    assert ids_of(best_hits(all.clone(), .Highest, 9, .Some(1.0))) == [2u64, 3].to_vec()
+    assert ids_of(best_hits(all.clone(), .Lowest, 9, .Some(3.0))) == [1u64, 3].to_vec()
+    assert ids_of(best_hits(move all, .Highest, 1, .None)) == [2u64].to_vec()
+}

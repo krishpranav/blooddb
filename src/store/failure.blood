@@ -34,6 +34,7 @@ pub struct Failure {
 pub fn bad_input(why: str) -> Failure { Failure { kind: .BadInput, why: why.clone() } }
 pub fn bad_request(why: str) -> Failure { Failure { kind: .BadRequest, why: why.clone() } }
 pub fn not_found(why: str) -> Failure { Failure { kind: .NotFound, why: why.clone() } }
+pub fn forbidden(why: str) -> Failure { Failure { kind: .Forbidden, why: why.clone() } }
 pub fn service_error(why: str) -> Failure { Failure { kind: .Service, why: why.clone() } }
 pub fn no_vector(name: str) -> Failure { bad_input("Not existing vector name error: $name") }
 pub fn no_point(id: blooddb.api.PointId) -> Failure { not_found("No point with id ${id.text()} found") }

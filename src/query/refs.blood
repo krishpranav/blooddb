@@ -1,0 +1,147 @@
+/// Points that queries refer to instead of giving a vector.
+namespace blooddb.query
+
+/// Points of one collection, or of some of its shards, with the vectors that are needed of them.
+priv struct Origin {
+    /// Nothing for the collection that is searched.
+    collection: Option<str>,
+    shard_key: Option<blooddb.api.ShardKeySelector>,
+    names: Vec<str>,
+    ids: Vec<blooddb.api.PointId>,
+    /// For each point that exists its vectors, in the order of `names`.
+    found: std.Map<blooddb.api.PointId, Vec<Option<blooddb.api.Vector>>>,
+}
+
+pub struct Refs { priv origins: Vec<Origin> }
+
+pub fn Refs.none() -> Refs { Refs { origins: [] } }
+
+/// The vector that is taken of points which a search refers to.
+pub fn lookup_name(p: blooddb.api.Prefetch) -> str {
+    if p.lookup_from is .Some(x) && x.vector is .Some(name) { return name.clone() }
+    p.using.clone() ?? ""
+}
+
+priv fn add_new<T: std.Clone + std.Eq>(mut list: Vec<T>, x: T) { if !list.contains(x) { list.push(x.clone()) } }
+
+/// Notes that some points are needed.
+pub fn Refs.add(mut r: Refs, from: Option<blooddb.api.LookupLocation>, name: str, ids: [blooddb.api.PointId]) {
+    if ids.len() == 0 { return }
+    let (collection, shard_key): (Option<str>, Option<blooddb.api.ShardKeySelector>) = if from is .Some(x) { (.Some(x.collection.clone()), x.shard_key.clone()) } else { (.None, .None) }
+    let known = r.origins.find_index(|o: Origin| -> bool { o.collection == collection && o.shard_key == shard_key })
+    let at = known ?? {
+        r.origins.push(Origin { collection: collection.clone(), shard_key: shard_key.clone(), names: [], ids: [], found: std.Map.new<blooddb.api.PointId, Vec<Option<blooddb.api.Vector>>>() })
+        r.origins.len() - 1
+    }
+    add_new<str>(mut r.origins[at].names, name)
+    for id in ids { r.origins[at].ids.push(id) }
+}
+
+/// The points that a search refers to, in the order that they are looked up.
+pub fn ids_in(p: blooddb.api.Prefetch) -> Vec<blooddb.api.PointId> {
+    let out: Vec<blooddb.api.PointId> = []
+    if p.query is .Some(q) { each_input(q, |v: blooddb.api.VectorInput| -> () { if v is .Id(id) { out.push(id) } }) }
+    out
+}
+
+/// Notes all points that a question refers to.
+pub fn Refs.add_all(mut r: Refs, q: Question) {
+    each_level(q.top, |p: blooddb.api.Prefetch| -> () { r.add(p.lookup_from, lookup_name(p), ids_in(p)) })
+}
+
+/// A vector as a request would have it.
+pub fn asked_vector(v: blooddb.segment.NewVector, form: blooddb.segment.Form) -> blooddb.api.Vector {
+    match form {
+        .Sparse { .. } => {
+            let count = v.dims.len() / 4
+            .Sparse(blooddb.api.SparseVector {
+                indices: [std.bytes.load_u32_le(v.dims, i * 4) for i in 0..count],
+                values: [std.f32.from_bits(std.bytes.load_u32_le(v.values, i * 4)) for i in 0..count],
+            })
+        }
+        .Dense { dim, number, is_multi, .. } => {
+            let size = dim * number.size()
+            let rows: Vec<Vec<f32>> = []
+            for i in 0..v.values.len() / size {
+                let row = std.Vec.filled<f32>(dim, 0.0)
+                blooddb.math.decode(v.values.view_of()[i * size..(i + 1) * size], number, mut row)
+                rows.push(move row)
+            }
+            if is_multi { .MultiDense(rows) } else { .Dense(rows[0].clone()) }
+        }
+    }
+}
+
+/// The vectors of a point that have the given names, as far as it has them.
+priv fn vectors_of(o: blooddb.shard.Opened, spot: blooddb.shard.Spot, names: [str]) -> Vec<Option<blooddb.api.Vector>> fails { blooddb.store.Failure } {
+    let out: Vec<Option<blooddb.api.Vector>> = Vec.with_capacity<Option<blooddb.api.Vector>>(names.len())
+    for name in names {
+        let spec = o.schema.vectors[o.schema.vector(name) ?? { fail blooddb.store.no_vector(name) }]
+        let one: Option<blooddb.api.Vector> = .None
+        if o.parts[spot.part.to_u64()].table.vectors(spec) is .Some(all) && all.of(spot.row) is .Some(v) { one = .Some(asked_vector(v, spec.form)) }
+        out.push(move one)
+    }
+    out
+}
+
+/// Looks up the points in their collection.
+priv fn Origin.fill(mut g: Origin, s: blooddb.store.State) fails { blooddb.store.Failure } {
+    let wrong: Option<blooddb.store.Failure> = .None
+    s.read(s.places(g.shard_key)?, |o: blooddb.shard.Opened| -> () {
+        for id in g.ids {
+            if wrong is .Some(_) || g.found.contains(id) { continue }
+            let spot = o.find(id) ?? { continue }
+            match try vectors_of(o, spot, g.names) {
+                .Ok(v) => { let _ = g.found.put(id, v) }
+                .Err(f) => { wrong = .Some(f.clone()) }
+            }
+        }
+    })
+    if wrong is .Some(f) { fail f.clone() }
+}
+
+/// Looks up all points that were noted. `s`: the collection that is searched.
+pub fn Refs.fetch(mut r: Refs, store: blooddb.store.Store, s: blooddb.store.State) fails { blooddb.store.Failure } {
+    for i in 0..r.origins.len() {
+        let name = r.origins[i].collection.clone() ?? { r.origins[i].fill(s)?; continue }
+        let done = try store.with<Result<(), blooddb.store.Failure>>(name, |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> {
+            c.with<Result<(), blooddb.store.Failure>>(|other: blooddb.store.State| -> Result<(), blooddb.store.Failure> { try r.origins[i].fill(other) })
+        })
+        match done {
+            .Ok(.Ok(_)) => (),
+            .Ok(.Err(f)) => fail f.clone(),
+            .Err(_) => fail blooddb.store.not_found("Collection $name not found"),
+        }
+    }
+}
+
+/// The place of the origin that knows a point, and its vectors.
+priv fn Refs.origin_of(r: Refs, from: Option<blooddb.api.LookupLocation>, id: blooddb.api.PointId) -> Option<u64> {
+    let collection: Option<str> = if from is .Some(x) { .Some(x.collection.clone()) } else { .None }
+    // What was looked up last counts, if a point was looked up several times.
+    for i in 0..r.origins.len() {
+        let at = r.origins.len() - 1 - i
+        if r.origins[at].collection == collection && r.origins[at].found.contains(id) { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether a point exists.
+pub fn Refs.has(r: Refs, from: Option<blooddb.api.LookupLocation>, id: blooddb.api.PointId) -> bool { r.origin_of(from, id) is .Some(_) }
+
+/// The vector of a point, if it has one of that name.
+pub fn Refs.vector(r: Refs, from: Option<blooddb.api.LookupLocation>, name: str, id: blooddb.api.PointId) -> Option<blooddb.api.Vector> {
+    let at = r.origin_of(from, id)?
+    let place = r.origins[at].names.find_index(|n: str| -> bool { n == name })?
+    let all = r.origins[at].found.lookup(id)?
+    all[place].clone()
+}
+
+/// The first point that a question refers to and that doesn't exist.
+pub fn Refs.missing(r: Refs, q: Question) -> Option<blooddb.api.PointId> {
+    let missing: Option<blooddb.api.PointId> = .None
+    each_level(q.top, |p: blooddb.api.Prefetch| -> () {
+        for id in ids_in(p) { if missing is .None && !r.has(p.lookup_from, id) { missing = .Some(id) } }
+    })
+    missing
+}

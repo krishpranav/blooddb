@@ -1,0 +1,185 @@
+/// From what was asked to what the shards are asked.
+namespace blooddb.query
+
+/// The type of an index, as requests name it.
+priv fn type_name(k: blooddb.field.Kind) -> str {
+    match k {
+        .Word => "keyword",
+        .Whole { .. } => "integer",
+        .Float => "float",
+        .Date => "datetime",
+        .Uuid => "uuid",
+        .Bool => "bool",
+        .Place => "geo",
+        .Text { .. } => "text",
+    }
+}
+
+/// The payload field that a search in texts is about.
+priv fn text_field(using: str) -> blooddb.api.Path fails { blooddb.store.Failure } {
+    if using == "" { fail blooddb.store.bad_request("A text query needs `using` to name the payload field to search") }
+    blooddb.api.Path.parse(using) ?? { fail blooddb.store.bad_request("A text query's `using` must be a payload field, got `$using`") }
+}
+
+/// The words that a search in texts is about.
+priv fn words_of(t: blooddb.api.TextInterface, using: str) -> Words fails { blooddb.store.Failure } {
+    let field = text_field(using)?
+    match t {
+        .Query(text) => Words { field, text: text.clone(), k: USUAL_WORDS_K, b: USUAL_WORDS_B },
+        .Struct(x) => {
+            let (k, b) = (USUAL_WORDS_K, USUAL_WORDS_B)
+            if x.scoring is .Some(.Bm25(how)) { k = how.bm25.k ?? USUAL_WORDS_K; b = how.bm25.b ?? USUAL_WORDS_B }
+            Words { field, text: x.query.clone(), k, b }
+        }
+    }
+}
+
+/// Refuses a search in texts whose field has no index that ranks.
+priv fn check_words(w: Words, schema: blooddb.segment.Schema) fails { blooddb.store.Failure } {
+    let name = w.field.text()
+    let at = schema.field(w.field) ?? { fail blooddb.store.bad_request("A text query needs a text index on `$name`, which has none") }
+    match schema.fields[at].kind {
+        .Text { ranks, .. } => if !ranks { fail blooddb.store.bad_request("The text index on `$name` does not score: set `scoring` on it to query it") },
+        _ => fail blooddb.store.bad_request("A text query needs a text index on `$name`, which is indexed as ${type_name(schema.fields[at].kind)}"),
+    }
+    if !(std.f32.is_finite(w.k) && w.k >= 0.0) { fail blooddb.store.bad_request("A text query's `k` must be non-negative, got ${blooddb.api.plain_float(w.k)}") }
+    if !(w.b >= 0.0 && w.b <= 1.0) { fail blooddb.store.bad_request("A text query's `b` must be within [0, 1], got ${blooddb.api.plain_float(w.b)}") }
+}
+
+/// Refuses a question if one of its searches in texts can't work.
+pub fn Question.check_texts(q: Question, schema: blooddb.segment.Schema) fails { blooddb.store.Failure } { check_texts(q.top, schema)? }
+
+priv fn check_texts(p: blooddb.api.Prefetch, schema: blooddb.segment.Schema) fails { blooddb.store.Failure } {
+    if p.query is .Some(.Query(.Text(t))) { check_words(words_of(t.text, p.using.clone() ?? "")?, schema)? }
+    if p.prefetch is .Some(all) { for x in all { check_texts(x, schema)? } }
+}
+
+/// Refuses what doesn't go together.
+priv fn check_together(p: blooddb.api.Prefetch) fails { blooddb.store.Failure } {
+    if p.prefetch is .Some(all) && all.len() > 0 && p.query is .None {
+        fail blooddb.store.bad_request("A query is needed to merge the prefetches. Can't have prefetches without defining a query.")
+    }
+    if p.score_threshold is .Some(_) {
+        if p.query is .None { fail blooddb.store.bad_request("A query is needed to use the score_threshold. Can't have score_threshold without defining a query.") }
+        if p.query is .Some(.Query(.OrderBy(_))) { fail blooddb.store.bad_request("Can't use score_threshold with an order_by query.") }
+    }
+    let is_fusion = p.query is .Some(.Query(.Fusion(_))) || p.query is .Some(.Query(.Rrf(_))) || p.query is .Some(.Query(.Dbsf(_)))
+    if is_fusion && (p.using.clone() ?? "") != "" { fail blooddb.store.bad_request("Fusion queries cannot be combined with the 'using' field.") }
+}
+
+/// The vector that a search gives, or that the point has which it gives instead.
+priv fn Refs.resolved(r: Refs, p: blooddb.api.Prefetch, v: blooddb.api.VectorInput) -> blooddb.api.Vector fails { blooddb.store.Failure } {
+    match v {
+        .DenseVector(x) => .Dense(x.clone()),
+        .SparseVector(x) => .Sparse(x.clone()),
+        .MultiDenseVector(x) => .MultiDense(x.clone()),
+        .Id(id) => {
+            let name = lookup_name(p)
+            r.vector(p.lookup_from, name, id) ?? { fail blooddb.store.not_found("Vector with name ${blooddb.json.in_quotes(name)} for point not found") }
+        }
+        .Document(_) | .Image(_) | .Object(_) => fail blooddb.store.no_model(),
+    }
+}
+
+priv fn Refs.all_resolved(r: Refs, p: blooddb.api.Prefetch, list: Option<Vec<blooddb.api.VectorInput>>) -> Vec<blooddb.api.Vector> fails { blooddb.store.Failure } {
+    let out: Vec<blooddb.api.Vector> = []
+    if list is .Some(all) { for v in all { out.push(r.resolved(p, v)?) } }
+    out
+}
+
+priv fn Refs.add_pairs(r: Refs, p: blooddb.api.Prefetch, pairs: Option<Vec<blooddb.api.ContextPair>>, mut out: Vec<blooddb.api.Vector>) fails { blooddb.store.Failure } {
+    if pairs is .Some(all) { for x in all { out.push(r.resolved(p, x.positive)?); out.push(r.resolved(p, x.negative)?) } }
+}
+
+/// What points should be like so that they are near to some examples and far from others.
+pub fn like_examples(using: str, move wanted: Vec<blooddb.api.Vector>, move unwanted: Vec<blooddb.api.Vector>, how: Option<blooddb.api.RecommendStrategy>) -> Likeness fails { blooddb.store.Failure } {
+    let count = wanted.len()
+    let way: Way = match how ?? .AverageVector {
+        .AverageVector => return Likeness { using: using.clone(), way: .Nearest, vectors: [vector_between(wanted, unwanted)?] },
+        .BestScore => .Best { wanted: count },
+        .SumScores => .Sum { wanted: count },
+    }
+    let vectors = move wanted
+    vectors.append_move(move unwanted)
+    Likeness { using: using.clone(), way, vectors }
+}
+
+priv fn Refs.like_feedback(r: Refs, p: blooddb.api.Prefetch, x: blooddb.api.RelevanceFeedbackInput) -> Likeness fails { blooddb.store.Failure } {
+    let .Naive(how) = x.strategy
+    let vectors: Vec<blooddb.api.Vector> = [r.resolved(p, x.target)?]
+    for item in x.feedback { vectors.push(r.resolved(p, item.example)?) }
+    let weights = feedback_weights([item.score for item in x.feedback], how.naive.b, how.naive.c)
+    Likeness { using: p.using.clone() ?? "", way: .Feedback { target: how.naive.a.to_f64(), weights }, vectors }
+}
+
+priv fn nearest_to(p: blooddb.api.Prefetch, move v: blooddb.api.Vector) -> Likeness { Likeness { using: p.using.clone() ?? "", way: .Nearest, vectors: [move v] } }
+
+/// Which points a search wants.
+priv fn Refs.what(r: Refs, p: blooddb.api.Prefetch) -> What fails { blooddb.store.Failure } {
+    let using = p.using.clone() ?? ""
+    match p.query ?? { return .Ids } {
+        .Nearest(v) => .Like(nearest_to(p, r.resolved(p, v)?)),
+        .Query(.Nearest(x)) => {
+            let like = nearest_to(p, r.resolved(p, x.nearest)?)
+            let mmr = x.mmr ?? { return .Like(like) }
+            let lambda: f32 = if mmr.diversity is .Some(d) { 1.0f32 - d } else { 0.5 }
+            .Diverse { like, lambda, candidates: mmr.candidates_limit ?? p.limit ?? USUAL_LIMIT }
+        }
+        .Query(.Recommend(x)) => {
+            let wanted = r.all_resolved(p, x.recommend.positive)?
+            let unwanted = r.all_resolved(p, x.recommend.negative)?
+            .Like(like_examples(using, move wanted, move unwanted, x.recommend.strategy)?)
+        }
+        .Query(.Discover(x)) => {
+            let vectors: Vec<blooddb.api.Vector> = [r.resolved(p, x.discover.target)?]
+            r.add_pairs(p, x.discover.context, mut vectors)?
+            .Like(Likeness { using, way: .Discover, vectors })
+        }
+        .Query(.Context(x)) => {
+            let vectors: Vec<blooddb.api.Vector> = []
+            r.add_pairs(p, x.context.pairs, mut vectors)?
+            .Like(Likeness { using, way: .Context, vectors })
+        }
+        .Query(.RelevanceFeedback(x)) => .Like(r.like_feedback(p, x.relevance_feedback)?),
+        .Query(.OrderBy(x)) => .Order(order_of(x.order_by)),
+        .Query(.Fusion(x)) => if x.fusion == .Rrf { .Places { k: USUAL_K, weights: .None } } else { .Scores { weights: .None } },
+        .Query(.Rrf(x)) => .Places { k: x.rrf.k ?? USUAL_K, weights: x.rrf.weights.clone() },
+        .Query(.Dbsf(x)) => .Scores { weights: x.dbsf.weights.clone() },
+        .Query(.Formula(x)) => .Formula(Formula.of(x)?),
+        .Query(.Sample(_)) => .Random,
+        .Query(.Text(x)) => .Text(words_of(x.text, using)?),
+    }
+}
+
+/// A search with all that come before it. Each of them only looks at points that `outer` lets
+/// through.
+priv fn Refs.ask(r: Refs, p: blooddb.api.Prefetch, outer: Option<blooddb.api.Filter>) -> Ask fails { blooddb.store.Failure } {
+    check_together(p)?
+    let what = r.what(p)?
+    let filter = joined(outer, p.filter)
+    let sources: Vec<Ask> = []
+    if p.prefetch is .Some(all) { for x in all { sources.push(r.ask(x, filter)?) } }
+    Ask { what, sources, filter, threshold: p.score_threshold, limit: p.limit ?? USUAL_LIMIT, params: p.params.clone() }
+}
+
+/// A filter that leaves some points out.
+pub fn all_but(ids: [blooddb.api.PointId]) -> Option<blooddb.api.Filter> {
+    if ids.len() == 0 { return .None }
+    .Some(blooddb.api.Filter { should: .None, min_should: .None, must: .None, must_not: .Some([.HasId(blooddb.api.HasIdCondition { has_id: ids.to_vec() })]) })
+}
+
+/// What a question asks of the shards of the collection `name`. Points of the collection that it
+/// refers to aren't found.
+pub fn Question.ask(q: Question, name: str, r: Refs) -> Ask fails { blooddb.store.Failure } {
+    let known: Vec<blooddb.api.PointId> = []
+    each_level(q.top, |p: blooddb.api.Prefetch| -> () {
+        let is_elsewhere = p.lookup_from is .Some(x) && x.collection != name
+        if !is_elsewhere { known.append_move(ids_in(p)) }
+    })
+    let ask = r.ask(q.top, all_but(known))?
+    ask.limit = ask.limit.saturating_add(q.skipped(ask))
+    ask
+}
+
+/// How many points of an answer are left out. Of points in no order, it makes no difference which.
+pub fn Question.skipped(q: Question, a: Ask) -> u64 { if a.what is .Random && a.sources.len() == 0 { 0 } else { q.offset } }

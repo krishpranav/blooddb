@@ -1,0 +1,28 @@
+/// Where the shards of a collection are.
+namespace blooddb.store
+
+/// The shards of a collection, all of them on this server. `peer`: the number of the server.
+pub fn State.cluster_info(s: State, peer: u64) -> blooddb.api.CollectionClusterInfo {
+    let local_shards: Vec<blooddb.api.LocalShardInfo> = []
+    for i in 0..s.slots.len() {
+        let n = 0u64
+        s.read([i], |o: blooddb.shard.Opened| -> () { n = o.count() })
+        local_shards.push(blooddb.api.LocalShardInfo { shard_id: s.slots[i].number, shard_key: s.slots[i].key.clone(), points_count: n, state: .Active })
+    }
+    local_shards.sort_by_key(|x: blooddb.api.LocalShardInfo| -> u32 { x.shard_id })
+    blooddb.api.CollectionClusterInfo { peer_id: peer, shard_count: s.slots.len(), local_shards, remote_shards: [], shard_transfers: [], resharding_operations: .None }
+}
+
+/// The keys of a collection that is sharded by hand. Others have none.
+pub fn State.shard_keys(s: State) -> blooddb.api.ShardKeysResponse {
+    if !(s.config.params.sharding_method is .Some(.Custom)) { return blooddb.api.ShardKeysResponse { shard_keys: .None } }
+    let all: Vec<blooddb.api.ShardKeyDescription> = []
+    for f in s.families { if f.key is .Some(key) { all.push(blooddb.api.ShardKeyDescription { key: key.clone() }) } }
+    blooddb.api.ShardKeysResponse { shard_keys: .Some(all) }
+}
+
+/// The shards that a request wants to read: a single one, or those of a key, or all.
+pub fn State.reached(s: State, shard: Option<u32>, key: Option<blooddb.api.ShardKeySelector>) -> Vec<u64> fails { Failure } {
+    let number = shard ?? { return s.places(key)? }
+    [s.slot(number) ?? { fail not_found("shard $number not found") }].to_vec()
+}

@@ -1,0 +1,32 @@
+/// Requests about snapshots: copies of collections, of single shards, or of everything.
+namespace blooddb.rest
+
+@derive(Copy, Eq, Show)
+pub enum SnapshotTask {
+    List, Create, Upload, Recover, Load, Drop,
+    ListFull, CreateFull, LoadFull, DropFull,
+    ListOfShard, CreateOfShard, StreamShard, RecoverShard, UploadShard, LoadOfShard, DropOfShard,
+    CreatePartial, RecoverPartial, RecoverPartialFrom, Manifest,
+}
+
+/// The number of a shard in an address.
+priv fn shard_number(text: str) -> u32 fails { Refusal } {
+    if whole(text) is .Ok(n) && n <= u32.MAX.to_u64() { return n.to_u32() }
+    fail unread_path("can not parse ${blooddb.json.in_quotes(text)} to a u32")
+}
+
+pub fn Server.about_snapshots(s: Server, t: SnapshotTask, r: Request, mut reply: Reply) fails { Refusal } {
+    match t {
+        .ListFull => reply.result<Vec<blooddb.api.SnapshotDescription>>([]),
+        .List => {
+            let name = r.collection_name()?
+            reply.result(s.with<Vec<blooddb.api.SnapshotDescription>>(name, |_: blooddb.store.State| -> Vec<blooddb.api.SnapshotDescription> { [] })?)
+        }
+        .ListOfShard => {
+            let (name, shard) = (r.collection_name()?, shard_number(r.path[3])?)
+            s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { if c.slot(shard) is .None { .Err(blooddb.store.not_found("shard $shard not found")) } else { .Ok(()) } })?
+            reply.result<Vec<blooddb.api.SnapshotDescription>>([])
+        }
+        _ => fail .NoPath,
+    }
+}

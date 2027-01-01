@@ -1,0 +1,141 @@
+/// Carrying out searches for a request, and writing what they found.
+namespace blooddb.query
+
+/// Whether the points of a search stand alone or inside of an object.
+@derive(Copy, Eq, Show)
+pub enum Form { List, Points }
+
+/// A search that is ready to be carried out, and what to show of its points.
+pub struct Job {
+    pub ask: Ask,
+    /// So many of the best points are left out.
+    pub skipped: u64,
+    pub limit: u64,
+    pub payload: Option<blooddb.api.WithPayloadInterface>,
+    pub vector: blooddb.api.WithVector,
+    /// Whether to tell what the earlier searches thought of each point.
+    pub has_opinions: bool,
+    pub shard_key: Option<blooddb.api.ShardKeySelector>,
+}
+
+/// One search of a batch that can't be carried out, and the point that is to blame, if any.
+pub struct Refused { pub failure: blooddb.store.Failure, pub point: Option<blooddb.api.PointId> }
+
+pub enum Task { Run(Job), Skip(Refused) }
+
+/// The category of a failure in the answer to a batch.
+priv fn Refused.code(r: Refused) -> str {
+    if r.point is .Some(_) { return "point_not_found" }
+    match r.failure.kind { .NotFound => "not_found", .BadInput | .BadRequest => "bad_request", _ => "other" }
+}
+
+priv fn Refused.write(r: Refused, mut out: std.bytes.Bytes) {
+    out.push_str("{\"points\":[],\"error\":{\"code\":\"")
+    out.push_str(r.code())
+    out.push_str("\",\"message\":")
+    std.json.push_str(mut out, if r.failure.kind == .NotFound { r.failure.why.clone() } else { r.failure.text() })
+    if r.point is .Some(id) { out.push_str(",\"point_id\":"); write_id(id, mut out) }
+    out.push_str("}}")
+}
+
+/// Writes the points that are shown of those that were found.
+priv fn Job.write(j: Job, w: Site, hits: [Hit], form: Form, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+    let shown = Shown.of(j.payload, false, j.vector, w.o.schema)
+    shown.check(hits.len())?
+    let from = std.num.min<u64>(j.skipped, hits.len())
+    let to = std.num.min<u64>(from.saturating_add(j.limit), hits.len())
+    if form == .Points { out.push_str("{\"points\":") }
+    w.write_hits(hits[from..to], shown, mut out)
+    if form == .Points { out.push_byte('}') }
+}
+
+/// Whether the points of a search depend on luck.
+pub fn Ask.is_random(a: Ask) -> bool { a.what is .Random || a.sources.any(|x: Ask| -> bool { x.is_random() }) }
+
+/// Random numbers for some searches, if they need any.
+pub fn numbers_for(is_random: bool) -> std.rand.Rng needs { std.sys.Random } fails { blooddb.store.Failure } {
+    if !is_random { return std.rand.seeded(0) }
+    std.rand.seeded(std.rand.below(u64.MAX) ?? { fail blooddb.store.service_error("No random numbers") })
+}
+
+/// Writes the answers of searches that look at the same shards, each after a comma unless it's the
+/// first of all.
+priv fn write_group(s: blooddb.store.State, tasks: [Task], form: Form, is_first: bool, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { blooddb.store.Failure } {
+    let (key, is_idle, is_random): (Option<blooddb.api.ShardKeySelector>, bool, bool) = (.None, true, false)
+    for t in tasks { if t is .Run(j) { key = j.shard_key.clone(); is_idle = is_idle && j.limit == 0; is_random = is_random || j.ask.is_random() } }
+    let places: Vec<u64> = if is_idle { [] } else { s.places(key)? }
+    if places.len() > 0 { for t in tasks { if t is .Run(j) { j.ask.check()? } } }
+    let random = numbers_for(is_random)?
+    let wrong: Option<blooddb.store.Failure> = .None
+    s.read(places, |o: blooddb.shard.Opened| -> () {
+        let (ground, site) = (Ground { o, config: s.config, count: places.len() }, site_of(o, s, places))
+        for i in 0..tasks.len() {
+            if !(is_first && i == 0) { out.push_byte(',') }
+            match tasks[i] {
+                .Skip(r) => r.write(mut out),
+                .Run(j) => match try j.carry_out(ground, site, form, mut random, mut out) { .Ok(_) => (), .Err(f) => { wrong = .Some(f.clone()); return } },
+            }
+        }
+    })
+    if wrong is .Some(f) { fail f.clone() }
+}
+
+priv fn Job.carry_out(j: Job, g: Ground, w: Site, form: Form, mut random: std.rand.Rng, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+    let hits: Vec<Hit> = if g.count == 0 { [] } else { g.run(j.ask, j.has_opinions, mut random)? }
+    j.write(w, hits, form, mut out)?
+}
+
+/// Writes the answers of some searches, one after the other with commas in between.
+pub fn write_all(s: blooddb.store.State, tasks: [Task], form: Form, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { blooddb.store.Failure } {
+    let from = 0u64
+    while from < tasks.len() {
+        // Searches one after the other that want the same shards are carried out at the same moment.
+        let to = from
+        let key: Option<Option<blooddb.api.ShardKeySelector>> = .None
+        while to < tasks.len() {
+            if tasks[to] is .Run(j) { if key is .Some(k) { if k != j.shard_key { break } } else { key = .Some(j.shard_key.clone()) } }
+            to = to + 1
+        }
+        write_group(s, tasks[from..to], form, from == 0, mut out)?
+        from = to
+    }
+}
+
+/// What a question comes down to, once all points are looked up that it refers to.
+pub fn Question.job(q: Question, name: str, r: Refs) -> Job fails { blooddb.store.Failure } {
+    let ask = q.ask(name, r)?
+    let skipped = q.skipped(ask)
+    Job { ask, skipped, limit: q.top.limit ?? USUAL_LIMIT, payload: q.payload.clone(), vector: q.vector.clone(), has_opinions: q.has_opinions, shard_key: q.shard_key.clone() }
+}
+
+/// Keeps what's wrong with one question, or fails if that's not wanted.
+priv fn keep(mut refused: Vec<Option<Refused>>, at: u64, f: blooddb.store.Failure, point: Option<blooddb.api.PointId>, keeps_going: bool) fails { blooddb.store.Failure } {
+    if !keeps_going { fail f.clone() }
+    refused[at] = .Some(Refused { failure: f.clone(), point })
+}
+
+/// Writes the answers to questions, one after the other with commas in between. `name`: that of the
+/// collection. With `keeps_going`, a question with a mistake doesn't keep the others from being
+/// answered.
+pub fn answer(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Question], keeps_going: bool, form: Form, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { blooddb.store.Failure } {
+    write_all(s, prepare(store, s, name, all, keeps_going)?, form, mut out)?
+}
+
+/// Gets questions ready to be answered.
+priv fn prepare(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Question], keeps_going: bool) -> Vec<Task> fails { blooddb.store.Failure } {
+    let refused: Vec<Option<Refused>> = [Option<Refused>.None for _ in all]
+    for i in 0..all.len() { if (try all[i].check_texts(s.schema)) is .Err(f) { keep(mut refused, i, f, .None, keeps_going)? } }
+    let refs = Refs.none()
+    for i in 0..all.len() { if refused[i] is .None { refs.add_all(all[i]) } }
+    refs.fetch(store, s)?
+    for i in 0..all.len() {
+        if refused[i] is .Some(_) { continue }
+        if refs.missing(all[i]) is .Some(id) { keep(mut refused, i, blooddb.store.no_point(id), .Some(id), keeps_going)? }
+    }
+    let tasks: Vec<Task> = []
+    for i in 0..all.len() {
+        if refused[i] is .None { match try all[i].job(name, refs) { .Ok(j) => { tasks.push(.Run(j)); continue }, .Err(f) => keep(mut refused, i, f, .None, keeps_going)? } }
+        if refused[i] is .Some(r) { tasks.push(.Skip(Refused { failure: r.failure.clone(), point: r.point })) }
+    }
+    tasks
+}

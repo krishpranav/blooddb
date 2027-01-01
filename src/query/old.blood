@@ -1,0 +1,175 @@
+/// The older requests to search, brought into the form of the newer ones.
+namespace blooddb.query
+
+/// A question with a single search, where vectors stand for all points that it refers to.
+priv fn single(query: blooddb.api.QueryInterface, using: str, filter: Option<blooddb.api.Filter>, limit: u64, shape: Shape) -> Question {
+    Question {
+        top: blooddb.api.Prefetch { prefetch: .None, query: .Some(query.clone()), using: .Some(using.clone()), filter: filter.clone(), params: shape.params.clone(), score_threshold: shape.threshold, limit: .Some(limit), lookup_from: .None },
+        offset: shape.offset,
+        payload: shape.payload.clone(),
+        vector: shape.vector.clone() ?? .Bool(false),
+        has_opinions: false,
+        shard_key: shape.shard_key.clone(),
+    }
+}
+
+/// What all of the older requests have in common.
+pub struct Shape {
+    pub params: Option<blooddb.api.SearchParams>,
+    pub threshold: Option<f32>,
+    pub offset: u64,
+    pub payload: Option<blooddb.api.WithPayloadInterface>,
+    pub vector: Option<blooddb.api.WithVector>,
+    pub shard_key: Option<blooddb.api.ShardKeySelector>,
+}
+
+pub fn search_question(vector: blooddb.api.NamedVectorStruct, filter: Option<blooddb.api.Filter>, limit: u64, shape: Shape) -> Question {
+    match vector {
+        .Default(v) => single(.Nearest(.DenseVector(v.clone())), "", filter, limit, shape),
+        .Dense(x) => single(.Nearest(.DenseVector(x.vector.clone())), x.name, filter, limit, shape),
+        .Sparse(x) => single(.Nearest(.SparseVector(x.vector.clone())), x.name, filter, limit, shape),
+    }
+}
+
+/// Where the examples of an older request are, and what the vectors are called that it's about.
+pub struct Examples { pub from: Option<blooddb.api.LookupLocation>, pub using: Option<blooddb.api.UsingVector> }
+
+priv fn Examples.name(x: Examples) -> str { if x.using is .Some(.Name(name)) { name.clone() } else { "" } }
+
+/// What the vectors of the examples are called. In another collection, it's the one without a name
+/// unless the request says so.
+priv fn Examples.lookup_name(x: Examples) -> str { if x.from is .Some(f) { f.vector.clone() ?? "" } else { x.name() } }
+
+priv fn ids_among(all: [blooddb.api.RecommendExample]) -> Vec<blooddb.api.PointId> {
+    let out: Vec<blooddb.api.PointId> = []
+    for x in all { if x is .PointId(id) { out.push(id) } }
+    out
+}
+
+priv fn as_input(v: blooddb.api.Vector) -> blooddb.api.VectorInput {
+    match v {
+        .Dense(x) => .DenseVector(x.clone()),
+        .Sparse(x) => .SparseVector(x.clone()),
+        .MultiDense(x) => .MultiDenseVector(x.clone()),
+        .Document(x) => .Document(x.clone()),
+        .Image(x) => .Image(x.clone()),
+        .Object(x) => .Object(x.clone()),
+    }
+}
+
+/// The vector of an example, nothing if it's a point without one.
+priv fn Examples.input(x: Examples, r: Refs, e: blooddb.api.RecommendExample) -> Option<blooddb.api.VectorInput> {
+    match e {
+        .PointId(id) => .Some(as_input(r.vector(x.from, x.lookup_name(), id)?)),
+        .Dense(v) => .Some(.DenseVector(v.clone())),
+        .Sparse(v) => .Some(.SparseVector(v.clone())),
+    }
+}
+
+/// The vectors of examples. Points without one don't count.
+priv fn Examples.inputs(x: Examples, r: Refs, all: [blooddb.api.RecommendExample]) -> Vec<blooddb.api.VectorInput> {
+    let out: Vec<blooddb.api.VectorInput> = []
+    for e in all { if x.input(r, e) is .Some(v) { out.push(v) } }
+    out
+}
+
+/// The filter of a request, and without the examples if they are of the same collection.
+priv fn Examples.filter(x: Examples, name: str, own: Option<blooddb.api.Filter>, ids: [blooddb.api.PointId]) -> Option<blooddb.api.Filter> {
+    if x.from is .Some(f) && f.collection != name { return own.clone() }
+    joined(all_but(ids), own)
+}
+
+/// Fails if one of the examples doesn't exist.
+priv fn Examples.check(x: Examples, r: Refs, ids: [blooddb.api.PointId]) fails { blooddb.store.Failure } {
+    for id in ids { if !r.has(x.from, id) { fail blooddb.store.no_point(id) } }
+}
+
+/// A request for points that are like some and unlike others.
+pub struct Recommend {
+    pub wanted: Vec<blooddb.api.RecommendExample>,
+    pub unwanted: Vec<blooddb.api.RecommendExample>,
+    pub strategy: blooddb.api.RecommendStrategy,
+    pub filter: Option<blooddb.api.Filter>,
+    pub limit: u64,
+    pub examples: Examples,
+    pub shape: Shape,
+}
+
+priv fn Recommend.ids(q: Recommend) -> Vec<blooddb.api.PointId> {
+    let out = ids_among(q.wanted)
+    out.append_move(ids_among(q.unwanted))
+    out
+}
+
+priv fn Recommend.check(q: Recommend) fails { blooddb.store.Failure } {
+    if q.strategy == .AverageVector {
+        if q.wanted.len() == 0 { fail blooddb.store.bad_request("At least one positive vector ID required with this strategy") }
+        return
+    }
+    if q.wanted.len() == 0 && q.unwanted.len() == 0 { fail blooddb.store.bad_request("At least one positive or negative vector ID required with this strategy") }
+}
+
+priv fn Recommend.question(q: Recommend, name: str, r: Refs) -> Question fails { blooddb.store.Failure } {
+    let ids = q.ids()
+    q.examples.check(r, ids)?
+    let (wanted, unwanted) = (q.examples.inputs(r, q.wanted), q.examples.inputs(r, q.unwanted))
+    let query = blooddb.api.RecommendQuery { recommend: blooddb.api.RecommendInput { positive: .Some(wanted), negative: .Some(unwanted), strategy: .Some(q.strategy.clone()) } }
+    single(.Query(.Recommend(query)), q.examples.name(), q.examples.filter(name, q.filter, ids), q.limit, q.shape)
+}
+
+/// The same requests as questions.
+pub fn recommend_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Recommend], is_for_groups: bool) -> Vec<Question> fails { blooddb.store.Failure } {
+    if !is_for_groups { for q in all { q.check()? } }
+    let refs = Refs.none()
+    for q in all { refs.add(q.examples.from, q.examples.lookup_name(), q.ids()) }
+    refs.fetch(store, s)?
+    let out: Vec<Question> = []
+    for q in all { out.push(q.question(name, refs)?) }
+    out
+}
+
+/// A request for points in the context of pairs of examples.
+pub struct Discover {
+    pub target: Option<blooddb.api.RecommendExample>,
+    pub pairs: Vec<blooddb.api.ContextExamplePair>,
+    pub filter: Option<blooddb.api.Filter>,
+    pub limit: u64,
+    pub examples: Examples,
+    pub shape: Shape,
+}
+
+priv fn Discover.ids(q: Discover) -> Vec<blooddb.api.PointId> {
+    let out: Vec<blooddb.api.PointId> = []
+    if q.target is .Some(.PointId(id)) { out.push(id) }
+    for p in q.pairs { out.append_move(ids_among([p.positive.clone(), p.negative.clone()])) }
+    out
+}
+
+priv fn Discover.question(q: Discover, name: str, r: Refs) -> Question fails { blooddb.store.Failure } {
+    let ids = q.ids()
+    q.examples.check(r, ids)?
+    let pairs: Vec<blooddb.api.ContextPair> = []
+    for p in q.pairs {
+        let (.Some(positive), .Some(negative)) = (q.examples.input(r, p.positive), q.examples.input(r, p.negative)) else {
+            fail blooddb.store.not_found("Vector with name ${blooddb.json.in_quotes(q.examples.lookup_name())} for point not found")
+        }
+        pairs.push(blooddb.api.ContextPair { positive, negative })
+    }
+    let target: Option<blooddb.api.VectorInput> = if q.target is .Some(e) { q.examples.input(r, e) } else { .None }
+    let query: blooddb.api.Query = match target {
+        .Some(v) => .Discover(blooddb.api.DiscoverQuery { discover: blooddb.api.DiscoverInput { target: v, context: .Some(pairs) } }),
+        .None => .Context(blooddb.api.ContextQuery { context: blooddb.api.ContextInput { pairs: .Some(pairs) } }),
+    }
+    single(.Query(query), q.examples.name(), q.examples.filter(name, q.filter, ids), q.limit, q.shape)
+}
+
+/// The same requests as questions.
+pub fn discover_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Discover]) -> Vec<Question> fails { blooddb.store.Failure } {
+    for q in all { if q.target is .None && q.pairs.len() == 0 { fail blooddb.store.bad_request("target and/or context_pairs must be specified") } }
+    let refs = Refs.none()
+    for q in all { refs.add(q.examples.from, q.examples.lookup_name(), q.ids()) }
+    refs.fetch(store, s)?
+    let out: Vec<Question> = []
+    for q in all { out.push(q.question(name, refs)?) }
+    out
+}

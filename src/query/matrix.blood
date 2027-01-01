@@ -1,0 +1,109 @@
+/// How near some points are to each other.
+namespace blooddb.query
+
+/// How many points are compared, and how many neighbours each has, if nobody says.
+priv const USUAL_SAMPLE: u64 = 10
+priv const USUAL_NEIGHBOURS: u64 = 3
+
+/// A point near another one: its place among those that are compared, and how near it is.
+@derive(Copy)
+priv struct Neighbour { at: u64, score: f32 }
+
+/// Points that are compared, by their ids, and the nearest ones of each.
+priv struct Matrix { ids: Vec<blooddb.api.PointId>, near: Vec<Vec<Neighbour>> }
+
+/// Whether an answer names the points themselves, or only their places in a list.
+@derive(Copy, Eq, Show)
+pub enum MatrixForm { Pairs, Offsets }
+
+/// Some points by chance that have the vector and that the filter lets through, by their ids.
+priv fn Ground.sample(g: Ground, r: blooddb.api.SearchMatrixRequest, using: str, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let has_it = blooddb.api.Filter { should: .None, min_should: .None, must: .Some([.HasVector(blooddb.api.HasVectorCondition { has_vector: using.clone() })]), must_not: .None }
+    let some = Ask { what: .Random, sources: [], filter: joined(r.filter, .Some(has_it)), threshold: .None, limit: r.sample ?? USUAL_SAMPLE, params: .None }
+    let hits = g.run(some, false, mut random)?
+    hits.sort_by(|a: Hit, b: Hit| -> std.Ordering { a.id.cmp(b.id) })
+    hits
+}
+
+/// The `limit` nearest of the points `among` to one of them, without itself.
+priv fn Ground.neighbours(g: Ground, l: Likeness, among: Scope, ids: [blooddb.api.PointId], own: u64, limit: u64) -> Vec<Neighbour> fails { blooddb.store.Failure } {
+    let lists: Vec<Vec<Hit>> = []
+    for i in 0..g.count {
+        let shard = one_shard(g.o, g.config, i)
+        lists.push(shard.search(shard.ready(l, .None)?, among, limit + 1, .None))
+    }
+    let out: Vec<Neighbour> = []
+    for h in merge(move lists, rank_of(.Like(l.clone()), g.o.schema), limit + 1) {
+        let at = ids.partition_point(|id: blooddb.api.PointId| -> bool { id.cmp(h.id) == .Less })
+        if at != own { out.push(Neighbour { at, score: h.score }) }
+    }
+    out.truncate(limit)
+    out
+}
+
+priv fn Ground.compare(g: Ground, r: blooddb.api.SearchMatrixRequest, using: str, mut random: std.rand.Rng) -> Matrix fails { blooddb.store.Failure } {
+    let hits = g.sample(r, using, mut random)?
+    if hits.len() < 2 { return Matrix { ids: [], near: [] } }
+    let spec = g.o.schema.vectors[g.o.schema.vector(using) ?? { fail blooddb.store.no_vector(using) }]
+    let (ids, among): (Vec<blooddb.api.PointId>, Scope) = ([h.id for h in hits], those([hits.clone()]))
+    let limit = std.num.min<u64>(r.limit ?? USUAL_NEIGHBOURS, ids.len() - 1)
+    let near: Vec<Vec<Neighbour>> = []
+    for i in 0..hits.len() {
+        let table = g.o.parts[hits[i].spot.part.to_u64()].table
+        let all = table.vectors(spec) ?? { near.push([]); continue }
+        let v = all.of(hits[i].spot.row) ?? { near.push([]); continue }
+        let like = Likeness { using: using.clone(), way: .Nearest, vectors: [asked_vector(v, spec.form)] }
+        near.push(g.neighbours(like, among, ids, i, limit)?)
+    }
+    Matrix { ids, near }
+}
+
+priv fn Matrix.write_pairs(m: Matrix, mut out: std.bytes.Bytes) {
+    out.push_str("{\"pairs\":[")
+    let is_first = true
+    for i in 0..m.near.len() {
+        for n in m.near[i] {
+            out.push_str(if is_first { "{\"a\":" } else { ",{\"a\":" })
+            is_first = false
+            write_id(m.ids[i], mut out)
+            out.push_str(",\"b\":")
+            write_id(m.ids[n.at], mut out)
+            out.push_str(",\"score\":")
+            blooddb.json.write_f32(mut out, n.score)
+            out.push_byte('}')
+        }
+    }
+    out.push_str("]}")
+}
+
+priv fn Matrix.write_offsets(m: Matrix, mut out: std.bytes.Bytes) {
+    let (rows, places, scores): (Vec<u64>, Vec<u64>, Vec<f32>) = ([], [], [])
+    for i in 0..m.near.len() { for n in m.near[i] { rows.push(i); places.push(n.at); scores.push(n.score) } }
+    out.push_str("{\"offsets_row\":")
+    blooddb.json.write(mut out, rows)
+    out.push_str(",\"offsets_col\":")
+    blooddb.json.write(mut out, places)
+    out.push_str(",\"scores\":")
+    blooddb.json.write(mut out, scores)
+    out.push_str(",\"ids\":")
+    blooddb.json.write(mut out, m.ids)
+    out.push_byte('}')
+}
+
+/// Writes how near some points are to each other.
+pub fn write_matrix(s: blooddb.store.State, r: blooddb.api.SearchMatrixRequest, form: MatrixForm, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { blooddb.store.Failure } {
+    let using = r.using.clone() ?? ""
+    if s.schema.vector(using) is .None { fail s.no_such_vector(using) }
+    let places = s.places(r.shard_key)?
+    let random = numbers_for(true)?
+    let (made, wrong): (Matrix, Option<blooddb.store.Failure>) = (Matrix { ids: [], near: [] }, .None)
+    s.read(places, |o: blooddb.shard.Opened| -> () {
+        let ground = Ground { o, config: s.config, count: places.len() }
+        match try ground.compare(r, using, mut random) {
+            .Ok(m) => { made = m.clone() }
+            .Err(f) => { wrong = .Some(f.clone()) }
+        }
+    })
+    if wrong is .Some(f) { fail f.clone() }
+    match form { .Pairs => made.write_pairs(mut out), .Offsets => made.write_offsets(mut out) }
+}

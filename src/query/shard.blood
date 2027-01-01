@@ -1,0 +1,81 @@
+/// Searching one shard.
+namespace blooddb.query
+
+/// One shard among those that are open. Its parts are next to each other.
+pub struct OneShard { pub o: view blooddb.shard.Opened, pub config: view blooddb.store.Config, pub from: u64, pub to: u64 }
+
+/// The shard that was opened as number `i`. It may have no parts.
+pub fn one_shard(o: blooddb.shard.Opened, config: blooddb.store.Config, i: u64) -> OneShard {
+    let from = 0u64
+    while from < o.parts.len() && o.parts[from].view_number.to_u64() < i { from = from + 1 }
+    let to = from
+    while to < o.parts.len() && o.parts[to].view_number.to_u64() == i { to = to + 1 }
+    OneShard { o, config, from, to }
+}
+
+/// The points that a search looks at.
+pub enum Scope {
+    Passing(blooddb.filter.Rule),
+    /// Some points, sorted by part and by row.
+    Those(Vec<blooddb.shard.Spot>),
+}
+
+/// The points that a filter lets through.
+pub fn passing(filter: Option<blooddb.api.Filter>, schema: blooddb.segment.Schema) -> Scope {
+    .Passing(if filter is .Some(f) { blooddb.filter.Rule.of(f, schema) } else { blooddb.filter.Rule.all() })
+}
+
+/// The points that are in some lists, each of them once, sorted by part and by row.
+pub fn spots_of(lists: [Vec<Hit>]) -> Vec<blooddb.shard.Spot> {
+    let spots: Vec<blooddb.shard.Spot> = []
+    for list in lists { for h in list { spots.push(h.spot) } }
+    spots.sort_by(|a: blooddb.shard.Spot, b: blooddb.shard.Spot| -> std.Ordering { if a.part == b.part { a.row.cmp(b.row) } else { a.part.cmp(b.part) } })
+    spots.dedup()
+    spots
+}
+
+/// Only the points that are in some lists.
+pub fn those(lists: [Vec<Hit>]) -> Scope { .Those(spots_of(lists)) }
+
+/// The rows of a part that are in the scope and can be seen, in order.
+pub fn Scope.rows(s: Scope, o: blooddb.shard.Opened, part: u64) -> Vec<u32> {
+    let t = o.parts[part].table
+    match s {
+        .Those(spots) => {
+            let from = spots.view_of().partition_point(|x: blooddb.shard.Spot| -> bool { x.part.to_u64() < part })
+            let to = spots.view_of().partition_point(|x: blooddb.shard.Spot| -> bool { x.part.to_u64() <= part })
+            [x.row for x in spots[from..to]]
+        }
+        .Passing(rule) => {
+            let count = t.count().to_u32()
+            if rule.is_all() { return [row for row in 0..count if t.is_visible(row)] }
+            let matcher = blooddb.filter.Matcher.new(rule, t, o.schema)
+            [row for row in 0..count if t.is_visible(row) && matcher.has(row)]
+        }
+    }
+}
+
+/// Whether a sparse vector finds points with a score of 0 among `count` rows. With `many` of them it
+/// isn't compared with each any more.
+priv fn Scope.has_zeros(s: Scope, count: u64, many: u64) -> bool {
+    match s { .Those(_) => true, .Passing(rule) => !rule.is_all() && count < many }
+}
+
+/// The best points of the shard for a query, sorted.
+pub fn OneShard.search(s: OneShard, r: Ready, scope: Scope, limit: u64, threshold: Option<f32>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    // Without any example, no point is better than another one, and none is good.
+    if limit == 0 || (r.way is .Best { .. } && r.probes.len() == 0) { return out }
+    for i in s.from..s.to {
+        let t = s.o.parts[i].table
+        let v = t.vectors(r.spec) ?? { continue }
+        let rows = scope.rows(s.o, i)
+        let is_sparse = v.is_sparse && r.way is .Nearest
+        let found = if is_sparse { r.best_sparse(v, rows, limit, scope.has_zeros(rows.len(), r.many)) } else { r.best_of(v, rows, limit) }
+        for item in found {
+            let row = blooddb.math.packed_id(item) ^ r.flip()
+            out.push(Hit { spot: blooddb.shard.Spot { part: i.to_u32(), row }, id: t.id(row), version: t.version(row), score: r.shown(blooddb.math.packed_score(item)) })
+        }
+    }
+    best_hits(move out, r.rank(), limit, threshold)
+}

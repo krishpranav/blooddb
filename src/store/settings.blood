@@ -46,6 +46,8 @@ pub struct Storage {
     pub collection: Option<CollectionDefaults> = .None,
     pub max_collections: Option<u64> = .None,
     pub limits: Limits = Limits { },
+    /// How full the computer may get, until somebody changes it.
+    pub quotas: blooddb.api.QuotaConfig = blooddb.api.QuotaConfig { },
 }
 
 priv fn usual_optimizers() -> blooddb.api.OptimizersConfig {

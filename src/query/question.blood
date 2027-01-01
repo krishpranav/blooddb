@@ -1,0 +1,130 @@
+/// The one form that all requests to search are brought into.
+namespace blooddb.query
+
+/// A request to search.
+pub struct Question {
+    /// The last search and, in it, those that come before.
+    pub top: blooddb.api.Prefetch,
+    /// So many of the best points are left out.
+    pub offset: u64,
+    pub payload: Option<blooddb.api.WithPayloadInterface>,
+    pub vector: blooddb.api.WithVector,
+    /// Whether to tell what the earlier searches thought of each point.
+    pub has_opinions: bool,
+    pub shard_key: Option<blooddb.api.ShardKeySelector>,
+}
+
+/// How many points are found if nobody says.
+pub const USUAL_LIMIT: u64 = 10
+
+/// How many levels of searches may come before the one at the top, in a request.
+priv const DEEPEST_ASKED: u64 = 65
+
+/// How many levels a formula may have.
+priv const DEEPEST_FORMULA: u64 = 65
+
+pub fn Question.of(move r: blooddb.api.QueryRequest) -> Question {
+    let blooddb.api.QueryRequest { prefetch, query, using, filter, params, score_threshold, limit, offset, with_vector, with_payload, lookup_from, with_prefetch_scores, shard_key } = move r
+    Question {
+        top: blooddb.api.Prefetch { prefetch, query, using, filter, params, score_threshold, limit, lookup_from },
+        offset: offset ?? 0,
+        payload: with_payload,
+        vector: with_vector ?? .Bool(false),
+        has_opinions: with_prefetch_scores is .Some(.Bool(true)),
+        shard_key,
+    }
+}
+
+/// How many levels of searches there are.
+priv fn levels(list: Option<Vec<blooddb.api.Prefetch>>) -> u64 {
+    let all = list ?? { return 0 }
+    let most = 0u64
+    for p in all { most = std.num.max<u64>(most, levels(p.prefetch) + 1) }
+    most
+}
+
+/// Calls `f` with everything that a query is about: vectors, and points that stand for theirs.
+pub fn each_input(q: blooddb.api.QueryInterface, f: |blooddb.api.VectorInput| -> ()) {
+    match q {
+        .Nearest(v) => f(v),
+        .Query(.Nearest(x)) => f(x.nearest),
+        .Query(.Recommend(x)) => {
+            if x.recommend.positive is .Some(all) { for v in all { f(v) } }
+            if x.recommend.negative is .Some(all) { for v in all { f(v) } }
+        }
+        .Query(.Discover(x)) => {
+            f(x.discover.target)
+            if x.discover.context is .Some(pairs) { for p in pairs { f(p.positive); f(p.negative) } }
+        }
+        .Query(.Context(x)) => if x.context.pairs is .Some(pairs) { for p in pairs { f(p.positive); f(p.negative) } },
+        .Query(.RelevanceFeedback(x)) => {
+            for item in x.relevance_feedback.feedback { f(item.example) }
+            f(x.relevance_feedback.target)
+        }
+        .Query(_) => (),
+    }
+}
+
+/// Calls `f` with a search and then with all that come before it.
+pub fn each_level(p: blooddb.api.Prefetch, f: |blooddb.api.Prefetch| -> ()) {
+    f(p)
+    if p.prefetch is .Some(all) { for x in all { each_level(x, f) } }
+}
+
+priv fn needs_any_model(p: blooddb.api.Prefetch) -> bool {
+    let out = false
+    each_level(p, |x: blooddb.api.Prefetch| -> () {
+        if x.query is .Some(q) { each_input(q, |v: blooddb.api.VectorInput| -> () { if v is .Document(_) || v is .Image(_) || v is .Object(_) { out = true } }) }
+    })
+    out
+}
+
+/// How many expressions are inside of each other, this one included.
+priv fn depth_of(e: blooddb.api.Expression) -> u64 {
+    let most = 0u64
+    match e {
+        .Mult(x) => most = deepest(x.mult),
+        .Sum(x) => most = deepest(x.sum),
+        .Max(x) => most = deepest(x.max),
+        .Min(x) => most = deepest(x.min),
+        .Neg(x) => most = depth_of(x.neg),
+        .Abs(x) => most = depth_of(x.abs),
+        .Div(x) => most = std.num.max<u64>(depth_of(x.div.left), depth_of(x.div.right)),
+        .Sqrt(x) => most = depth_of(x.sqrt),
+        .Pow(x) => most = std.num.max<u64>(depth_of(x.pow.base), depth_of(x.pow.exponent)),
+        .Exp(x) => most = depth_of(x.exp),
+        .Log10(x) => most = depth_of(x.log10),
+        .Ln(x) => most = depth_of(x.ln),
+        .Acosh(x) => most = depth_of(x.acosh),
+        .LinDecay(x) => most = depth_of_fading(x.lin_decay),
+        .ExpDecay(x) => most = depth_of_fading(x.exp_decay),
+        .GaussDecay(x) => most = depth_of_fading(x.gauss_decay),
+        _ => (),
+    }
+    most + 1
+}
+
+priv fn deepest(all: [blooddb.api.Expression]) -> u64 {
+    let most = 0u64
+    for e in all { most = std.num.max<u64>(most, depth_of(e)) }
+    most
+}
+
+priv fn depth_of_fading(p: blooddb.api.DecayParamsExpression) -> u64 {
+    let target = if p.target is .Some(t) { depth_of(t) } else { 0 }
+    std.num.max<u64>(depth_of(p.x), target)
+}
+
+/// Fails if one of the formulas has too many levels.
+priv fn check_formulas(q: Question) fails { blooddb.store.Failure } {
+    let is_too_deep = false
+    each_level(q.top, |p: blooddb.api.Prefetch| -> () { if p.query is .Some(.Query(.Formula(f))) && depth_of(f.formula) > DEEPEST_FORMULA { is_too_deep = true } })
+    if is_too_deep { fail invalid("Formula expression is nested too deep, the maximum nesting depth is ${DEEPEST_FORMULA - 1}") }
+}
+
+/// Refuses requests that no collection can answer.
+pub fn Question.check(q: Question) fails { blooddb.store.Failure } {
+    if levels(q.top.prefetch) > DEEPEST_ASKED { fail blooddb.store.bad_input("Prefetch is nested too deep, the maximum nesting depth is ${DEEPEST_ASKED - 1}") }
+    if needs_any_model(q.top) { fail blooddb.store.no_model() }
+    check_formulas(q)?
+}

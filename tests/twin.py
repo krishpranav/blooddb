@@ -2,11 +2,14 @@
 
     python3 tests/twin.py record wrong_requests   # ask Qdrant, and keep its answers
     python3 tests/twin.py check wrong_requests    # ask BloodDB, and compare
+    python3 tests/twin.py check wrong_requests qdrant   # what does Qdrant answer differently now?
     python3 tests/twin.py show wrong_requests     # print the kept answers
 
 Each file in tests/twin has a list REQUESTS of (method, path, body). They are sent in this order. A
 body that is text is sent as it is, anything else as JSON. The answers of Qdrant are in
-tests/twin/answers. What can't be the same is left out: the time taken, and `usage`.
+tests/twin/answers. What can't be the same is left out: the time taken, `usage`, and what Qdrant
+leaves to chance. A file may also have a dictionary MEANT: for the places of questions that BloodDB
+answers differently on purpose, the reason.
 """
 
 import datetime
@@ -18,17 +21,26 @@ import sys
 from pathlib import Path
 
 from conformance import HTTP_PORT, ROOT, start
+from ties import says_the_same
 
 FOLDER = Path(__file__).parent / "twin"
 # The asked server keeps its files here. Answers name it SERVER, because it is elsewhere on every computer.
 SERVER_FOLDER = ROOT / ".data" / "twin" / "server"
 
 
-def questions(name):
+def question_file(name):
     spec = importlib.util.spec_from_file_location(name, FOLDER / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.REQUESTS
+    return module
+
+
+def questions(name):
+    return question_file(name).REQUESTS
+
+
+def meant(name):
+    return getattr(question_file(name), "MEANT", {})
 
 
 def same_text(text):
@@ -101,6 +113,7 @@ def ask_all(server, name):
 
 def main():
     command, name = sys.argv[1], sys.argv[2]
+    server = sys.argv[3] if len(sys.argv) > 3 else "blooddb"
     kept = FOLDER / "answers" / f"{name}.json"
     if command == "record":
         answers = ask_all("qdrant", name)
@@ -114,13 +127,14 @@ def main():
             said = said["status"].get("error", said) if isinstance(said, dict) and isinstance(said.get("status"), dict) else said
             print(f"{method} {path} {body if isinstance(body, str) else json.dumps(body)}\n    {answer['status']} {said if isinstance(said, str) else json.dumps(said)}")
         return
-    different = 0
-    for question, want, got in zip(questions(name), wanted, ask_all("blooddb", name), strict=True):
-        if want == got:
+    different, known = 0, meant(name)
+    for place, (question, want, got) in enumerate(zip(questions(name), wanted, ask_all(server, name), strict=True)):
+        if says_the_same(question, want, got) or place in known:
             continue
         different += 1
+        print(f"#{place} ", end="")
         print(f"{question[0]} {question[1]} {json.dumps(question[2])}\n    wanted {json.dumps(want, ensure_ascii=False)}\n    got    {json.dumps(got, ensure_ascii=False)}")
-    print(f"{len(wanted)} questions, {different} different answers")
+    print(f"{len(wanted)} questions, {different} different answers, {len(known)} meant to differ")
     raise SystemExit(1 if different else 0)
 
 

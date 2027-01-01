@@ -1,0 +1,52 @@
+/// Keeping the best of many candidates.
+namespace blooddb.query
+
+/// The best candidates so far, each packed into one number: see [[blooddb.math.pack]].
+pub struct Best {
+    priv items: Vec<u64>,
+    priv limit: u64,
+    /// Only what's above can still be one of the best.
+    priv floor: u64,
+    /// With so many candidates it's time to sort them out.
+    priv room: u64,
+}
+
+/// Sorting out a few candidates at once is cheaper than one by one.
+priv const LEAST_ROOM: u64 = 64
+
+pub fn Best.new(limit: u64) -> Best requires limit > 0 {
+    let room = std.num.max<u64>(limit.saturating_mul(2), LEAST_ROOM)
+    Best { items: [], limit, floor: 0, room }
+}
+
+@inline
+pub fn Best.see(mut b: Best, item: u64) {
+    if item <= b.floor { return }
+    b.items.push(item)
+    if b.items.len() >= b.room { b.sort_out() }
+}
+
+priv fn Best.sort_out(mut b: Best) {
+    b.items.sort_unstable_by(|x: u64, y: u64| -> std.Ordering { y.cmp(x) })
+    b.items.truncate(b.limit)
+    if b.items.len() == b.limit { b.floor = b.items[b.limit - 1] }
+}
+
+/// The best ones, the very best first.
+pub fn Best.list(move b: Best) -> Vec<u64> {
+    b.sort_out()
+    let Best { items, .. } = move b
+    items
+}
+
+test "the best candidates are kept in order" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let limit = 1 + random.below(100)
+    let all: Vec<u64> = [1 + random.below(1_000_000) for _ in 0..random.below(2000)]
+    let best = Best.new(limit)
+    for x in all { best.see(x) }
+    all.sort()
+    all.reverse()
+    all.truncate(limit)
+    assert best.list() == all
+}

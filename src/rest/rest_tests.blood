@@ -1,0 +1,133 @@
+/// Requests from their address to their answer, without a network.
+namespace blooddb.rest
+
+/// A collection with a few points whose neighbours are easy to see: `x` counts up in both vectors.
+priv const MADE: str = r#"{"vectors": {"a": {"size": 2, "distance": "Euclid"}, "b": {"size": 2, "distance": "Dot"}}, "sparse_vectors": {"s": {}}}"#
+priv const POINTS: str = r#"{"points": [
+    {"id": 1, "vector": {"a": [1, 0], "b": [1, 1], "s": {"indices": [1], "values": [1]}}, "payload": {"g": "x", "n": 30, "t": "red fish"}},
+    {"id": 2, "vector": {"a": [2, 0], "b": [2, 1], "s": {"indices": [1, 2], "values": [2, 1]}}, "payload": {"g": "x", "n": 10, "t": "blue fish"}},
+    {"id": 3, "vector": {"a": [3, 0], "b": [3, 1]}, "payload": {"g": "y", "n": 20}},
+    {"id": 4, "vector": {"a": [4, 0], "b": [4, 1]}, "payload": {"g": ["x", "z"], "n": [5, 40]}},
+    {"id": 5, "vector": {"b": [5, 1]}, "payload": {"g": 7}}
+]}"#
+
+/// The answer to a request: its result, or why there is none.
+priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
+    let parts = std.text.split(address, "?")
+    let query: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let reply = Reply.new()
+    let done = try s.answer(Request { method, path: parts_of(parts[0]), query, body: std.bytes.of_str(body) }, mut reply)
+    match done {
+        .Ok(_) => std.text.from_utf8_lossy(reply.body.view_of()[if reply.is_wrapped { START.len() } else { 0 }..]),
+        .Err(.NoPath) => "no path",
+        .Err(.WrongMethod { allowed }) => "only $allowed",
+        .Err(.Unreadable { status, why }) | .Err(.Plain { status, why }) => "$status $why",
+        .Err(.Failed(f)) => "${f.kind.status()} ${f.text()}",
+    }
+}
+
+priv fn post(s: Server, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } { ask(s, .Post, address, body) }
+
+/// The ids in an answer, in their order.
+priv fn ids(answer: str) -> str {
+    let out: Vec<str> = []
+    let bytes: [u8] = answer
+    let at = 0u64
+    loop {
+        let from = std.bytes.find(bytes, at, bytes.len(), "{\"id\":")
+        if from >= bytes.len() { break }
+        let to = std.num.min<u64>(std.bytes.find_byte(bytes, from, bytes.len(), ','), std.bytes.find_byte(bytes, from, bytes.len(), '}'))
+        out.push(std.bytes.to_str(bytes[from + 6..to]) ?? "?")
+        at = to
+    }
+    std.text.join(out, " ")
+}
+
+/// A server with the collection `c`.
+priv fn filled() -> Server needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
+    let s = Server.new(Setup { processors: 2 })
+    assert ask(s, .Put, "/collections/c", MADE) == "true"
+    assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", POINTS), "completed")
+    for field in [r#"{"field_name": "n", "field_schema": "integer"}"#, r#"{"field_name": "g", "field_schema": "keyword"}"#, r#"{"field_name": "t", "field_schema": {"type": "text", "scoring": {"type": "bm25"}}}"#] {
+        assert std.text.contains(ask(s, .Put, "/collections/c/index?wait=true", field), "completed")
+    }
+    s
+}
+
+test "points are found by their vectors, in every old and new way" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        assert ids(post(s, "/collections/c/points/query", r#"{"query": [0, 0], "using": "a"}"#)) == "1 2 3 4"
+        assert ids(post(s, "/collections/c/points/query", r#"{"query": [1, 0], "using": "b", "limit": 2, "offset": 1}"#)) == "4 3"
+        assert ids(post(s, "/collections/c/points/query", r#"{"query": 4, "using": "a", "limit": 2}"#)) == "3 2"
+        assert ids(post(s, "/collections/c/points/search", r#"{"vector": {"name": "a", "vector": [0, 0]}, "limit": 2}"#)) == "1 2"
+        assert ids(post(s, "/collections/c/points/recommend", r#"{"positive": [1], "using": "a", "limit": 2}"#)) == "2 3"
+        assert ids(post(s, "/collections/c/points/query", r#"{"query": {"indices": [1], "values": [1]}, "using": "s"}"#)) == "2 1"
+        assert ids(post(s, "/collections/c/points/query", r#"{"query": {"text": "fish red"}, "using": "t"}"#)) == "1 2"
+        assert ids(post(s, "/collections/c/points/query/batch", r#"{"searches": [{"query": [0, 0], "using": "a", "limit": 1}, {"limit": 2}]}"#)) == "1 1 2"
+        assert post(s, "/collections/c/points/query", r#"{"query": 9, "using": "a"}"#) == "404 Not found: No point with id 9 found"
+        assert post(s, "/collections/c/points/query", r#"{"query": [0, 0], "using": "q"}"#) == "400 Wrong input: Not existing vector name error: q"
+        assert ask(s, .Get, "/collections/c/points/search", "") == "400 Wrong input: Can not recognize \"search\" as point id"
+        assert ask(s, .Get, "/collections/c/points/search/batch", "") == "only POST"
+        assert post(s, "/collections/c/points/search/else", "{}") == "no path"
+    }
+}
+
+test "searches build on each other" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        let sources = r#""prefetch": [{"query": [0, 0], "using": "a", "limit": 3}, {"query": [1, 0], "using": "b", "limit": 3}]"#
+        // 3 is third in both lists, 1 and 5 first in one of them. That makes them equally good.
+        assert post(s, "/collections/c/points/query", "{$sources, \"query\": {\"fusion\": \"rrf\"}, \"limit\": 3, \"with_prefetch_scores\": true}") ==
+            r#"{"points":[{"id":5,"version":1,"score":0.5,"prefetch":[null,{"score":5.0}]},{"id":3,"version":1,"score":0.5,"prefetch":[{"score":3.0},{"score":3.0}]},{"id":1,"version":1,"score":0.5,"prefetch":[{"score":1.0},null]}]}"#
+        let formula = r#""query": {"formula": {"sum": ["$score[0]", {"mult": [10, "$score[1]"]}]}, "defaults": {"$score[0]": 0, "$score[1]": 0}}"#
+        assert ids(post(s, "/collections/c/points/query", "{$sources, $formula}")) == "5 4 3 2 1"
+        // A list isn't a number.
+        assert std.text.contains(post(s, "/collections/c/points/query", "{$sources, \"query\": {\"formula\": \"n\"}}"), "Expected number value for n")
+        assert ids(post(s, "/collections/c/points/query", "{$sources, \"query\": [4, 0], \"using\": \"a\"}")) == "4 3 2 1"
+        assert ids(post(s, "/collections/c/points/query", r#"{"query": {"nearest": [0, 0], "mmr": {"diversity": 1.0, "candidates_limit": 4}}, "using": "a", "limit": 2}"#)) == "1 4"
+        assert ids(post(s, "/collections/c/points/query", "{$sources, \"query\": {\"order_by\": \"n\"}}")) == "4 2 3 1 4"
+        assert std.text.contains(post(s, "/collections/c/points/query", "{$sources}"), "400 Bad request")
+    }
+}
+
+test "points come in groups with what belongs to them" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        assert post(s, "/collections/c/points/query/groups", r#"{"query": [0, 0], "using": "a", "group_by": "g", "group_size": 2}"#) ==
+            r#"{"groups":[{"hits":[{"id":1,"version":1,"score":1.0},{"id":2,"version":1,"score":2.0}],"id":"x"},{"hits":[{"id":3,"version":1,"score":3.0}],"id":"y"},{"hits":[{"id":4,"version":1,"score":4.0}],"id":"z"}]}"#
+        assert post(s, "/collections/c/points/query/groups", r#"{"query": [1, 0], "using": "b", "group_by": "g", "limit": 1, "group_size": 1, "with_lookup": {"collection": "c", "with_payload": ["n"]}}"#) ==
+            r#"{"groups":[{"hits":[{"id":5,"version":1,"score":5.0}],"id":7}]}"#
+        assert ids(post(s, "/collections/c/points/search/groups", r#"{"vector": {"name": "b", "vector": [1, 0]}, "group_by": "g", "limit": 2, "group_size": 9}"#)) == "5 4 2 1"
+        assert std.text.contains(post(s, "/collections/c/points/query/groups", r#"{"query": [0, 0], "using": "q", "group_by": "g"}"#), "available names: a, b, s")
+    }
+}
+
+test "values are counted and distances listed" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        assert post(s, "/collections/c/facet", r#"{"key": "g"}"#) == r#"{"hits":[{"value":"x","count":3},{"value":"y","count":1},{"value":"z","count":1}]}"#
+        assert post(s, "/collections/c/facet", r#"{"key": "n", "limit": 1, "filter": {"must": [{"has_id": [3]}]}}"#) == r#"{"hits":[{"value":20,"count":1}]}"#
+        assert std.text.contains(post(s, "/collections/c/facet", r#"{"key": "t"}"#), "400 Wrong input: No appropriate index for faceting: `t`")
+        let near = r#"{"using": "a", "sample": 9, "limit": 1, "filter": {"must": [{"has_id": [1, 2, 4, 5]}]}}"#
+        assert post(s, "/collections/c/points/search/matrix/pairs", near) == r#"{"pairs":[{"a":1,"b":2,"score":1.0},{"a":2,"b":1,"score":1.0},{"a":4,"b":2,"score":2.0}]}"#
+        assert post(s, "/collections/c/points/search/matrix/offsets", near) == r#"{"offsets_row":[0,1,2],"offsets_col":[1,0,1],"scores":[1.0,1.0,2.0],"ids":[1,2,4]}"#
+    }
+}
+
+test "scrolling follows ids or the values of a field" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        assert post(s, "/collections/c/points/scroll", r#"{"limit": 2, "offset": 2, "with_payload": false}"#) == r#"{"points":[{"id":2},{"id":3}],"next_page_offset":4}"#
+        assert post(s, "/collections/c/points/scroll", r#"{"order_by": {"key": "n", "start_from": 10}, "with_payload": false, "limit": 3}"#) ==
+            r#"{"points":[{"id":2,"order_value":10},{"id":3,"order_value":20},{"id":1,"order_value":30}],"next_page_offset":null}"#
+        assert ids(post(s, "/collections/c/points/scroll", r#"{"order_by": {"key": "n", "direction": "desc"}, "with_payload": false}"#)) == "4 1 3 2 4"
+        assert std.text.contains(post(s, "/collections/c/points/scroll", r#"{"order_by": "n", "offset": 1}"#), "Cannot use an `offset`")
+        assert ids(post(s, "/collections/c/points", r#"{"ids": [3, 9, 1, 3]}"#)) == "3 1"
+    }
+}

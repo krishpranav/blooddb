@@ -28,6 +28,8 @@ pub struct Hub {
     priv quiet: std.sync.Channel<Client>,
     /// Wakes the thread that watches quiet clients.
     priv waker: std.sys.Waker,
+    /// Set once the server is to end.
+    priv ended: std.sync.WaitFlag,
 }
 
 /// The thread's own part of [[Hub]]: what it needs to accept and to watch clients.
@@ -39,7 +41,7 @@ pub fn open(address: std.sys.SocketAddr, config: http.Config) -> (Hub, Door) nee
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
     errdefer std.sys.Net.close_quiet(move listener)
     let waker = poller.waker(std.sys.Token { raw: WAKE })?
-    let hub = Hub { config, ready: std.sync.Channel.unbounded<Client>(), quiet: std.sync.Channel.unbounded<Client>(), waker }
+    let hub = Hub { config, ready: std.sync.Channel.unbounded<Client>(), quiet: std.sync.Channel.unbounded<Client>(), waker, ended: std.sync.WaitFlag.new() }
     (hub, Door { listener, poller, clients: Vec.new_linear<Option<Client>>(), free: [] })
 }
 
@@ -47,8 +49,12 @@ pub fn open(address: std.sys.SocketAddr, config: http.Config) -> (Hub, Door) nee
 pub fn Hub.stop(h: Hub) {
     std.sync.Channel.close(h.ready)
     std.sync.Channel.close(h.quiet)
+    h.ended.notify_all()
     h.waker.wake()
 }
+
+/// Waits for some time. Returns whether the server is to end.
+pub fn Hub.rest(h: Hub, for_ns: u64) -> bool { h.ended.wait_timeout(for_ns) }
 
 priv fn close(move c: Client) needs { std.sys.Net } {
     let Client { socket, .. } = move c
@@ -203,7 +209,8 @@ pub fn Door.watch_all(mut d: Door, h: Hub) needs { std.sys.Net, std.sys.Poll, st
 
 /// Closes every client that is still waiting. Call this after all serving threads have returned.
 pub fn Hub.close(move h: Hub) needs { std.sys.Net } {
-    let Hub { ready, quiet, waker, .. } = move h
+    let Hub { ready, quiet, waker, ended, .. } = move h
+    ended.close()
     std.sync.Channel.close_drain(move ready) { move c => close(move c) }
     std.sync.Channel.close_drain(move quiet) { move c => close(move c) }
     std.sys.Waker.release(move waker)

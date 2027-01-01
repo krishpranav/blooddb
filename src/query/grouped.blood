@@ -1,0 +1,129 @@
+/// Answers to requests for groups of points.
+namespace blooddb.query
+
+pub fn Question.of_groups(move r: blooddb.api.QueryGroupsRequest) -> Question {
+    let blooddb.api.QueryGroupsRequest { prefetch, query, using, filter, params, score_threshold, limit, with_vector, with_payload, lookup_from, shard_key, .. } = move r
+    Question {
+        top: blooddb.api.Prefetch { prefetch, query, using, filter, params, score_threshold, limit, lookup_from },
+        offset: 0,
+        payload: with_payload,
+        vector: with_vector ?? .Bool(false),
+        has_opinions: false,
+        shard_key,
+    }
+}
+
+priv fn GroupValue.write(v: GroupValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Word(x) => std.json.push_str(mut out, x),
+        .Number(n) => out.push_u64(n),
+        .Below(n) => blooddb.json.write(mut out, n),
+    }
+}
+
+/// The point whose id is the value of a group, if there can be one.
+priv fn GroupValue.id(v: GroupValue) -> Option<blooddb.api.PointId> {
+    match v {
+        .Number(n) => .Some(blooddb.api.PointId.number(n)),
+        .Below(_) => .None,
+        .Word(x) => {
+            let id = blooddb.api.PointId.uuid(blooddb.api.parse_uuid(x)?)
+            // Only the usual way to write it counts.
+            if id.text() == x { .Some(id) } else { .None }
+        }
+    }
+}
+
+/// For each group the point of another collection whose id it has, ready to be written. Empty for
+/// groups without such a point.
+priv fn look_up(store: blooddb.store.Store, w: blooddb.api.WithLookupInterface, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> fails { blooddb.store.Failure } {
+    let wanted = match w {
+        .Collection(name) => blooddb.api.WithLookup { collection_name: name.clone(), with_payload: .Some(.Bool(true)), with_vectors: .None },
+        .WithLookup(x) => x.clone(),
+    }
+    let found = try store.with<Result<Vec<std.bytes.Bytes>, blooddb.store.Failure>>(wanted.collection_name, |c: blooddb.store.Collection| -> Result<Vec<std.bytes.Bytes>, blooddb.store.Failure> {
+        c.with<Result<Vec<std.bytes.Bytes>, blooddb.store.Failure>>(|s: blooddb.store.State| -> Result<Vec<std.bytes.Bytes>, blooddb.store.Failure> { try find_all(s, wanted, key, groups) })
+    })
+    match move found {
+        .Ok(.Ok(all)) => all,
+        .Ok(.Err(f)) => fail f,
+        .Err(_) => fail blooddb.store.not_found("Collection ${wanted.collection_name} not found"),
+    }
+}
+
+priv fn find_all(s: blooddb.store.State, w: blooddb.api.WithLookup, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> fails { blooddb.store.Failure } {
+    let out: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new() for _ in groups]
+    let ids = [g.value.id() for g in groups]
+    if !ids.any(|id: Option<blooddb.api.PointId>| -> bool { id is .Some(_) }) { return out }
+    let shown = Shown.of(w.with_payload, false, w.with_vectors.clone() ?? .Bool(false), s.schema)
+    let (places, found) = (s.places(key)?, 0u64)
+    s.read(places, |o: blooddb.shard.Opened| -> () {
+        let site = site_of(o, s, places)
+        for i in 0..ids.len() {
+            if ids[i] is .Some(id) && o.find(id) is .Some(spot) {
+                found = found + 1
+                site.write_record(spot, shown, .None, mut out[i])
+            }
+        }
+    })
+    shown.check(found)?
+    out
+}
+
+/// A request for groups: its search, what makes a group, and where to look up the values of groups.
+pub struct GroupQuestion { pub search: Question, pub wanted: Grouping, pub lookup: Option<blooddb.api.WithLookupInterface> }
+
+priv fn GroupQuestion.write(q: GroupQuestion, w: Site, groups: [Group], lookups: [std.bytes.Bytes], mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+    let shown = Shown.of(q.search.payload, false, q.search.vector, w.o.schema)
+    shown.check(groups.len())?
+    out.push_str("{\"groups\":[")
+    for i in 0..groups.len() {
+        out.push_str(if i > 0 { ",{\"hits\":" } else { "{\"hits\":" })
+        w.write_hits(groups[i].hits, shown, mut out)
+        out.push_str(",\"id\":")
+        groups[i].value.write(mut out)
+        if i < lookups.len() && lookups[i].len() > 0 {
+            out.push_str(",\"lookup\":")
+            out.push_bytes(lookups[i].view_of())
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+/// Fails if points are to be ranked by a vector that doesn't exist.
+priv fn check_ranking(s: blooddb.store.State, a: Ask) fails { blooddb.store.Failure } {
+    let using: str = match a.what {
+        .Like(l) => if l.way is .Nearest { l.using.clone() } else { return },
+        .Diverse { like, .. } => like.using.clone(),
+        _ => return,
+    }
+    if s.schema.vector(using) is .None { fail s.no_such_vector(using) }
+}
+
+/// Writes the groups that a question asks for. `name`: that of the collection.
+pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: str, q: GroupQuestion, mut out: std.bytes.Bytes) needs { std.sys.Random } fails { blooddb.store.Failure } {
+    q.search.check_texts(s.schema)?
+    let refs = Refs.none()
+    refs.add_all(q.search)
+    // Nobody checks whether all points were found: one that is missing just has no vector.
+    refs.fetch(store, s)?
+    let ask = q.search.ask(name, refs)?
+    check_ranking(s, ask)?
+    let places = s.places(q.search.shard_key)?
+    let is_idle = places.len() == 0 || q.wanted.limit == 0 || q.wanted.size == 0
+    if !is_idle { ask.check()? }
+    let random = numbers_for(ask.is_random())?
+    let wrong: Option<blooddb.store.Failure> = .None
+    s.read(places, |o: blooddb.shard.Opened| -> () {
+        let ground = Ground { o, config: s.config, count: places.len() }
+        if (try q.carry_out(store, ground, site_of(o, s, places), ask, is_idle, mut random, mut out)) is .Err(f) { wrong = .Some(f.clone()) }
+    })
+    if wrong is .Some(f) { fail f.clone() }
+}
+
+priv fn GroupQuestion.carry_out(q: GroupQuestion, store: blooddb.store.Store, g: Ground, w: Site, a: Ask, is_idle: bool, mut random: std.rand.Rng, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
+    let groups: Vec<Group> = if is_idle { [] } else { g.group(a, q.wanted, mut random)? }
+    let lookups: Vec<std.bytes.Bytes> = if q.lookup is .Some(x) { look_up(store, x, q.search.shard_key, groups)? } else { [] }
+    q.write(w, groups, lookups, mut out)?
+}

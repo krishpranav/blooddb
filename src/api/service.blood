@@ -1,0 +1,185 @@
+/// The server's own settings, as clients read and change them.
+namespace blooddb.api
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum LogFormat { Text, Json }
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum SpanEvent { New, Enter, Exit, Close }
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum AutoColor { Auto }
+
+/// Whether messages are coloured: if the terminal can show it, or always, or never.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum Color { Auto(AutoColor), Explicit(bool) }
+
+/// Messages that also go to a file.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct DiskLogger {
+    pub enabled: Option<bool> = .None,
+    /// Can only be set in the settings file.
+    pub log_file: Option<str> = .None,
+    pub log_level: Option<str> = .None,
+    pub format: Option<LogFormat> = .None,
+    pub span_events: Option<Vec<SpanEvent>> = .None,
+    pub buffer_size_bytes: Option<u64> = .None,
+}
+
+/// Which messages the server writes, and how.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Eq, Show)
+@blooddb.json.Read(flat: "default")
+pub struct LoggerConfig {
+    pub log_level: Option<str> = .None,
+    pub span_events: Option<Vec<SpanEvent>> = .None,
+    pub format: Option<LogFormat> = .None,
+    pub color: Option<Color> = .None,
+    @blooddb.json.Read(own: true, unchecked: true)
+    pub on_disk: DiskLogger = DiskLogger { },
+}
+
+priv fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { match a { .Some(x) => .Some(x.clone()), .None => b.clone() } }
+
+/// The settings `c` with everything replaced that `wanted` names. The file stays what it was.
+pub fn LoggerConfig.changed(c: LoggerConfig, wanted: LoggerConfig) -> LoggerConfig {
+    let old: view DiskLogger = c.on_disk
+    let new: view DiskLogger = wanted.on_disk
+    LoggerConfig {
+        log_level: either(wanted.log_level, c.log_level),
+        span_events: either(wanted.span_events, c.span_events),
+        format: either(wanted.format, c.format),
+        color: either(wanted.color, c.color),
+        on_disk: DiskLogger {
+            enabled: either(new.enabled, old.enabled),
+            log_file: old.log_file.clone(),
+            log_level: either(new.log_level, old.log_level),
+            format: either(new.format, old.format),
+            span_events: either(new.span_events, old.span_events),
+            buffer_size_bytes: either(new.buffer_size_bytes, old.buffer_size_bytes),
+        },
+    }
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct PyroscopeConfig {
+    pub url: str,
+    pub identifier: str,
+    pub user: Option<str>,
+    pub password: Option<str>,
+    pub sampling_rate: Option<u32>,
+}
+
+priv const NO_VALUE: str = "expected value"
+
+/// Tools that watch the server while it runs. BloodDB has none yet.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct DebuggerConfig { pub pyroscope: Option<PyroscopeConfig> }
+
+/// A wish for other tools: an object with the name of the one to change.
+pub struct DebugConfigPatch { pub pyroscope: Option<PyroscopeConfig> }
+
+impl blooddb.json.Read for DebugConfigPatch {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> DebugConfigPatch fails { blooddb.json.Bad } {
+        let kind = r.kind(src)?
+        if kind is .Text { let _ = r.text(src)?; fail r.bad("invalid type: unit variant, expected newtype variant") }
+        if !(kind is .Object) { fail r.bad_next(src, NO_VALUE) }
+        r.open_object(src, "a map")?
+        if r.peek(src) != '"' { fail r.bad_next(src, NO_VALUE) }
+        let name = std.text.from_utf8_lossy(r.next_name(src)? ?? "")
+        if name != "pyroscope" { fail r.bad("unknown variant `$name`, expected `pyroscope`") }
+        r.take_colon(src)?
+        let pyroscope = blooddb.json.Read.read<Option<PyroscopeConfig>>(mut r, src)?
+        if r.peek(src) != '}' { fail r.bad_next(src, NO_VALUE) }
+        r.close_object(src)?
+        DebugConfigPatch { pyroscope }
+    }
+    fn absent() -> Option<DebugConfigPatch> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<DebugConfigPatch> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+/// How full the machine may get before the server refuses to store more.
+@derive(blooddb.json.Read, blooddb.json.Write, blooddb.json.Check, Copy, Eq, Show)
+pub struct QuotaConfig {
+    @blooddb.json.Read(alias: "enable")
+    pub enabled: bool = false,
+    @blooddb.json.Read(omit: true, min: "1", max: "100")
+    pub max_resident_memory_percent: Option<u8> = .None,
+    @blooddb.json.Read(omit: true, min: "1", max: "100")
+    pub max_disk_usage_percent: Option<u8> = .None,
+    @blooddb.json.Read(omit: true, max: "100")
+    pub release_margin_percent: Option<u8> = .None,
+}
+
+@derive(blooddb.json.Write, Copy, Eq, Show)
+pub struct QuotaUsage { pub resident_memory_percent: Option<u8>, pub disk_usage_percent: Option<u8> }
+
+@derive(blooddb.json.Write, Copy, Eq, Show)
+pub struct QuotaStatus { pub config: QuotaConfig, pub usage: QuotaUsage }
+
+/// A wish for other quotas. Without `enabled` in it nothing changes.
+pub struct UpdateQuotas { pub config: Option<QuotaConfig> }
+
+priv fn names_enabled(mut r: blooddb.json.Reader, src: [u8]) -> bool fails { blooddb.json.Bad } {
+    r.open_object(src, "a map")?
+    let is_named = false
+    while r.next_name(src)? is .Some(name) {
+        if name == std.bytes.of_str("enabled") || name == std.bytes.of_str("enable") { is_named = true }
+        r.take_colon(src)?
+        r.skip(src)?
+    }
+    is_named
+}
+
+impl blooddb.json.Read for UpdateQuotas {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> UpdateQuotas fails { blooddb.json.Bad } {
+        let start = r.at
+        let is_named = names_enabled(mut r, src)?
+        r.close_object(src)?
+        if !is_named { return UpdateQuotas { config: .None } }
+        // Qdrant reads the settings in a second step that doesn't know places any more.
+        let config = try { blooddb.json.parse<QuotaConfig>(src[start..r.at])? } catch { e => fail blooddb.json.bad_value(e.why) }
+        UpdateQuotas { config: .Some(config) }
+    }
+    fn absent() -> Option<UpdateQuotas> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<UpdateQuotas> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+impl blooddb.json.Check for UpdateQuotas {
+    fn check(x: UpdateQuotas, mut found: blooddb.json.Problems) {
+        if x.config is .Some(c) { blooddb.json.Check.check(c, mut found) }
+    }
+}
+
+/// A date whose mistakes are explained like Rust's `chrono` does it.
+@derive(Eq, Show)
+pub struct PlainMoment { pub moment: Moment }
+
+impl blooddb.json.Read for PlainMoment {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> PlainMoment fails { blooddb.json.Bad } {
+        let text = r.text(src)?
+        PlainMoment { moment: Moment.parse(text) ?? { fail r.bad(date_trouble(text)) } }
+    }
+    fn absent() -> Option<PlainMoment> { .None }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<PlainMoment> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+/// Which entries of the audit log somebody wants to see.
+@derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
+pub struct AuditLogRequest {
+    pub time_from: Option<PlainMoment>,
+    pub time_to: Option<PlainMoment>,
+    @blooddb.json.Read(min: "1", max: "10000")
+    pub limit: Option<u64>,
+    pub filters: blooddb.json.Named<str> = blooddb.json.Named.none(),
+}
+
+@derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
+pub struct SetSharedIndexing { pub enabled: bool }
+
+/// Whether indexes are built by a service for all servers.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SharedIndexingStatus { pub configured: bool, pub enabled: bool }

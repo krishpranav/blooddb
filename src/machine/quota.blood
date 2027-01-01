@@ -1,0 +1,130 @@
+/// Keeps the server from filling up the computer: above a limit it refuses to store more.
+namespace blooddb.machine
+
+/// A reading is good for this long, unless it's one that refuses work.
+priv const FRESH_NS: u64 = 5_000_000_000
+
+/// Once over the limit, the use has to fall this far below it, in percent of the whole.
+priv const USUAL_MARGIN: u64 = 5
+
+@derive(Copy, Eq, Show)
+priv enum Resource { Memory, Disk }
+
+/// What was measured last, and whether it's still too much.
+priv struct Gauge { percent: Option<u8>, at: u64, is_over: bool }
+
+priv struct Gauges { config: blooddb.api.QuotaConfig, memory: Gauge, disk: Gauge }
+
+pub struct Quotas {
+    /// The folder whose disk counts.
+    priv folder: str,
+    /// The memory that the server takes, in bytes. 0 if nobody knows. See [[Quotas.look]].
+    priv resident: std.sync.Atomic<u64>,
+    priv now: std.sync.Mutex<Gauges>,
+}
+
+priv const UNKNOWN: Gauge = Gauge { percent: .None, at: 0, is_over: false }
+
+pub fn Quotas.new(folder: str, config: blooddb.api.QuotaConfig) -> Quotas {
+    Quotas { folder: folder.clone(), resident: std.sync.Atomic.new<u64>(0), now: std.sync.Mutex.new<Gauges>(Gauges { config, memory: UNKNOWN, disk: UNKNOWN }) }
+}
+
+pub fn Quotas.close(move q: Quotas) { let Quotas { now, .. } = move q; let _ = std.sync.Mutex.into_inner<Gauges>(move now) }
+
+/// Measures how much memory the server takes. Somebody has to call this every now and then.
+pub fn Quotas.look(q: Quotas) { std.sync.Atomic.store<u64>(q.resident, std.perf.rss_bytes() ?? 0, .Relaxed) }
+
+/// The memory that the server takes, in bytes.
+pub fn Quotas.resident(q: Quotas) -> Option<u64> {
+    let n = std.sync.Atomic.load<u64>(q.resident, .Relaxed)
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// Other limits start with a clean slate.
+pub fn Quotas.set(q: Quotas, config: blooddb.api.QuotaConfig) {
+    std.sync.Mutex.with<Gauges, ()>(q.now, |mut g: Gauges| -> () { g = Gauges { config, memory: Gauge { is_over: false, ..g.memory }, disk: Gauge { is_over: false, ..g.disk } } })
+}
+
+priv fn Quotas.measured(q: Quotas, r: Resource) -> Option<u8> needs { Computer, std.sys.Fs } {
+    match r {
+        .Memory => percent_of(q.resident()?, memory_size()),
+        .Disk => { let s = disk_space(q.folder)?; percent_of(s.total - s.free, s.total) }
+    }
+}
+
+/// Measures again if the last reading is old, or if it isn't below `limit`.
+priv fn Quotas.refreshed(q: Quotas, g: Gauge, r: Resource, limit: u64, now: u64) -> Gauge needs { Computer, std.sys.Fs } {
+    let is_fresh = g.at > 0 && now - g.at < FRESH_NS
+    if is_fresh && (g.percent is .None || (g.percent ?? 0).to_u64() < limit) { return g }
+    Gauge { percent: q.measured(r), at: now, ..g }
+}
+
+/// How full the computer is.
+pub fn Quotas.status(q: Quotas) -> blooddb.api.QuotaStatus needs { Computer, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Mutex.with<Gauges, blooddb.api.QuotaStatus>(q.now, |mut g: Gauges| -> blooddb.api.QuotaStatus {
+        g.memory = q.refreshed(g.memory, .Memory, std.u64.MAX, now)
+        g.disk = q.refreshed(g.disk, .Disk, std.u64.MAX, now)
+        blooddb.api.QuotaStatus { config: g.config, usage: blooddb.api.QuotaUsage { resident_memory_percent: g.memory.percent, disk_usage_percent: g.disk.percent } }
+    })
+}
+
+/// Compares a use with its limit. `margin`: see [[USUAL_MARGIN]].
+priv fn Quotas.judged(q: Quotas, g: Gauge, r: Resource, limit: Option<u8>, margin: u64, now: u64) -> Gauge needs { Computer, std.sys.Fs } {
+    let most = (limit ?? { return Gauge { is_over: false, ..g } }).to_u64()
+    let bound = bound_of(most, g.is_over, margin)
+    let next = q.refreshed(g, r, bound, now)
+    Gauge { is_over: next.percent is .Some(p) && p.to_u64() >= bound, ..next }
+}
+
+/// What the use has to stay below: the limit, or less if it was over it before.
+priv fn bound_of(limit: u64, was_over: bool, margin: u64) -> u64 { if was_over { std.num.max<u64>(limit.saturating_sub(margin), 1) } else { limit } }
+
+priv fn refusal(r: Resource, percent: u64, limit: u64, bound: u64) -> str {
+    let (what, total, remedy, name) = match r {
+        .Memory => ("Resident memory usage", "total memory", "Reduce memory usage", "max_resident_memory_percent"),
+        .Disk => ("Disk usage", "total capacity", "Reduce disk usage", "max_disk_usage_percent"),
+    }
+    let trouble = if percent >= limit { "$what is at $percent% of $total, exceeding the configured limit of $limit%" }
+        else { "$what is at $percent% of $total. It reached the configured limit of $limit% and has to fall below $bound% before this node takes writes again" }
+    "$trouble. Help: $remedy (e.g. delete points or drop collections), or raise `$name` in the global quota config."
+}
+
+/// Why nothing more can be stored now, if that's so.
+pub fn Quotas.trouble(q: Quotas) -> Option<str> needs { Computer, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Mutex.with<Gauges, Option<str>>(q.now, |mut g: Gauges| -> Option<str> {
+        if !g.config.enabled { return .None }
+        let margin = (g.config.release_margin_percent ?? USUAL_MARGIN.to_u8()).to_u64()
+        let before = (g.memory.is_over, g.disk.is_over)
+        g.memory = q.judged(g.memory, .Memory, g.config.max_resident_memory_percent, margin, now)
+        g.disk = q.judged(g.disk, .Disk, g.config.max_disk_usage_percent, margin, now)
+        if g.memory.is_over { let limit = (g.config.max_resident_memory_percent ?? 100).to_u64(); return .Some(refusal(.Memory, (g.memory.percent ?? 0).to_u64(), limit, bound_of(limit, before.0, margin))) }
+        if g.disk.is_over { let limit = (g.config.max_disk_usage_percent ?? 100).to_u64(); return .Some(refusal(.Disk, (g.disk.percent ?? 0).to_u64(), limit, bound_of(limit, before.1, margin))) }
+        .None
+    })
+}
+
+test "quotas only count while they are on" {
+    provide { Computer, std.sys.SystemFs, std.sys.Clock.Live } {
+        let limits = blooddb.api.QuotaConfig { max_disk_usage_percent: .Some(1) }
+        let q = Quotas.new("/", limits)
+        defer q.close()
+        q.look()
+        assert q.trouble() is .None
+        q.set(blooddb.api.QuotaConfig { enabled: true, ..limits })
+        assert q.trouble() is .Some(why) && std.text.ends_with(why, "or raise `max_disk_usage_percent` in the global quota config.")
+        q.set(blooddb.api.QuotaConfig { enabled: true, max_disk_usage_percent: .Some(100), max_resident_memory_percent: .Some(100) })
+        assert q.trouble() is .None || (q.status().usage.disk_usage_percent ?? 0) == 100
+        assert q.status().usage.resident_memory_percent is .Some(_)
+    }
+}
+
+test "a full computer takes writes again only well below its limit" {
+    assert bound_of(90, false, 5) == 90
+    assert bound_of(90, true, 5) == 85
+    assert bound_of(5, true, 5) == 1
+    assert bound_of(1, true, 5) == 1
+    assert bound_of(90, true, 0) == 90
+    assert refusal(.Disk, 87, 90, 85) == "Disk usage is at 87% of total capacity. It reached the configured limit of 90% and has to fall below 85% before this node takes writes again. Help: Reduce disk usage (e.g. delete points or drop collections), or raise `max_disk_usage_percent` in the global quota config."
+}

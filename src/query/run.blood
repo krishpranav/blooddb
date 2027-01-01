@@ -1,0 +1,154 @@
+/// Carrying out searches: level by level in each shard, then all shards together.
+namespace blooddb.query
+
+/// The shards that are searched: the first `count` of those that are open.
+pub struct Ground { pub o: view blooddb.shard.Opened, pub config: view blooddb.store.Config, pub count: u64 }
+
+/// What a search thinks of its points, by their ids.
+priv struct Opinions { by_id: std.Map<blooddb.api.PointId, Opinion> }
+
+priv fn scores_points(w: What) -> bool { !(w is .Ids || w is .Order(_) || w is .Random) }
+
+priv fn opinions_of(lists: [Vec<Hit>], sources: [Ask]) -> Vec<Opinions> {
+    let out: Vec<Opinions> = []
+    for i in 0..lists.len() {
+        let has_scores = scores_points(sources[i].what)
+        let by_id = std.Map.new<blooddb.api.PointId, Opinion>()
+        for h in lists[i] {
+            if by_id.contains(h.id) { continue }
+            let score: Option<f32> = if has_scores { .Some(h.score) } else { .None }
+            let _ = by_id.put(h.id, Opinion { score, before: h.before.clone() })
+        }
+        out.push(Opinions { by_id })
+    }
+    out
+}
+
+/// Notes for each point what the searches before the last one thought of it.
+priv fn attach(mut hits: Vec<Hit>, opinions: [Opinions]) {
+    for i in 0..hits.len() { hits[i].before = [all.by_id.lookup(hits[i].id) for all in opinions] }
+}
+
+/// One ranking of several, down to the threshold.
+priv fn fused(a: Ask, move lists: Vec<Vec<Hit>>) -> Vec<Hit> {
+    let hits = match a.what {
+        .Places { k, weights } => by_places(move lists, k, weights),
+        .Scores { weights } => by_scores(move lists, weights),
+        _ => [],
+    }
+    let t = a.threshold ?? { return first(move hits, a.limit) }
+    let count = hits.find_index(|h: Hit| -> bool { !(h.score >= t) }) ?? hits.len()
+    first(move hits, std.num.min<u64>(count, a.limit))
+}
+
+/// The points that statistics about words and dimensions are made of, if not all.
+priv fn corpus_of(p: Option<blooddb.api.SearchParams>) -> Option<blooddb.api.Filter> {
+    if p is .Some(x) && x.idf is .Some(.Corpus(c)) { .Some(c.corpus.clone()) } else { .None }
+}
+
+/// The points in the scope that a search finds.
+priv fn OneShard.look(s: OneShard, a: Ask, scope: Scope, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
+    match a.what {
+        .Ids => s.by_id(scope, a.limit),
+        .Like(l) => s.search(s.ready(l, a.params)?, scope, a.limit, a.threshold),
+        .Diverse { like, candidates, .. } => s.search(s.ready(like, a.params)?, scope, candidates, a.threshold),
+        .Order(by) => s.in_order(by, scope, a.limit)?,
+        .Random => s.at_random(scope, a.limit, mut random),
+        .Text(w) => s.by_words(w, corpus_of(a.params), scope, a.limit, a.threshold),
+        // Without sources, these were refused already.
+        .Places { .. } | .Scores { .. } | .Formula(_) => [],
+    }
+}
+
+/// The vector of a query as 32-bit floats, whatever is stored, and what it's about.
+priv fn probe_of(schema: blooddb.segment.Schema, l: Likeness) -> (blooddb.segment.VectorSpec, blooddb.segment.NewVector) fails { blooddb.store.Failure } {
+    let spec = schema.vectors[schema.vector(l.using) ?? { fail blooddb.store.no_vector(l.using) }].clone()
+    let as_floats = spec.clone()
+    if spec.form is .Dense { dim, metric, is_multi, .. } { as_floats.form = .Dense { dim, metric, number: .F32, is_multi } }
+    let probe = blooddb.store.stored_query(l.vectors[0], as_floats)?
+    (spec, probe)
+}
+
+/// Chooses among points that were found already.
+priv fn choose(o: blooddb.shard.Opened, hits: [Hit], l: Likeness, lambda: f32, limit: u64) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let (spec, probe) = probe_of(o.schema, l)?
+    choose_diverse(o, hits, spec, probe, lambda, limit)
+}
+
+/// The points of a shard that a search finds, after all that come before it, sorted.
+priv fn OneShard.find(s: OneShard, a: Ask, has_opinions: bool, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
+    if a.sources.len() == 0 { return s.look(a, passing(a.filter, s.o.schema), mut random)? }
+    let lists: Vec<Vec<Hit>> = []
+    for x in a.sources { lists.push(s.find(x, has_opinions, mut random)?) }
+    let opinions: Vec<Opinions> = if has_opinions { opinions_of(lists, a.sources) } else { [] }
+    let hits: Vec<Hit> = match a.what {
+        .Places { .. } | .Scores { .. } => fused(a, move lists),
+        .Formula(f) => s.by_formula(f, lists, a.limit, a.threshold)?,
+        .Diverse { like, lambda, .. } => {
+            let all: Vec<Hit> = []
+            for list in move lists { all.append_move(move list) }
+            choose(s.o, all, like, lambda, a.limit)?
+        }
+        _ => s.look(a, those(lists), mut random)?,
+    }
+    if has_opinions { attach(mut hits, opinions) }
+    hits
+}
+
+/// How the lists of several shards are brought together.
+priv fn rank_of(w: What, schema: blooddb.segment.Schema) -> Rank {
+    let using: str = match w {
+        .Ids => return .Ids,
+        .Order(by) => return order_rank(by),
+        .Like(l) => if l.way is .Nearest { l.using.clone() } else { return .Highest },
+        .Diverse { like, .. } => like.using.clone(),
+        _ => return .Highest,
+    }
+    let at = schema.vector(using) ?? { return .Highest }
+    match schema.vectors[at].form {
+        .Dense { metric, .. } => if metric == .Euclid || metric == .Manhattan { .Lowest } else { .Highest },
+        .Sparse { .. } => .Highest,
+    }
+}
+
+priv fn Ground.gather(g: Ground, move lists: Vec<Vec<Hit>>, w: What, limit: u64, mut random: std.rand.Rng) -> Vec<Hit> {
+    if !(w is .Random) || lists.len() < 2 { return merge(move lists, rank_of(w, g.o.schema), limit) }
+    let all: Vec<Hit> = []
+    for list in move lists { all.append_move(move list) }
+    random.shuffle(mut all)
+    let seen: std.Set<blooddb.api.PointId> = std.Set.new<blooddb.api.PointId>()
+    all.retain(|h: Hit| -> bool { seen.insert(h.id) })
+    first(move all, limit)
+}
+
+/// The points that a search finds in any shard, sorted.
+priv fn Ground.everywhere(g: Ground, a: Ask, limit: u64, has_opinions: bool, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let lists: Vec<Vec<Hit>> = []
+    for i in 0..g.count { lists.push(one_shard(g.o, g.config, i).find(a, has_opinions, mut random)?) }
+    g.gather(move lists, a.what, limit, mut random)
+}
+
+/// Makes one ranking of the lists that the sources have in all shards together.
+priv fn Ground.fuse(g: Ground, a: Ask, has_opinions: bool, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let lists: Vec<Vec<Hit>> = []
+    for x in a.sources { lists.push(g.everywhere(x, x.limit, has_opinions, mut random)?) }
+    let opinions: Vec<Opinions> = if has_opinions { opinions_of(lists, a.sources) } else { [] }
+    let hits = fused(a, move lists)
+    if has_opinions { attach(mut hits, opinions) }
+    hits
+}
+
+/// The points that a whole query finds, the best first. Fails if it doesn't fit the collection.
+pub fn Ground.run(g: Ground, a: Ask, wants_opinions: bool, mut random: std.rand.Rng) -> Vec<Hit> fails { blooddb.store.Failure } {
+    let has_opinions = wants_opinions && a.sources.len() > 0
+    match a.what {
+        .Places { .. } | .Scores { .. } => g.fuse(a, has_opinions, mut random)?,
+        .Diverse { like, lambda, candidates } => {
+            let nearest = Ask { what: .Like(like.clone()), sources: a.sources.clone(), filter: a.filter.clone(), threshold: a.threshold, limit: candidates, params: a.params.clone() }
+            let hits = g.everywhere(nearest, candidates, has_opinions, mut random)?
+            if g.count == 0 { return hits }
+            choose(g.o, hits, like, lambda, a.limit)?
+        }
+        _ => g.everywhere(a, a.limit, has_opinions, mut random)?,
+    }
+}

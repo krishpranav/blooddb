@@ -190,3 +190,8 @@ SEVERAL = [
 ]
 
 REQUESTS = PUT_IN + READ + PAYLOAD + DELETE + VECTORS + BATCH + SEVERAL
+
+MEANT = {
+    28: "Of two names that don't exist, Qdrant tells one by chance. BloodDB tells the first one.",
+    72: "BloodDB also counts exactly if an estimate would do.",
+}
