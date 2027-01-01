@@ -92,8 +92,23 @@ RaBitQ). Comparing two of them takes a few instructions, and it's known how wron
 So scores are always exact. One number sets the effort, `hnsw_ef` (`src/index/near.blood`).
 
 Pieces without links, and everything that asks for more than the nearest few, are searched by looking at all vectors.
-With a filter, a walk skips what doesn't fit, and if that turns out to be nearly everything, all vectors that fit are
-compared instead (`src/query/linked.blood`).
+
+### With a filter
+
+There are two ways to find the nearest vectors that fit, and each piece takes the better one (`src/query/linked.blood`):
+
+- **Look at all that fit.** The indexes of the payload fields list them, and their sketches are compared one after the
+  other, without any links. That takes about 9 ns for each, and hardly ever misses one.
+- **Walk.** The links between all vectors are followed, also over those that don't fit. That takes about as long as looking
+  at 10,000 to 40,000 sketches, more with more vectors and more effort, whatever share of them fits.
+
+So small shares are looked at and large ones are walked. To know the share, 128 points are tried: an index alone only
+knows how many fit at most, and two conditions together may let far fewer through. If a field has no index, listing means
+reading payloads, which takes much longer, so only rare ones are listed then.
+
+A walk with a filter keeps two lists: the nearest vectors, and the nearest that fit. Both lead it. With only the first,
+it would end among the nearest vectors even if none of them fits, and never come to the place where those are that do. For
+example, somebody looks for texts like one about cats, but only among those about cars.
 
 ## Payloads and filters
 

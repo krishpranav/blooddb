@@ -48,6 +48,36 @@ priv fn Matcher.origin(m: Matcher, rule: Rule, all: u64) -> (Origin, u64) {
 /// At most how many rows the rule lets through, as far as indexes know.
 pub fn Matcher.most(m: Matcher) -> u64 { m.origin(m.rule, m.table.count()).1 }
 
+/// 2^64 divided by the golden ratio. Its multiples are spread evenly, but never in step with the data.
+priv const GOLDEN: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// About how many rows that can be seen the rule lets through, going by `tries` of them.
+pub fn Matcher.about(m: Matcher, tries: u64) -> u64 requires tries > 0 {
+    let (count, passed) = (m.table.count(), 0u64)
+    if count == 0 { return 0 }
+    for i in 0..tries {
+        let row = (((i.wrapping_mul(GOLDEN)) >> 32) * count >> 32).to_u32()
+        if m.table.is_visible(row) && m.has(row) { passed = passed + 1 }
+    }
+    std.num.min<u64>(passed * count / tries, m.most())
+}
+
+/// The checks of a rule, if a [[blooddb.terms.Glance]] answers each of them. A row has to pass all of them.
+pub fn Matcher.glances(m: Matcher) -> Option<Vec<blooddb.terms.Glance>> {
+    let out: Vec<blooddb.terms.Glance> = []
+    if m.rule.should.len() > 0 || m.rule.few_count > 0 { return .None }
+    for c in m.rule.must { out.push(m.glance(c, true)?) }
+    for c in m.rule.must_not { out.push(m.glance(c, false)?) }
+    .Some(out)
+}
+
+priv fn Matcher.glance(m: Matcher, c: Check, is_wanted: bool) -> Option<blooddb.terms.Glance> {
+    if c is .Field(f) && m.is_answered(f.slot) {
+        if m.answers[f.slot.to_u64()] is .Terms { at, choice, .. } { return m.fields[at].glance(choice, is_wanted) }
+    }
+    .None
+}
+
 /// Leaves only entries for which a check holds, or for which it doesn't. False if it takes more than one
 /// look at an index to know.
 priv fn Matcher.narrow(m: Matcher, c: Check, is_wanted: bool, mut entries: Vec<u32>) -> bool {

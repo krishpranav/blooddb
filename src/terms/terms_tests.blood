@@ -130,6 +130,15 @@ test "a choice has the terms that were chosen, or all others" (seed: u64) {
     }
 }
 
+test "one of very many entries that has several of the terms comes once" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        // Few enough to be sorted instead of marked among all.
+        let rows: Vec<str> = [match i { 1500 => "{\"a\":[7,8,9]}", 20 => "{\"a\":9}", _ => "{\"a\":1}" } for i in 0u64..3000]
+        let x = index_of(spec_of("a", "\"integer\"")?, rows)?
+        assert x.terms == 4 && x.entries_in(Choice.between(1, 4)) == [20u32, 1500].to_vec()
+    }
+}
+
 test "a damaged index is refused" {
     provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for (numbers, why) in [(0u64, "the field's index has no head"), (HEAD_NUMBERS, "the parts of the field's index don't fit together")] {

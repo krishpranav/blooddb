@@ -107,8 +107,9 @@ class Server:
             self.process.wait()
 
 
-def fill(server, dataset, metric, setup):
-    """Create the collection, upload every vector, and wait until the server has nothing left to do."""
+def fill(server, dataset, metric, setup, indexes=None, payload=None):
+    """Create the collection, upload every vector, and wait until the server has nothing left to do.
+    `indexes`: the schema of each payload field that gets one. `payload`: what each point has."""
     body = {"vectors": {"size": dataset.base.shape[1], "distance": metric}}
     if "optimizers" in setup:
         body["optimizers_config"] = setup["optimizers"].model_dump(exclude_none=True)
@@ -116,13 +117,15 @@ def fill(server, dataset, metric, setup):
         config = setup["quantization"]
         body["quantization_config"] = config if isinstance(config, dict) else config.model_dump(exclude_none=True, mode="json")
     server.ask("PUT", f"/collections/{COLLECTION}", body)
+    for name, schema in (indexes or {}).items():
+        server.ask("PUT", f"/collections/{COLLECTION}/index?wait=true", {"field_name": name, "field_schema": schema})
     client = QdrantClient(
         host="127.0.0.1", port=server.port, grpc_port=server.port + 1,
         prefer_grpc=server.kind == "qdrant", timeout=300, check_compatibility=False,
     )
     began = time.perf_counter()
     client.upload_collection(
-        COLLECTION, vectors=dataset.base, ids=range(len(dataset.base)), batch_size=256, parallel=4, wait=True
+        COLLECTION, vectors=dataset.base, payload=payload, ids=range(len(dataset.base)), batch_size=256, parallel=4, wait=True
     )
     uploaded = time.perf_counter() - began
     info = server.wait_until_calm(len(dataset.base))
@@ -155,8 +158,8 @@ def measured(kind, dataset, metric, setup_name, efforts, seconds):
         memory, own = memory_of(server.process.pid)
         used = psutil.Process(server.process.pid).cpu_times()
         work = used.user + used.system
-        print(f"{kind} {dataset.name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, {work:.1f} s of processor time, {segments} segments, "
-              f"{memory / 1e9:.2f} GB in memory, {own / 1e9:.2f} GB of them its own", flush=True)
+        print(f"{kind} {dataset.name} {setup_name}: uploaded in {uploaded:.1f} s, ready after {ready:.1f} s, "
+              f"{work:.1f} s of processor time, {segments} segments, {memory / 1e9:.2f} GB in memory, {own / 1e9:.2f} GB of them its own", flush=True)
         for ef in efforts:
             params = {"hnsw_ef": ef, **({"quantization": setup["search"]} if "search" in setup else {})}
             # A short run first, so that caches are warm.

@@ -29,10 +29,10 @@ priv const EXACT_REACH: f32 = 1.12
 priv const EXACT_STEP: f32 = 0.04
 priv const EXACT_LEAST: f32 = 1.04
 priv const USUAL_EFFORT: u64 = 128
-/// So many candidates lead the walks of the upper layers, and with a filter so many: the nearest vectors
-/// that fit can be in groups that none of the very nearest vectors are linked to.
+/// So many candidates lead the walks of the upper layers, and with a filter also so many that fit: the
+/// nearest of those can be in groups that none of the very nearest vectors are linked to.
 priv const ABOVE: u64 = 8
-priv const ABOVE_AMONG: u64 = 64
+priv const ABOVE_AMONG: u64 = 16
 /// So many candidates lead a walk, at most.
 priv const WALK: u64 = 400
 
@@ -175,11 +175,51 @@ fn Ground.near_among<A: blooddb.graph.Accept>(g: Ground, mut walker: blooddb.gra
     g.graph.find_among_from<A>(mut walker, .Exact(g.rows), best_ids(s.hits, careful.least), g.exact_aim(aim), limit, careful, most, accept)
 }
 
+/// If every vector is looked at, only its own estimate can mislead. Then it's cheap to be surer.
+priv const SURER: f32 = 1.0
+
+/// [[Ground.near]] among the vectors `ids`, by looking at the sketch of each. None if there are no sketches
+/// or they say nothing: then all of them have to be compared.
+fn Ground.near_those(g: Ground, mut walker: blooddb.graph.Walker, query: [u8], ids: [u32], limit: u64, ef: u64) -> Option<Vec<blooddb.graph.Hit>> {
+    if g.graph.guide is .Exact(_) { return .None }
+    let usual = by_sketches(limit, ef, g.is_uneven)
+    let effort = blooddb.graph.Effort { sure: usual.sure + SURER, ..usual }
+    let raised = g.raised_by(effort.sure)
+    let aim = g.aim(query, raised)
+    let guessed = Guessed { hits: g.graph.find_those(mut walker, ids, aim, limit, effort), metric: g.metric, top: aim.top, doubt: aim.doubt, raised }
+    let s = guessed.settle(g.rows, query, limit)
+    if guessed.is_useless(s, walker.is_full()) { .None } else { .Some(s.hits.clone()) }
+}
+
 /// [[Ground.near]] among the vectors `rows`, which are those that were linked.
 pub fn VectorIndex.near(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], limit: u64, ef: u64) -> Vec<blooddb.graph.Hit> {
     let g = x.ground(rows) ?? { return [] }
     let walker = x.take_walker()
     let found = g.near(mut walker, query, limit, ef, ABOVE)
+    x.give_back(walker)
+    found
+}
+
+/// A walk takes as long as looking at so many sketches, or as comparing so many vectors, times the cube root
+/// of how many vectors are linked. That's with little effort, and it's twice as long with an `ef` of 512.
+priv const WALK_IN_SKETCHES: f64 = 340.0
+priv const WALK_IN_VECTORS: f64 = 85.0
+priv const TWICE_AS_LONG: f64 = 512.0
+
+/// If at most so many of the vectors may be found, [[VectorIndex.near_those]], or comparing all of them if
+/// there are no sketches, is quicker than [[VectorIndex.near_among]], and sure to find the nearest.
+pub fn VectorIndex.worth_a_look(x: VectorIndex, limit: u64, ef: u64) -> u64 {
+    let each = if x.frame is .Some(_) { WALK_IN_SKETCHES } else { WALK_IN_VECTORS }
+    // To find many, a walk makes as much effort as with an `ef` of 1.5 times as many, see [[walk_of]].
+    let effort = std.num.max<u64>(ef, limit.saturating_mul(3) / 2)
+    (each * std.f64.cbrt(x.count.to_f64()) * (1.0 + effort.to_f64() / TWICE_AS_LONG)).to_u64()
+}
+
+/// [[Ground.near_those]] among the vectors `rows`.
+pub fn VectorIndex.near_those(x: VectorIndex, rows: blooddb.math.Rows, query: [u8], ids: [u32], limit: u64, ef: u64) -> Option<Vec<blooddb.graph.Hit>> {
+    let g = x.ground(rows) ?? { return .None }
+    let walker = x.take_walker()
+    let found = g.near_those(mut walker, query, ids, limit, ef)
     x.give_back(walker)
     found
 }
