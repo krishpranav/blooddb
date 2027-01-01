@@ -36,7 +36,7 @@ priv fn GroupValue.id(v: GroupValue) -> Option<blooddb.api.PointId> {
 
 /// For each group the point of another collection whose id it has, ready to be written. Empty for
 /// groups without such a point.
-priv fn look_up(store: blooddb.store.Store, w: blooddb.api.WithLookupInterface, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> needs { std.sys.Clock } fails { blooddb.store.Failure } {
+priv fn look_up(store: blooddb.store.Store, w: blooddb.api.WithLookupInterface, key: Option<blooddb.api.ShardKeySelector>, groups: [Group]) -> Vec<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock } fails { blooddb.store.Failure } {
     let wanted = match w {
         .Collection(name) => blooddb.api.WithLookup { collection_name: name.clone(), with_payload: .Some(.Bool(true)), with_vectors: .None },
         .WithLookup(x) => x.clone(),
@@ -110,7 +110,7 @@ priv fn shown_in(groups: [Group]) -> u64 {
 }
 
 /// Writes the groups that a question asks for. `name`: that of the collection.
-pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: str, q: GroupQuestion, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {
+pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: str, q: GroupQuestion, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {
     check_origins(store, q.search.top)?
     q.search.check_texts(s.schema)?
     let refs = Refs.none()
@@ -131,7 +131,7 @@ pub fn answer_groups(store: blooddb.store.Store, s: blooddb.store.State, name: s
     if wrong is .Some(f) { fail f.clone() }
 }
 
-priv fn GroupQuestion.carry_out(q: GroupQuestion, store: blooddb.store.Store, g: Ground, w: Site, a: Ask, is_idle: bool, mut random: std.rand.Rng, mut out: std.bytes.Bytes) needs { std.sys.Clock } fails { blooddb.store.Failure } {
+priv fn GroupQuestion.carry_out(q: GroupQuestion, store: blooddb.store.Store, g: Ground, w: Site, a: Ask, is_idle: bool, mut random: std.rand.Rng, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock } fails { blooddb.store.Failure } {
     let groups: Vec<Group> = if is_idle { [] } else { g.group(a, q.wanted, mut random)? }
     if shows_more(q.search.payload, q.search.vector) { g.spend(|| -> u64 { shown_in(groups) })? }
     let lookups: Vec<std.bytes.Bytes> = if q.lookup is .Some(x) { look_up(store, x, q.search.shard_key, groups)? } else { [] }

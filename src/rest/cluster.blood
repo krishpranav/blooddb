@@ -17,7 +17,7 @@ priv struct AnyObject { }
 
 priv fn alone() -> Refusal { failed(blooddb.store.standalone()) }
 
-pub fn Server.about_cluster(s: Server, t: ClusterTask, r: Request, mut reply: Reply) fails { Refusal } {
+pub fn Server.about_cluster(s: Server, t: ClusterTask, r: Request, mut reply: Reply) needs { std.sys.Fs } fails { Refusal } {
     match t {
         .Status => reply.result(ClusterStatus { status: "disabled" }),
         .Recover | .Keys | .Key | .Consensus | .DropKey => { if t == .DropKey { let _ = Options.of(r.query).flag("wait")? }; fail alone() }

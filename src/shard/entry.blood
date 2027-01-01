@@ -1,0 +1,49 @@
+/// What the log tells of a change: the points that are gone, and those that are new as a segment.
+/// The new ones replace older points with the same ids, which aren't told of.
+///
+///     head: count of ids that are numbers u64, count of UUIDs u64, the ids, and the schema as JSON if it's new
+///     body: the parts of the segment, nothing if there are no new points
+namespace blooddb.shard
+
+/// The head of an entry, read.
+priv struct Told { gone: Vec<blooddb.api.PointId>, schema: Option<blooddb.segment.Schema> }
+
+priv fn head_of(gone: [blooddb.api.PointId], schema: Option<blooddb.segment.Schema>) -> Vec<u8> {
+    let uuids = 0u64
+    for id in gone { if id.is_uuid { uuids = uuids + 1 } }
+    let out = Vec.with_capacity_u8(16 + gone.len() * 8 + uuids * 8)
+    out.push_u64_le(gone.len() - uuids)
+    out.push_u64_le(uuids)
+    for id in gone { if !id.is_uuid { out.push_u64_le(id.low) } }
+    for id in gone { if id.is_uuid { out.push_u64_le(id.high); out.push_u64_le(id.low) } }
+    if schema is .Some(s) { out.push_str(blooddb.json.to_text(s.saved())) }
+    out
+}
+
+priv fn read_head(head: [u8]) -> Told fails { Trouble } {
+    if head.len() < 16 { fail Trouble { why: "an entry of the log is too short" } }
+    let (numbers, uuids) = (std.bytes.load_u64_le(head, 0), std.bytes.load_u64_le(head, 8))
+    let left = head.len() - 16
+    if numbers > left / 8 || uuids > (left - numbers * 8) / 16 { fail Trouble { why: "an entry of the log has fewer ids than it says" } }
+    let gone: Vec<blooddb.api.PointId> = Vec.with_capacity<blooddb.api.PointId>(numbers + uuids)
+    for i in 0..numbers { gone.push(blooddb.api.PointId.number(std.bytes.load_u64_le(head, 16 + i * 8))) }
+    let at = 16 + numbers * 8
+    for i in 0..uuids { gone.push(blooddb.api.PointId { is_uuid: true, high: std.bytes.load_u64_le(head, at + i * 16), low: std.bytes.load_u64_le(head, at + i * 16 + 8) }) }
+    let text = head[at + uuids * 16..head.len()]
+    if text.len() == 0 { return Told { gone, schema: .None } }
+    let schema = try { blooddb.json.parse<blooddb.segment.SavedSchema>(text)? } catch { e => fail Trouble { why: "the log has a schema that can't be read: ${e.describe(text)}" } }
+    Told { gone, schema: .Some(schema.schema()) }
+}
+
+test "an entry's head comes back the same" {
+    let uuid = blooddb.api.PointId { is_uuid: true, high: 7, low: 9 }
+    let told = read_head(head_of([blooddb.api.PointId.number(5), uuid, blooddb.api.PointId.number(u64.MAX)], .Some(test_schema())))?
+    assert told.gone == [blooddb.api.PointId.number(5), blooddb.api.PointId.number(u64.MAX), uuid].to_vec()
+    assert told.schema is .Some(s) && s.vectors == test_schema().vectors
+    let plain = read_head(head_of([], .None))?
+    assert plain.gone.len() == 0 && plain.schema is .None
+    assert (try read_head([1u8, 0u8, 0u8])) is .Err(_)
+    let lying = Vec.zeroed_u8(16)
+    lying[0] = 9u8
+    assert (try read_head(lying)) is .Err(_)
+}

@@ -135,13 +135,13 @@ priv fn keep(mut refused: Vec<Option<Refused>>, at: u64, f: blooddb.store.Failur
 /// Writes the answers to questions, one after the other with commas in between. `name`: that of the
 /// collection. With `keeps_going`, a question with a mistake doesn't keep the others from being
 /// answered.
-pub fn answer(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Question], keeps_going: bool, form: Form, mut out: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {
+pub fn answer(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Question], keeps_going: bool, form: Form, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {
     for q in all { check_origins(store, q.top)? }
     write_all(s, prepare(store, s, name, all, keeps_going)?, form, mut out)?
 }
 
 /// Gets questions ready to be answered.
-priv fn prepare(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Question], keeps_going: bool) -> Vec<Task> needs { std.sys.Clock } fails { blooddb.store.Failure } {
+priv fn prepare(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Question], keeps_going: bool) -> Vec<Task> needs { std.sys.Fs, std.sys.Clock } fails { blooddb.store.Failure } {
     let refused: Vec<Option<Refused>> = [Option<Refused>.None for _ in all]
     for i in 0..all.len() { if (try all[i].check_texts(s.schema)) is .Err(f) { keep(mut refused, i, f, .None, keeps_going)? } }
     let refs = Refs.none()

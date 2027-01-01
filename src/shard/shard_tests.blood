@@ -30,7 +30,7 @@ priv fn some_point(mut random: std.rand.Rng) -> blooddb.segment.NewPoint {
 }
 
 /// What a shard should have: every point with the number of its last change.
-priv struct Model { points: Vec<(blooddb.segment.NewPoint, u64)> }
+struct Model { points: Vec<(blooddb.segment.NewPoint, u64)> }
 
 priv fn Model.find(m: Model, id: blooddb.api.PointId) -> Option<u64> {
     for i in 0..m.points.len() { if m.points[i].0.id == id { return .Some(i) } }
@@ -78,67 +78,80 @@ priv fn filter_of(a: u64) -> blooddb.api.Filter {
     blooddb.json.parse<blooddb.api.Filter>(std.bytes.of_str("{\"must\":[{\"key\":\"a\",\"match\":{\"value\":$a}}]}")) ?? blooddb.api.Filter { should: .None, min_should: .None, must: .None, must_not: .None }
 }
 
+/// A random change with the number `op`, and the point that it will miss. The model has done it then.
+fn Model.step(mut m: Model, mut random: std.rand.Rng, op: u64) -> (Change, Option<blooddb.api.PointId>) {
+    let a = random.below(3)
+    let ids: Option<Vec<blooddb.api.PointId>> = if random.below(2) == 0 { .None } else { .Some([some_id(mut random) for _ in 0..1 + random.below(3)]) }
+    let of: Which = match ids { .Some(list) => .Ids(list.clone()), .None => .Matching(filter_of(a)) }
+    let (hit, missing) = m.which(ids, a)
+    let kind = random.below(12)
+    if kind < 5 { return (m.put(mut random, a, op), .None) }
+    if kind == 5 {
+        m.points = [m.points[i].clone() for i in 0..m.points.len() if !hit.contains(i)]
+        return (.Delete(of), .None)
+    }
+    if kind == 6 { return m.put_vectors(mut random, op) }
+    for i in hit { m.points[i].1 = op }
+    if kind == 7 {
+        for i in hit { m.points[i].0.vectors = [v.clone() for v in m.points[i].0.vectors if v.number != 4] }
+        return (.DropVectors { of, numbers: [4] }, missing)
+    }
+    if kind == 8 {
+        let with = std.bytes.of_str(r#"{"b":7,"c":[1]}"#)
+        for i in hit { m.points[i].0.payload = blooddb.payload.set(m.points[i].0.payload, .None, with) }
+        return (.SetPayload { of, with, at: .None }, missing)
+    }
+    if kind == 9 {
+        for i in hit { m.points[i].0.payload = std.bytes.of_str("{\"a\":1}") }
+        return (.ReplacePayload { of, with: std.bytes.of_str("{\"a\":1}") }, missing)
+    }
+    if kind == 10 {
+        for i in hit { m.points[i].0.payload = blooddb.payload.remove(m.points[i].0.payload, blooddb.payload.Route { stops: [blooddb.payload.key_stop("b")] }) }
+        return (.DropKeys { of, keys: [blooddb.api.Path { first: "b", rest: [] }] }, missing)
+    }
+    for i in hit { m.points[i].0.payload = [] }
+    (.ClearPayload(of), missing)
+}
+
+priv fn Model.put(mut m: Model, mut random: std.rand.Rng, a: u64, op: u64) -> Change {
+    let points: Vec<blooddb.segment.NewPoint> = [some_point(mut random) for _ in 0..1 + random.below(4)]
+    let mode: Mode = match random.below(4) { 0 => .OnlyNew, 1 => .OnlyOld, _ => .All }
+    let only: Option<blooddb.api.Filter> = if random.below(3) == 0 { .Some(filter_of(a)) } else { .None }
+    let before = Model { points: m.points.clone() }
+    for p in points {
+        match before.find(p.id) {
+            .None => if mode == .OnlyOld { continue },
+            .Some(i) => if mode == .OnlyNew || (only is .Some(_) && !before.a_is(i, a)) { continue },
+        }
+        match m.find(p.id) { .Some(i) => m.points[i] = (p.clone(), op), .None => m.points.push((p.clone(), op)) }
+    }
+    .Put { points, only, mode }
+}
+
+priv fn Model.put_vectors(mut m: Model, mut random: std.rand.Rng, op: u64) -> (Change, Option<blooddb.api.PointId>) {
+    let points: Vec<blooddb.segment.NewPoint> = [some_point(mut random) for _ in 0..1 + random.below(4)]
+    let lost: Option<blooddb.api.PointId> = .None
+    for p in points {
+        match m.find(p.id) {
+            .None => if lost is .None { lost = .Some(p.id) },
+            .Some(i) => { for v in p.vectors { put_into(mut m.points[i].0, v) }; m.points[i].1 = op }
+        }
+    }
+    (.PutVectors { points, only: .None }, lost)
+}
+
+fn Model.sort(mut m: Model) { m.points.sort_by(|x: (blooddb.segment.NewPoint, u64), y: (blooddb.segment.NewPoint, u64)| -> std.Ordering { x.0.id.cmp(y.0.id) }) }
+
 test "a shard has what a simple model says after any changes" (seed: u64) {
     let random = std.rand.seeded(seed)
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let s = Shard.new(test_schema())
         let m = Model { points: [] }
         for op in 1u64..120 {
-            let a = random.below(3)
-            let ids: Option<Vec<blooddb.api.PointId>> = if random.below(2) == 0 { .None } else { .Some([some_id(mut random) for _ in 0..1 + random.below(3)]) }
-            let of: Which = match ids { .Some(list) => .Ids(list.clone()), .None => .Matching(filter_of(a)) }
-            let (hit, missing) = m.which(ids, a)
-            let kind = random.below(12)
-            let change: Change = .Delete(.Ids([]))
-            let expected: Option<blooddb.api.PointId> = missing
-            if kind < 5 {
-                let points: Vec<blooddb.segment.NewPoint> = [some_point(mut random) for _ in 0..1 + random.below(4)]
-                let mode: Mode = match random.below(4) { 0 => .OnlyNew, 1 => .OnlyOld, _ => .All }
-                let only: Option<blooddb.api.Filter> = if random.below(3) == 0 { .Some(filter_of(a)) } else { .None }
-                let before = Model { points: m.points.clone() }
-                for p in points {
-                    match before.find(p.id) {
-                        .None => if mode == .OnlyOld { continue },
-                        .Some(i) => if mode == .OnlyNew || (only is .Some(_) && !before.a_is(i, a)) { continue },
-                    }
-                    match m.find(p.id) { .Some(i) => m.points[i] = (p.clone(), op), .None => m.points.push((p.clone(), op)) }
-                }
-                change = .Put { points, only, mode }
-                expected = .None
-            } else if kind == 5 {
-                m.points = [m.points[i].clone() for i in 0..m.points.len() if !hit.contains(i)]
-                change = .Delete(of)
-                expected = .None
-            } else if kind == 6 {
-                let points: Vec<blooddb.segment.NewPoint> = [some_point(mut random) for _ in 0..1 + random.below(4)]
-                let lost: Option<blooddb.api.PointId> = .None
-                for p in points {
-                    match m.find(p.id) {
-                        .None => if lost is .None { lost = .Some(p.id) },
-                        .Some(i) => { for v in p.vectors { put_into(mut m.points[i].0, v) }; m.points[i].1 = op }
-                    }
-                }
-                change = .PutVectors { points, only: .None }
-                expected = lost
-            } else if kind == 7 {
-                for i in hit { m.points[i] = (blooddb.segment.NewPoint { id: m.points[i].0.id, payload: m.points[i].0.payload.clone(), vectors: [v.clone() for v in m.points[i].0.vectors if v.number != 4] }, op) }
-                change = .DropVectors { of, numbers: [4] }
-            } else if kind == 8 {
-                for i in hit { m.points[i].0.payload = blooddb.payload.set(m.points[i].0.payload, .None, std.bytes.of_str(r#"{"b":7,"c":[1]}"#)); m.points[i].1 = op }
-                change = .SetPayload { of, with: std.bytes.of_str(r#"{"b":7,"c":[1]}"#), at: .None }
-            } else if kind == 9 {
-                for i in hit { m.points[i].0.payload = std.bytes.of_str("{\"a\":1}"); m.points[i].1 = op }
-                change = .ReplacePayload { of, with: std.bytes.of_str("{\"a\":1}") }
-            } else if kind == 10 {
-                for i in hit { m.points[i].0.payload = blooddb.payload.remove(m.points[i].0.payload, blooddb.payload.Route { stops: [blooddb.payload.key_stop("b")] }); m.points[i].1 = op }
-                change = .DropKeys { of, keys: [blooddb.api.Path { first: "b", rest: [] }] }
-            } else {
-                for i in hit { m.points[i].0.payload = []; m.points[i].1 = op }
-                change = .ClearPayload(of)
-            }
+            let (change, expected) = m.step(mut random, op)
             let done = s.apply(move change) ?? Done { op: 0, missing: .None }
             assert done.op == op && done.missing == expected
-            m.points.sort_by(|x: (blooddb.segment.NewPoint, u64), y: (blooddb.segment.NewPoint, u64)| -> std.Ordering { x.0.id.cmp(y.0.id) })
+            m.sort()
             assert read_all(s) == m.points
         }
         let pieces = 0u64

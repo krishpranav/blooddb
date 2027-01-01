@@ -15,7 +15,7 @@ priv fn shard_number(text: str) -> u32 fails { Refusal } {
     fail unread_path("can not parse ${blooddb.json.in_quotes(text)} to a u32")
 }
 
-pub fn Server.about_snapshots(s: Server, t: SnapshotTask, r: Request, mut reply: Reply) fails { Refusal } {
+pub fn Server.about_snapshots(s: Server, t: SnapshotTask, r: Request, mut reply: Reply) needs { std.sys.Fs } fails { Refusal } {
     match t {
         .ListFull => reply.result<Vec<blooddb.api.SnapshotDescription>>([]),
         .List => {

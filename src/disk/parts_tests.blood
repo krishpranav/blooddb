@@ -12,7 +12,7 @@ priv fn fill(mut w: PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } 
     w.add(Vec.filled<u8>(5000000, 9u8))?
 }
 
-priv fn write_some(move writer: PartsWriter) -> Parts needs { std.sys.Fs, Pages } fails { std.sys.IoError, Damaged } {
+priv fn write_some(move writer: PartsWriter) -> Parts needs { std.sys.Fs, Files } fails { std.sys.IoError, Damaged } {
     let w = writer
     match try fill(mut w) {
         .Ok(_) => w.finish(.Often)?,
@@ -32,21 +32,21 @@ priv fn check_some(p: Parts) {
 }
 
 test "parts come back the same from memory and from a file" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, Pages } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Pages, Mapped } {
         check_some(write_some(PartsWriter.in_memory(0))?)
         let folder = std.test.TempDir.new()?
         defer folder.close_quiet()
         let path = "${folder.path()}/parts"
         check_some(write_some(PartsWriter.to_file(path)?)?)
         // The file stays usable after it is deleted.
-        let again = Parts.new(Block.open(path, .Seldom)?)?
+        let again = Parts.new(Files.open(path, .Seldom)?)?
         std.sys.Fs.remove(path)?
         check_some(again)
     }
 }
 
 test "damaged files are refused" {
-    let whole = provide { std.sys.SystemFs, Pages } { write_some(PartsWriter.in_memory(0))? }
+    let whole = provide { std.sys.SystemFs, Pages, Mapped } { write_some(PartsWriter.in_memory(0))? }
     let bytes = whole.block.view_of().to_vec()
     assert (try Parts.new(Block.kept(bytes[0..bytes.len() - 1].to_vec()))) is .Err(_)
     assert (try Parts.new(Block.kept([]))) is .Err(_)

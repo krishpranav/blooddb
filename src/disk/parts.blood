@@ -75,6 +75,9 @@ pub fn Parts.indexes(p: Parts, kind: u32) -> Vec<u32> {
 pub fn Parts.has(p: Parts, key: Key) -> bool { p.table.any(|e: (u64, u64, u64)| e.0 == packed(key)) }
 pub fn Parts.len(p: Parts) -> u64 { p.block.len() }
 
+/// All bytes, as they are in a file.
+pub fn Parts.bytes(p: Parts) -> [u8] { p.block.view_of() }
+
 priv enum Sink { Memory, File { fd: std.os.Fd, path: str } }
 
 /// Writes parts one after another.
@@ -145,7 +148,7 @@ priv fn PartsWriter.pass_on(mut w: PartsWriter) needs { std.sys.Fs } fails { std
 }
 
 /// Writes the table, makes sure a file is really on the disk, and opens the parts for reading.
-pub fn PartsWriter.finish(move w: PartsWriter, r#use: Use) -> Parts needs { std.sys.Fs, Pages } fails { std.sys.IoError, Damaged } {
+pub fn PartsWriter.finish(move w: PartsWriter, r#use: Use) -> Parts needs { std.sys.Fs, Files } fails { std.sys.IoError, Damaged } {
     w.end_part()
     let from = w.written + w.waiting.len()
     let table = Vec.zeroed_u8(w.table.len() * ENTRY)
@@ -168,7 +171,7 @@ pub fn PartsWriter.finish(move w: PartsWriter, r#use: Use) -> Parts needs { std.
             let done = try write_last(fd, waiting)
             std.sys.Fs.close_quiet(move fd)
             if done is .Err(e) { fail e.clone() }
-            Parts.new(Block.open(path, r#use)?)?
+            Parts.new(Files.open(path, r#use)?)?
         }
     }
 }

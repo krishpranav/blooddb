@@ -2,7 +2,7 @@ namespace blooddb.filter
 
 /// Whether a point with this id and payload passes the filter. `fields` are paths and what kind of
 /// index they have.
-priv fn point_passes(id: str, payload: str, fields: [(str, str)], filter: str) -> bool needs { std.sys.Fs, blooddb.disk.Pages } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
+priv fn point_passes(id: str, payload: str, fields: [(str, str)], filter: str) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
     let specs: Vec<blooddb.field.FieldSpec> = []
     for i in 0..fields.len() {
         let schema = blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str(fields[i].1))?
@@ -17,12 +17,12 @@ priv fn point_passes(id: str, payload: str, fields: [(str, str)], filter: str) -
     Matcher.new(rule, table, schema).has(0)
 }
 
-priv fn passes(payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Pages } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
+priv fn passes(payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
     point_passes("0", payload, [], "{\"must\":[$condition]}")?
 }
 
 /// The same with an index.
-priv fn passes_with(kind: str, payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Pages } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
+priv fn passes_with(kind: str, payload: str, condition: str) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { blooddb.json.Bad, std.sys.IoError, blooddb.disk.Damaged } {
     point_passes("0", payload, [("a", kind.clone())], "{\"must\":[$condition]}")?
 }
 
@@ -33,7 +33,7 @@ priv const BERLIN: str = r#"{"key":"location","geo_bounding_box":{"top_left":{"l
 priv const MOSCOW: str = r#"{"key":"location","geo_bounding_box":{"top_left":{"lon":37.0366,"lat":56.1859},"bottom_right":{"lon":38.2532,"lat":55.317}}}"#
 
 test "Qdrant's filter cases" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for pair in [
             (r#"{"is_empty":{"key":"price"}}"#, false), (r#"{"is_empty":{"key":"something_new"}}"#, true),
             (r#"{"is_empty":{"key":"parts"}}"#, true), (r#"{"is_empty":{"key":"not_null"}}"#, false),
@@ -64,7 +64,7 @@ test "Qdrant's filter cases" {
 }
 
 test "a missing field has no values" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for payload in ["{}", r#"{"b":1}"#] {
             assert passes(payload, r#"{"key":"tags","values_count":{"lt":1}}"#)? && passes(payload, r#"{"key":"tags","values_count":{"gte":0}}"#)?
             assert passes(payload, r#"{"key":"tags","values_count":{"lte":0}}"#)? && !passes(payload, r#"{"key":"tags","values_count":{"gte":1}}"#)?
@@ -76,7 +76,7 @@ test "a missing field has no values" {
 }
 
 test "what counts as empty and as null" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for row in [
             ("[]", true, false), ("[null]", false, true), ("[true]", false, false), ("[true,null]", false, true), ("{}", false, false),
             ("\"x\"", false, false), ("1", false, false), ("true", false, false), ("null", true, true), ("[[]]", false, false),
@@ -97,7 +97,7 @@ test "what counts as empty and as null" {
 }
 
 test "values are compared by type" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let (five, half) = (r#"{"a":5}"#, r#"{"a":5.0}"#)
         let is_five = r#"{"key":"a","match":{"value":5}}"#
         assert passes(five, is_five)? && !passes(half, is_five)?
@@ -119,7 +119,7 @@ test "values are compared by type" {
 }
 
 test "an index only answers what it can" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         // The number index doesn't know texts, so the payload is asked.
         assert passes_with(r#""integer""#, r#"{"a":"x"}"#, r#"{"key":"a","match":{"value":"x"}}"#)?
         // It answers the range, and then the rest of the condition doesn't count.
@@ -137,7 +137,7 @@ test "an index only answers what it can" {
 }
 
 test "ranges" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for row in [
             (r#"{"gt":4.5,"lt":5.5}"#, true, true), (r#"{"gt":5}"#, false, true), (r#"{"gte":5,"lte":5}"#, true, false), (r#"{"gte":5.1}"#, false, true),
             (r#"{"gt":5,"gte":1}"#, false, true), (r#"{"lt":5}"#, false, false), (r#"{"lte":5.4}"#, true, false), (r#"{}"#, true, true),
@@ -160,7 +160,7 @@ test "ranges" {
 }
 
 test "words in texts" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let text = r#"{"a":["The quick brown fox","jumps \"over\""]}"#
         for row in [
             (r#"{"text":"QUICK the"}"#, true, true), (r#"{"text":"quick jumps"}"#, false, true), (r#"{"text":"quick cat"}"#, false, false), (r#"{"text":""}"#, false, false),
@@ -180,7 +180,7 @@ test "words in texts" {
 }
 
 test "conditions on the objects of a list" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let dogs = r#"{"diet":[{"food":"leaves","likes":false},{"food":"meat","likes":true,"n":[1,2]}],"other":{"in":[{"food":"meat"}]}}"#
         for row in [
             (r#"{"must":[{"key":"food","match":{"value":"meat"}},{"key":"likes","match":{"value":true}}]}"#, true),
@@ -203,7 +203,7 @@ test "conditions on the objects of a list" {
 }
 
 test "words in lists of objects are split like their index does" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let fields = [("items[].title", r#"{"type":"text","tokenizer":"prefix","min_token_len":2}"#)]
         for row in [("goodness only", true), ("cheap hardware", false), ("a good thing", true)] {
             let payload = "{\"items\":[{\"title\":\"${row.0}\"}]}"
@@ -216,7 +216,7 @@ test "words in lists of objects are split like their index does" {
 }
 
 test "indexes with an entry for each object of a list" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let fields = [("items[].n", r#"{"type":"integer","nested":"items"}"#), ("items[].w", r#"{"type":"keyword","nested":"items"}"#)]
         let payload = r#"{"items":[{"n":1.0,"w":"a"},{"n":[2,3]},{"w":"b"}]}"#
         for row in [
@@ -232,7 +232,7 @@ test "indexes with an entry for each object of a list" {
 }
 
 test "slices split all ids without overlap" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let ids: Vec<str> = []
         for i in 0u64..60 {
             ids.push("$i")

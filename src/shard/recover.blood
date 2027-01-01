@@ -1,0 +1,86 @@
+/// Opening a shard: what the manifest tells of, and then everything that's only in the log.
+namespace blooddb.shard
+
+/// Makes an empty shard in a new folder.
+pub fn Shard.create(folder: str, schema: blooddb.segment.Schema) -> Shard needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let _ = Home.create(folder, schema)?
+    Shard.open(folder)?
+}
+
+/// Opens the shard in a folder, with everything that it had when the program ended, no matter how.
+pub fn Shard.open(folder: str) -> Shard needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let h = Home { folder: folder.clone() }
+    let m = h.read_manifest()?
+    let files = h.files()?
+    let next = if files.len() > 0 { files[files.len() - 1].number + 1 } else { 1u64 }
+    let logs: Vec<u64> = [f.number for f in files if f.kind == "log" && f.number >= m.log]
+    let s = Shard.with(h.open_pieces(m)?, m.schema.schema(), m.clone(), .Some(h.clone()), next)
+    match try s.restore(h, logs) { .Ok(_) => s, .Err(e) => { s.close(); fail e } }
+}
+
+/// Repeats the changes that are only in logs, and saves the result. So damaged logs are of no
+/// interest any more when the next change comes.
+priv fn Shard.restore(s: Shard, h: Home, logs: [u64]) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let trail = std.sync.Mutex.with<Writer, blooddb.disk.Trail>(s.writer, |mut w: Writer| -> blooddb.disk.Trail { blooddb.disk.Trail.after(w.op) })
+    for n in logs { s.redo_all(h, n, mut trail)? }
+    std.sync.Mutex.with<Writer, Result<(), Trouble>>(s.writer, |mut w: Writer| -> Result<(), Trouble> {
+        if !trail.is_whole { w.is_changed = true }
+        try s.start_log(h, mut w)
+    })?
+    s.save()?
+    h.keep_only(s)?
+}
+
+/// Repeats the changes of one log.
+priv fn Shard.redo_all(s: Shard, h: Home, number: u64, mut trail: blooddb.disk.Trail) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let log = try { blooddb.disk.Files.open(h.path(number, "log"), .Often)? } catch { e => fail no_disk(e) }
+    let failed: Option<Trouble> = .None
+    trail.follow(log.view_of(), |e: blooddb.disk.LogEntry| -> () {
+        if failed is .None { if (try s.redo(e)) is .Err(t) { failed = .Some(t) } }
+    })
+    if failed is .Some(t) { fail t }
+}
+
+priv fn Shard.redo(s: Shard, e: blooddb.disk.LogEntry) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let told = read_head(e.head)?
+    if e.body.len() == 0 { s.repeat(e.number, told.gone, .None, told.schema); return }
+    let added = read_body(e.body)?.with_version(e.number)
+    let t = added.table(0)
+    let ids: Vec<blooddb.api.PointId> = [t.id(row) for row in 0..t.count().to_u32()]
+    s.repeat(e.number, ids, .Some(move added), told.schema)
+}
+
+/// Repeats a change: the points `gone` go, and those of `added` come.
+priv fn Shard.repeat(s: Shard, op: u64, gone: [blooddb.api.PointId], move added: Option<blooddb.segment.Segment>, schema: Option<blooddb.segment.Schema>) needs { std.sys.Fs, blooddb.disk.Files } {
+    let held: Option<blooddb.segment.Segment> = move added
+    std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
+        w.op = op
+        w.logged = op
+        let view = s.view_now()
+        let spots: Vec<Spot> = []
+        open(view, |o: Opened| -> () { for id in gone { if o.find(id) is .Some(spot) { spots.push(spot) } } })
+        s.show(mut w, view, spots, std.mem.replace<Option<blooddb.segment.Segment>>(mut held, .None), schema)
+        let_go(move view)
+        s.tidy(mut w)
+    })
+    s.sync.note(op)
+}
+
+priv fn read_body(body: [u8]) -> blooddb.segment.Segment fails { Trouble } {
+    try { blooddb.segment.Segment.new(blooddb.disk.Parts.new(blooddb.disk.Block.kept(body.to_vec()))?)? } catch { blooddb.disk.Damaged { why } => fail Trouble { why: "an entry of the log is damaged: $why" } }
+}
+
+/// Removes all files that don't count. Nobody else may be using the folder yet.
+priv fn Home.keep_only(h: Home, s: Shard) needs { std.sys.Fs } fails { Trouble } {
+    let m = std.sync.Mutex.with<Manifest, Manifest>(s.saved, |mut m: Manifest| -> Manifest { m.clone() })
+    let log = std.sync.Mutex.with<Writer, Option<str>>(s.writer, |mut w: Writer| -> Option<str> { if w.log is .Some(l) { .Some(l.path.clone()) } else { .None } })
+    let entries = try { std.sys.Fs.list(h.folder)? } catch { e => fail no_disk(e) }
+    let kept: Vec<str> = ["manifest.json"]
+    for n in m.pieces { kept.push("$n.rows") }
+    if m.gone is .Some(n) { kept.push("$n.gone") }
+    for e in entries {
+        let path = "${h.folder}/${e.name}"
+        let is_log = if log is .Some(l) { l == path } else { false }
+        if !is_log && !kept.contains(e.name) { let _ = try std.sys.Fs.remove(path) }
+    }
+}

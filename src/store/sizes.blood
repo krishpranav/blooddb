@@ -11,7 +11,7 @@ pub fn State.sizes(s: State) -> blooddb.segment.Sizes {
 }
 
 /// Forgets how much space payloads took that are gone by now, see [[blooddb.shard.Shard.sizes]].
-pub fn Store.settle(s: Store) {
+pub fn Store.settle(s: Store) needs { std.sys.Fs } {
     for name in s.names() {
         let _ = try s.with<()>(name, |c: Collection| -> () {
             c.with<()>(|now: State| -> () {

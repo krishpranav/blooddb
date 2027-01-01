@@ -31,7 +31,8 @@ pub enum Change {
 /// Points are changed in groups of this many. Whether one is missing shows after each group.
 pub const GROUP: u64 = 32
 
-/// What a change comes to: rows that are gone, and points that are new.
+/// What a change comes to: rows that are gone, and points that are new. If there are new points, each
+/// row that is gone has the same id as one of them.
 pub struct Effect { pub gone: Vec<Spot>, pub points: Vec<blooddb.segment.NewPoint>, pub missing: Option<blooddb.api.PointId> }
 
 /// The rows of points, each only once. Stops after the first group in which a point is missing.

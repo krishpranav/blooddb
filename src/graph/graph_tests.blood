@@ -22,7 +22,7 @@ priv fn InMemory.guide(b: InMemory) -> Guide {
 }
 priv fn InMemory.open(b: InMemory) -> Index { open(b.parts, 0, b.guide()) ?? Index { bottom: Layer { degree: 0, links: [], below: [] }, guide: b.guide(), upper: [], entry: 0 } }
 
-priv fn index_of(floats: [f32], dim: u64, metric: blooddb.math.Metric, has_sketches: bool, options: BuildOptions) -> InMemory needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Pages } fails { std.sys.IoError, blooddb.disk.Damaged } {
+priv fn index_of(floats: [f32], dim: u64, metric: blooddb.math.Metric, has_sketches: bool, options: BuildOptions) -> InMemory needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
     let bytes: Vec<u8> = []
     blooddb.math.encode(floats, .F32, mut bytes)
     let rows = blooddb.math.Rows { bytes, dim, number: .F32 }
@@ -152,7 +152,7 @@ test "identical vectors that can't be separated still end up in small groups" {
 
 test "links are valid, never repeat and never point back at their own node" (seed: u64) {
     let rows = embeddings(seed, 5000, 24)
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let b = index_of(rows, 24, .Dot, true, BuildOptions { degree: 8 })?
         let x = b.open()
         assert x.bottom.len() == 5000
@@ -163,7 +163,7 @@ test "links are valid, never repeat and never point back at their own node" (see
 }
 
 test "searches find nearly all of the true neighbours, at every size and by every metric" (seed: u64) {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for count in [300u64, 1500, 6000] {
             let rows = embeddings(seed, count + 40, 32)
             for (metric, has_sketches) in [(blooddb.math.Metric.Dot, true), (blooddb.math.Metric.Euclid, true), (blooddb.math.Metric.Manhattan, false), (blooddb.math.Metric.Dot, false)] {
@@ -175,7 +175,7 @@ test "searches find nearly all of the true neighbours, at every size and by ever
 }
 
 test "walks can stop early by distance" (seed: u64) {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let rows = embeddings(seed, 6040, 32)
         for (metric, has_sketches) in [(blooddb.math.Metric.Dot, true), (blooddb.math.Metric.Euclid, true), (blooddb.math.Metric.Euclid, false)] {
             let b = index_of(rows[0..6000 * 32], 32, metric, has_sketches, BuildOptions {})?
@@ -188,7 +188,7 @@ priv struct Every { nth: u32 }
 impl Accept for Every { fn accepts(a: Every, id: u32) -> bool { id % a.nth == 0 } }
 
 test "a walk can be limited to some of the nodes" (seed: u64) {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let dim = 32u64
         let floats = embeddings(seed, 6020, dim)
         let b = index_of(floats[0..6000 * dim], dim, .Dot, false, BuildOptions {})?
@@ -216,7 +216,7 @@ test "a walk can be limited to some of the nodes" (seed: u64) {
 
 test "the graph is the same however many processors build it" {
     let rows = embeddings(5, 4000, 16)
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let many = index_of(rows, 16, .Dot, true, BuildOptions {})?
         provide { std.tasks.Tasks.Deterministic } {
             let one = index_of(rows, 16, .Dot, true, BuildOptions {})?
@@ -227,7 +227,7 @@ test "the graph is the same however many processors build it" {
 }
 
 test "tiny graphs work" {
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for count in 1u64..6 {
             let rows = embeddings(9, count, 8)
             let b = index_of(rows, 8, .Dot, true, BuildOptions {})?
@@ -243,7 +243,7 @@ test "copies of one vector don't cut the graph apart" {
     let rows: Vec<f32> = []
     for _ in 0u64..300 { rows.push(1.0f32); rows.push(0.0f32) }
     for _ in 0u64..5 { rows.push(0.0f32); rows.push(1.0f32) }
-    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let b = index_of(rows, 2, .Dot, true, BuildOptions { degree: 8 })?
         let walker = Walker.new()
         for id in answer(b, mut walker, [0.0f32, 1.0f32], 5, Effort { walk: 20, check: 20 }) { assert id >= 300 }

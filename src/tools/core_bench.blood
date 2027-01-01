@@ -104,7 +104,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
         let guide = blooddb.graph.Guide.Sketched(blooddb.sketch.Sketches { frame, records })
         let w = blooddb.disk.PartsWriter.in_memory(0)
         let done = try g.write(mut w, 0, guide)
-        let parts = provide { blooddb.disk.Pages } { w.finish(.Often)? }
+        let parts = provide { blooddb.disk.Pages, blooddb.disk.Mapped } { w.finish(.Often)? }
         done?
         let .Some(x) = blooddb.graph.open(parts, 0, guide) else { return }
         describe(x.bottom, if x.upper.len() == 0 { x.entry } else { g.ids_of(0)[x.entry.to_u64()] })?

@@ -14,7 +14,7 @@ priv fn mode_of(m: Option<blooddb.api.UpdateMode>) -> blooddb.shard.Mode {
 }
 
 /// Puts points in, in the place of those that have the same ids.
-priv fn State.upsert(s: State, r: blooddb.api.PointInsertOperations) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.upsert(s: State, r: blooddb.api.PointInsertOperations) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     check_sizes(r, s.schema)?
     let Converted { points, wrong } = converted_points(r, s.schema)
     match r {
@@ -37,25 +37,25 @@ priv fn listed_or(points: Option<Vec<blooddb.api.PointId>>, filter: Option<blood
     if filter is .Some(f) { .Matching(f.clone()) } else { .Ids([]) }
 }
 
-priv fn State.delete(s: State, p: blooddb.api.PointsSelector) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.delete(s: State, p: blooddb.api.PointsSelector) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let (which, key) = chosen(p)
     s.apply(.Delete(which), key, [])?
 }
 
-priv fn State.clear_payload(s: State, p: blooddb.api.PointsSelector) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.clear_payload(s: State, p: blooddb.api.PointsSelector) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let (which, key) = chosen(p)
     s.apply(.ClearPayload(which), key, [])?
 }
 
-priv fn State.set_payload(s: State, r: blooddb.api.SetPayload) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.set_payload(s: State, r: blooddb.api.SetPayload) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     s.apply(.SetPayload { of: listed_or(r.points, r.filter), with: r.payload.text.clone(), at: r.key.clone() }, r.shard_key, [])?
 }
 
-priv fn State.overwrite_payload(s: State, r: blooddb.api.SetPayload) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.overwrite_payload(s: State, r: blooddb.api.SetPayload) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     s.apply(.ReplacePayload { of: listed_or(r.points, r.filter), with: stored_payload(.Some(r.payload.clone())) }, r.shard_key, [])?
 }
 
-priv fn State.delete_payload(s: State, r: blooddb.api.DeletePayload) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.delete_payload(s: State, r: blooddb.api.DeletePayload) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     s.apply(.DropKeys { of: listed_or(r.points, r.filter), keys: r.keys.clone() }, r.shard_key, [])?
 }
 
@@ -76,14 +76,14 @@ priv fn State.or_missing(s: State, wrong: Vec<Wrong>) -> Vec<Wrong> {
 }
 
 /// Gives points new vectors. Vectors with other names stay.
-priv fn State.update_vectors(s: State, r: blooddb.api.UpdateVectors) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.update_vectors(s: State, r: blooddb.api.UpdateVectors) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let Converted { points, wrong } = converted_vectors(r.points, s.schema)
     s.apply(.PutVectors { points, only: r.update_filter.clone() }, r.shard_key, s.or_missing(wrong))?
 }
 
 /// Takes away vectors: first those of the points that match the filter, then those of the listed
 /// points. That makes two changes if a request has both.
-priv fn State.delete_vectors(s: State, r: blooddb.api.DeleteVectors) -> Vec<Outcome> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.delete_vectors(s: State, r: blooddb.api.DeleteVectors) -> Vec<Outcome> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let out: Vec<Outcome> = []
     if r.filter is .Some(f) { out.push(s.drop_vectors(.Matching(f.clone()), r.vector, r.shard_key)?) }
     if out.len() == 1 && out[0].failure is .Some(_) { return out }
@@ -92,7 +92,7 @@ priv fn State.delete_vectors(s: State, r: blooddb.api.DeleteVectors) -> Vec<Outc
     out
 }
 
-priv fn State.drop_vectors(s: State, move of: blooddb.shard.Which, names: [str], key: Option<blooddb.api.ShardKeySelector>) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.drop_vectors(s: State, move of: blooddb.shard.Which, names: [str], key: Option<blooddb.api.ShardKeySelector>) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let numbers: Vec<u32> = []
     for name in names {
         let at = s.schema.vector(name) ?? { return s.refuse_name(of, name, key)? }
@@ -102,7 +102,7 @@ priv fn State.drop_vectors(s: State, move of: blooddb.shard.Which, names: [str],
 }
 
 /// A name for vectors doesn't exist. That only counts for shards that have some of the points.
-priv fn State.refuse_name(s: State, of: blooddb.shard.Which, name: str, key: Option<blooddb.api.ShardKeySelector>) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.refuse_name(s: State, of: blooddb.shard.Which, name: str, key: Option<blooddb.api.ShardKeySelector>) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     match of {
         .Ids(ids) => {
             let wrong: Vec<Wrong> = [Wrong { id, failure: no_vector(name) } for id in ids]
@@ -120,7 +120,7 @@ priv fn State.refuse_name(s: State, of: blooddb.shard.Which, name: str, key: Opt
 }
 
 /// Carries out one change after the other, until one fails. `full`: see [[State.update]].
-pub fn State.update_all(s: State, r: blooddb.api.UpdateOperations, full: Option<Failure>, is_waiting: bool) -> Vec<blooddb.api.UpdateResult> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+pub fn State.update_all(s: State, r: blooddb.api.UpdateOperations, full: Option<Failure>, is_waiting: bool) -> Vec<blooddb.api.UpdateResult> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let out: Vec<blooddb.api.UpdateResult> = Vec.with_capacity<blooddb.api.UpdateResult>(r.operations.len())
     for one in r.operations { out.push(s.update(one, full)?.result(is_waiting)?) }
     out
@@ -139,7 +139,7 @@ priv fn check_change_itself(r: blooddb.api.UpdateOperation) fails { Failure } {
 
 /// Changes points. `full`: why nothing more can be stored, if that's so. Only deleting points is
 /// possible then, as all else can make a shard grow.
-pub fn State.update(s: State, r: blooddb.api.UpdateOperation, full: Option<Failure>) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+pub fn State.update(s: State, r: blooddb.api.UpdateOperation, full: Option<Failure>) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     check_change_itself(r)?
     if full is .Some(f) && !(r is .Delete(_)) { fail f.clone() }
     match r {

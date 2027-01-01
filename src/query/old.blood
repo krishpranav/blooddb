@@ -119,7 +119,7 @@ priv fn Recommend.question(q: Recommend, name: str, r: Refs) -> Question fails {
 }
 
 /// The same requests as questions.
-pub fn recommend_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Recommend], is_for_groups: bool) -> Vec<Question> needs { std.sys.Clock } fails { blooddb.store.Failure } {
+pub fn recommend_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Recommend], is_for_groups: bool) -> Vec<Question> needs { std.sys.Fs, std.sys.Clock } fails { blooddb.store.Failure } {
     for q in all { check_origin(store, q.examples.from)? }
     if !is_for_groups { for q in all { q.check()? } }
     let refs = Refs.none()
@@ -166,7 +166,7 @@ priv fn Discover.question(q: Discover, name: str, r: Refs) -> Question fails { b
 }
 
 /// The same requests as questions.
-pub fn discover_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Discover]) -> Vec<Question> needs { std.sys.Clock } fails { blooddb.store.Failure } {
+pub fn discover_questions(store: blooddb.store.Store, s: blooddb.store.State, name: str, all: [Discover]) -> Vec<Question> needs { std.sys.Fs, std.sys.Clock } fails { blooddb.store.Failure } {
     for q in all { if q.target is .None && q.pairs.len() == 0 { fail blooddb.store.bad_request("target and/or context_pairs must be specified") } }
     let refs = Refs.none()
     for q in all { refs.add(q.examples.from, q.examples.lookup_name(), q.ids()) }
