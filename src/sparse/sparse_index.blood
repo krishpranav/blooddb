@@ -1,0 +1,147 @@
+namespace blooddb.sparse
+
+/// So many vectors are a block. With more, the index is smaller and quicker to go through, but tells less.
+/// For 100,000 texts as SPLADE vectors, it takes 57 MB. To find the best 10, about 125 of them are
+/// compared, and with blocks of 8 it would be 430.
+const BLOCK: u64 = 4
+/// So many blocks are a group. What the index knows about them is added up in one step.
+const GROUP: u64 = 16
+
+/// The index of the vectors of one name in a segment.
+pub struct SparseIndex {
+    /// Which vectors, see [[blooddb.segment.VectorSpec.number]].
+    pub of: u32,
+    /// The number of the file.
+    pub file: u64,
+    /// How many vectors there are, and how many of them have any dimension.
+    pub count: u64,
+    pub filled: u64,
+    /// How many different dimensions they have.
+    pub dims: u64,
+    /// Whether any value is less than 0.
+    priv has_negative: bool,
+    /// Whether some value is so large that it became infinite. Then there are no bounds, and the index is of
+    /// no use.
+    pub is_empty: bool,
+    parts: blooddb.disk.Parts,
+    places: Places,
+}
+
+@derive(Copy)
+struct Places { dims: blooddb.disk.Place, holders: blooddb.disk.Place, lists: blooddb.disk.Place, bounds: blooddb.disk.Place }
+
+/// Whose index it is, the counts of vectors, of those with any dimension and of dimensions, whether any
+/// value is less than 0, whether any is infinite, and the size of a block.
+priv const HEAD: u32 = 30
+priv const HEAD_NUMBERS: u64 = 7
+/// The dimensions in order, and how many vectors have each.
+priv const DIMS: u32 = 31
+priv const HOLDERS: u32 = 32
+/// A record for each list of bounds, see [[List]]. There's one list for each dimension, and if any value is
+/// less than 0, a second one for each after all of these, which has the sizes of the negative values.
+priv const LISTS: u32 = 33
+priv const LIST_BYTES: u64 = 24
+/// The lists. A list of blocks has the numbers of those with the dimension and then their bounds, a byte
+/// each. A list of groups has the numbers of the groups and then 16 bytes for each, one per block. If it
+/// has all groups, their numbers are left out. A bound is the largest value of a block in steps of 1/255 of
+/// the largest one of all, rounded up.
+priv const BOUNDS: u32 = 34
+
+@derive(Copy, Eq, Show)
+enum Shape { Blocks, Groups, All }
+
+/// What an index knows about one dimension.
+@derive(Copy)
+struct List {
+    from: u64,
+    /// How many blocks or groups are in it.
+    count: u64,
+    shape: Shape,
+    /// The largest value.
+    most: f32,
+}
+
+priv const SHAPES: [Shape; 3] = [Shape.Blocks, Shape.Groups, Shape.All]
+
+/// How many bytes a list takes.
+fn List.bytes(l: List) -> u64 { l.count * match l.shape { .Blocks => 5u64, .Groups => 4 + GROUP, .All => GROUP } }
+
+priv fn places_of(parts: blooddb.disk.Parts) -> Places {
+    Places {
+        dims: parts.place(blooddb.disk.Key { kind: DIMS }),
+        holders: parts.place(blooddb.disk.Key { kind: HOLDERS }),
+        lists: parts.place(blooddb.disk.Key { kind: LISTS }),
+        bounds: parts.place(blooddb.disk.Key { kind: BOUNDS }),
+    }
+}
+
+/// The index in the file with the number `file`. It has to be that of the vectors with the number `of`.
+pub fn SparseIndex.new(move parts: blooddb.disk.Parts, of: u32, file: u64) -> SparseIndex fails { blooddb.disk.Damaged } {
+    let head = parts.get(blooddb.disk.Key { kind: HEAD })
+    if head.len() != HEAD_NUMBERS * 8 { fail blooddb.disk.Damaged { why: "the index of sparse vectors has no head" } }
+    let n: Vec<u64> = [std.bytes.load_u64_le(head, i * 8) for i in 0..HEAD_NUMBERS]
+    if n[0] != of.to_u64() { fail blooddb.disk.Damaged { why: "it's the index of other vectors" } }
+    if n[6] != BLOCK { fail blooddb.disk.Damaged { why: "the index of sparse vectors has blocks of another size" } }
+    let places = places_of(parts)
+    let x = SparseIndex { of, file, count: n[1], filled: n[2], dims: n[3], has_negative: n[4] != 0, is_empty: n[5] != 0, parts, places }
+    if !x.fits_together() { fail blooddb.disk.Damaged { why: "the parts of the index of sparse vectors don't fit together" } }
+    x
+}
+
+/// How many lists there are.
+priv fn SparseIndex.lists(x: SparseIndex) -> u64 { if x.has_negative { 2 * x.dims } else { x.dims } }
+
+priv fn SparseIndex.fits_together(x: SparseIndex) -> bool {
+    let (p, all) = (x.places, x.parts.at(x.places.bounds).len())
+    if x.parts.at(p.dims).len() != x.dims * 4 || x.parts.at(p.holders).len() != x.dims * 4 || x.parts.at(p.lists).len() != x.lists() * LIST_BYTES { return false }
+    let end = 0u64
+    for i in 0..x.lists() {
+        let l = x.list(i) ?? { return false }
+        if l.from != end || l.count > all || (l.shape == .All && l.count != x.groups()) { return false }
+        end = end + l.bytes()
+        if end > all { return false }
+    }
+    end == all
+}
+
+/// How many groups of blocks there are.
+fn SparseIndex.groups(x: SparseIndex) -> u64 { blooddb.math.steps(x.count, BLOCK * GROUP) }
+
+/// The list number `i`, nothing if it's damaged.
+@inline
+fn SparseIndex.list(x: SparseIndex, i: u64) -> Option<List> {
+    let (lists, at) = (x.parts.at(x.places.lists), i * LIST_BYTES)
+    let shape = std.bytes.load_u32_le(lists, at + 16).to_u64()
+    if shape >= SHAPES.len() { return .None }
+    .Some(List { from: std.bytes.load_u64_le(lists, at), count: std.bytes.load_u64_le(lists, at + 8), shape: SHAPES[shape], most: std.f32.from_bits(std.bytes.load_u32_le(lists, at + 20)) })
+}
+
+/// The place of the first dimension from number `from` on that isn't less than `dim`.
+fn SparseIndex.first_from(x: SparseIndex, from: u64, dim: u32) -> u64 {
+    let dims = x.parts.at(x.places.dims)
+    let (low, high) = (from, x.dims)
+    while low < high {
+        let middle = (low + high) / 2
+        if std.bytes.load_u32_le(dims, middle * 4) < dim { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// Where each dimension of a query is among those of the index, [[NOT_THERE]] for those that no vector has.
+fn SparseIndex.find_dims(x: SparseIndex, dims: [u8]) -> Vec<u64> {
+    let (out, at) = (Vec.with_capacity<u64>(dims.len() / 4), 0u64)
+    for k in 0..dims.len() / 4 {
+        let dim = std.bytes.load_u32_le(dims, k * 4)
+        at = x.first_from(at, dim)
+        out.push(if at < x.dims && std.bytes.load_u32_le(x.parts.at(x.places.dims), at * 4) == dim { at } else { NOT_THERE })
+    }
+    out
+}
+
+const NOT_THERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// How many vectors have each dimension of a query.
+pub fn SparseIndex.holders(x: SparseIndex, dims: [u8]) -> Vec<u64> {
+    let holders = x.parts.at(x.places.holders)
+    [if at == NOT_THERE { 0u64 } else { std.bytes.load_u32_le(holders, at * 4).to_u64() } for at in x.find_dims(dims)]
+}

@@ -1,0 +1,205 @@
+namespace blooddb.sparse
+
+priv const SPEC: blooddb.segment.VectorSpec = blooddb.segment.VectorSpec { name: "text", number: 7, form: .Sparse { number: .F32 } }
+
+/// What random vectors are like.
+@derive(Copy)
+priv struct Like { count: u64, dims: u64, most: u64, is_wide: bool, has_negative: bool, is_rough: bool = false }
+
+/// Some dimensions are in many vectors, and most in few, as with words.
+priv fn random_vector(mut random: std.rand.Rng, like: Like) -> blooddb.segment.NewVector {
+    let dims: Vec<u32> = []
+    for _ in 0..random.below(like.most + 1) {
+        let x = random.unit()
+        let dim = (x * x * x * like.dims.to_f64()).to_u32()
+        dims.push(if like.is_wide { dim.wrapping_mul(2_654_435_761) } else { dim })
+    }
+    dims.sort()
+    dims.dedup()
+    let (out, values): (Vec<u8>, Vec<u8>) = ([], [])
+    for d in dims {
+        let value = random.unit_f32() * random.unit_f32() * 3.0
+        // Equal scores are only common if there are few different values.
+        if like.is_rough { value = (value * 2.0).ceil() / 2.0 }
+        if like.has_negative && random.below(4) == 0 { value = -value }
+        if random.below(40) == 0 { value = 0.0 }
+        out.push_u32_le(d)
+        values.push_u32_le(value.to_bits())
+    }
+    blooddb.segment.NewVector { number: 7, values, dims: out }
+}
+
+/// Points with such vectors. One in ten has none.
+priv fn segment_of(vectors: [blooddb.segment.NewVector]) -> blooddb.segment.Segment needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let points: Vec<blooddb.segment.NewPoint> = []
+    for i in 0..vectors.len() {
+        points.push(blooddb.segment.NewPoint { id: blooddb.api.PointId.number(i), payload: [], vectors: if i % 10 == 3 { [] } else { [vectors[i].clone()] } })
+    }
+    blooddb.segment.Segment.in_memory<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(points, 1), [SPEC])?
+}
+
+priv fn index_of(v: blooddb.segment.Vectors, count: u64, room: u64) -> SparseIndex needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.in_memory(1000)
+    match try write_in_parts(v, count, room, mut w) {
+        .Ok(_) => SparseIndex.new(w.finish(.Often)?, 7, 1)?,
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
+/// The best vectors, found by comparing all of them.
+priv fn best_of_all(v: blooddb.segment.Vectors, count: u64, q: blooddb.segment.NewVector, limit: u64, accepts: |u32| -> bool) -> Vec<Found> {
+    let all: Vec<Found> = []
+    for slot in 0..count.to_u32() {
+        let score = product(v.dims_of(slot), v.values(slot), q.dims, q.values) ?? { continue }
+        if accepts(slot) && score != 0.0 { all.push(Found { slot, score }) }
+    }
+    sorted(all, limit)
+}
+
+priv fn sorted(move all: Vec<Found>, limit: u64) -> Vec<Found> {
+    all.sort_by(|a: Found, b: Found| -> std.Ordering { blooddb.math.rank_of(b.score).cmp(blooddb.math.rank_of(a.score)).then(a.slot.cmp(b.slot)) })
+    [all[i] for i in 0..std.num.min<u64>(limit, all.len())]
+}
+
+@timeout(ms: 120000)
+test "the index finds the best vectors, like a comparison of all" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied } {
+        let random = std.rand.seeded(seed)
+        let like = Like { count: [1u64, 7, 300, 5000, 9000][random.below(5)], dims: [5u64, 400, 20_000][random.below(3)], most: 1 + random.below(60), is_wide: seed % 2 == 1, has_negative: seed % 4 == 2, is_rough: seed % 3 == 1 }
+        let vectors = [random_vector(mut random, like) for _ in 0..like.count]
+        let s = segment_of(vectors)?
+        let v = s.table(0).vectors(SPEC) ?? { assert false; return }
+        let count = v.count(s.table(0))
+        let x = index_of(v, count, [100u64, 4000, ROOM][seed % 3])?
+        assert x.count == count
+        let (answered, asked) = (0u64, 0u64)
+        for _ in 0u64..60 {
+            let q = random_vector(mut random, Like { most: 1 + random.below(40), has_negative: random.below(6) == 0, ..like })
+            let (limit, one_in) = (1 + random.below(30), 1 + random.below(3).to_u32())
+            let accepts = one_in
+            asked = asked + 1
+            let top = Leaders.new(limit, .None)
+            let found = x.find(v, Probe.new(q.dims, q.values), mut top, asked % 2 == 0, |slot: u32| -> bool { slot % accepts == 0 }) ?? { continue }
+            answered = answered + 1
+            assert sorted(found, limit) == best_of_all(v, count, q, limit, |slot: u32| -> bool { slot % accepts == 0 })
+        }
+        // Without anything that makes a score smaller, there's always an answer.
+        assert answered == asked || (like.has_negative || answered > asked / 2)
+    }
+}
+
+test "a probe's score is exactly the product" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    for most in [1u64, 20, 200, 2000] {
+        let like = Like { count: 1, dims: most * 4, most, is_wide: seed % 2 == 0, has_negative: true }
+        let (q, x) = (random_vector(mut random, like), random_vector(mut random, like))
+        let p = Probe.new(q.dims, q.values)
+        let room = p.room()
+        assert p.score(x.dims, x.values, mut room) == (product(x.dims, x.values, q.dims, q.values) ?? 0.0)
+    }
+}
+
+priv fn vector_of(pairs: [(u32, f32)]) -> blooddb.segment.NewVector {
+    let (dims, values): (Vec<u8>, Vec<u8>) = ([], [])
+    for (d, x) in pairs { dims.push_u32_le(d); values.push_u32_le(x.to_bits()) }
+    blooddb.segment.NewVector { number: 7, values, dims }
+}
+
+/// What the index finds for a query, nothing if it can't tell.
+priv fn found_for(x: SparseIndex, v: blooddb.segment.Vectors, pairs: [(u32, f32)], limit: u64, threshold: Option<f32>) -> Option<Vec<Found>> {
+    let (q, top) = (vector_of(pairs), Leaders.new(limit, threshold))
+    let found = x.find(v, Probe.new(q.dims, q.values), mut top, false, |_: u32| -> bool { true })?
+    .Some(sorted(found, limit))
+}
+
+test "very large and very small numbers are left to a comparison of all vectors" {
+    provide { std.sys.SystemFs, blooddb.disk.Copied } {
+        let s = segment_of([vector_of([(1, 2.0), (4_294_967_295, 1.0)]), vector_of([(1, 0.0), (7, 300_000_000_000_000_000_000_000_000_000_000_000_000.0)]), vector_of([(9, 0.000000000000000000000000000000000001)])])?
+        let v = s.table(0).vectors(SPEC) ?? { assert false; return }
+        let x = index_of(v, 3, ROOM)?
+        assert x.filled == 3 && x.dims == 4 && found_for(x, v, [(1, 2.0)], 5, .None) == .Some([Found { slot: 0, score: 4.0 }].to_vec())
+        assert found_for(x, v, [(4_294_967_295, 0.5)], 5, .None) == .Some([Found { slot: 0, score: 0.5 }].to_vec())
+        assert found_for(x, v, [(7, 3.0)], 5, .None) is .None && found_for(x, v, [(9, 1.0)], 5, .None) is .None
+        assert found_for(x, v, [(1, std.f32.INFINITY)], 5, .None) is .None && found_for(x, v, [(2, 1.0)], 5, .None) == .Some([])
+        // A weight or a value of 0 makes no score.
+        assert found_for(x, v, [(1, 0.0)], 5, .None) == .Some([])
+        let none = index_of(v, 1, ROOM)?
+        assert none.dims == 2 && none.count == 1
+        let infinite = segment_of([vector_of([(1, std.f32.INFINITY)]), vector_of([(1, 1.0)])])?
+        let all = infinite.table(0).vectors(SPEC) ?? { assert false; return }
+        let empty = index_of(all, 2, ROOM)?
+        assert empty.is_empty && found_for(empty, all, [(1, 1.0)], 5, .None) is .None
+    }
+}
+
+test "only scores above 0 and above the threshold are found, unless the index can't tell" {
+    provide { std.sys.SystemFs, blooddb.disk.Copied } {
+        let s = segment_of([vector_of([(1, 2.0), (2, -1.0)]), vector_of([(1, 1.0)]), vector_of([(2, 3.0)])])?
+        let v = s.table(0).vectors(SPEC) ?? { assert false; return }
+        let x = index_of(v, 3, ROOM)?
+        assert found_for(x, v, [(1, 1.0)], 2, .None) == .Some([Found { slot: 0, score: 2.0 }, Found { slot: 1, score: 1.0 }].to_vec())
+        // There are only two, so one with a score of less than 0 could be the third.
+        assert found_for(x, v, [(1, 1.0)], 3, .None) is .None && found_for(x, v, [(2, -1.0)], 2, .None) is .None
+        assert found_for(x, v, [(2, -1.0)], 1, .None) == .Some([Found { slot: 0, score: 1.0 }].to_vec())
+        assert found_for(x, v, [(1, 1.0)], 3, .Some(1.5)) == .Some([Found { slot: 0, score: 2.0 }].to_vec())
+    }
+}
+
+test "the index of other vectors, or a damaged one, is refused" {
+    provide { std.sys.SystemFs, blooddb.disk.Copied } {
+        let random = std.rand.seeded(5)
+        let vectors = [random_vector(mut random, Like { count: 500, dims: 300, most: 20, is_wide: false, has_negative: false }) for _ in 0u64..500]
+        let s = segment_of(vectors)?
+        let v = s.table(0).vectors(SPEC) ?? { assert false; return }
+        let w = blooddb.disk.PartsWriter.in_memory(1000)
+        if (try write(v, v.count(s.table(0)), mut w)) is .Err(e) { w.abandon(); fail e.clone() }
+        let good = w.finish(.Often)?.bytes().to_vec()
+        for (of, at, to) in [(7u32, 0u64, good[0]), (8, 0, good[0]), (7, 8, 1), (7, 24, 9), (7, 48, 8)] {
+            let bytes = good.clone()
+            bytes[at] = to
+            let parts = blooddb.disk.Parts.new(blooddb.disk.Block.kept(bytes))?
+            assert ((try SparseIndex.new(parts, of, 1)) is .Ok(_)) == (of == 7 && at == 0)
+        }
+    }
+}
+
+/// How many vectors that `t` shows have any dimension, and each of these.
+priv fn count_by_hand(t: blooddb.segment.Table, v: blooddb.segment.Vectors, count: u64, dims: [u32]) -> Holders {
+    let (filled, each) = (0u64, std.Vec.filled<u64>(dims.len(), 0))
+    for row in 0..count.to_u32() {
+        let slot = v.slot(row)
+        if slot == blooddb.segment.NOWHERE || !t.is_visible(row) { continue }
+        let there = v.dims_of(slot)
+        if there.len() > 0 { filled = filled + 1 }
+        for i in 0..there.len() / 4 {
+            for k in 0..dims.len() { if dims[k] == std.bytes.load_u32_le(there, i * 4) { each[k] = each[k] + 1 } }
+        }
+    }
+    Holders { filled, each }
+}
+
+test "the vectors that are gone are subtracted, also for those who still see them" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let random = std.rand.seeded(seed)
+        // From 1,000 rows that are gone at once, another way is taken to find their dimensions.
+        let like = Like { count: 3000, dims: 60, most: 12, is_wide: false, has_negative: false }
+        let s = segment_of([random_vector(mut random, like) for _ in 0..like.count])?
+        let .Some(v) = s.table(0).vectors(SPEC) else { assert false; return }
+        let x = index_of(v, v.count(s.table(0)), 1u64 << 20)?
+        let asked: Vec<u32> = [0, 3, 17, 59, 4_000_000_000]
+        let bytes: Vec<u8> = []
+        for d in asked { bytes.push_u32_le(d) }
+        let known = Gone.new()
+        for op in 1u64..8 {
+            for _ in 0..(if op == 4 { 2500u64 } else { random.below(30) }) { let _ = s.mark_gone(random.below(like.count).to_u32(), op) }
+            // A view of the change before doesn't see the last marks yet.
+            let before = s.table(op - 1)
+            assert x.holders_in(before, v, bytes, mut known) == .Some(count_by_hand(before, v, like.count, asked))
+            if random.below(2) == 0 { continue }
+            let now = s.table(op)
+            assert x.holders_in(now, v, bytes, mut known) == .Some(count_by_hand(now, v, like.count, asked))
+            // Nobody can subtract less again.
+            if before.gone_rows().len() < now.gone_rows().len() { assert x.holders_in(before, v, bytes, mut known) == .None }
+        }
+    }
+}

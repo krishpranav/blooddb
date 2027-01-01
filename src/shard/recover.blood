@@ -89,6 +89,7 @@ priv fn Home.keep_only(h: Home, s: Shard) needs { std.sys.Fs } fails { Trouble }
         kept.push("${p.number}.rows")
         for g in p.graphs { kept.push("${g.file}.graph") }
         for f in p.fields { kept.push("${f.file}.field") }
+        for g in p.sparse { kept.push("${g.file}.sparse") }
     }
     if m.gone is .Some(n) { kept.push("$n.gone") }
     for e in entries {

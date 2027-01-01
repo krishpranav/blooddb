@@ -49,9 +49,14 @@ priv fn count_dims(dims: [u8], weights: [Weight], mut counts: Vec<u64>) {
 priv fn OneShard.weigh(s: OneShard, mut weights: Vec<Weight>, spec: blooddb.segment.VectorSpec, corpus: Option<blooddb.api.Filter>) {
     let counts = std.Vec.filled<u64>(weights.len(), 0)
     let total = 0u64
-    let scope = passing(corpus, s.o.schema)
+    let (scope, dims) = (passing(corpus, s.o.schema), sparse_of(weights, spec.number).dims)
     for i in s.from..s.to {
         let v = s.o.parts[i].table.vectors(spec) ?? { continue }
+        if corpus is .None && s.o.parts[i].piece.holders(s.o.parts[i].table, v, dims) is .Some(known) {
+            total = total + known.filled
+            for k in 0..weights.len() { counts[k] = counts[k] + known.each[k] }
+            continue
+        }
         for row in scope.rows(s.o, i) {
             let slot = v.slot(row)
             if slot == blooddb.segment.NOWHERE { continue }

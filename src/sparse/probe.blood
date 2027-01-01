@@ -1,0 +1,110 @@
+/// Searching sparse vectors: those that are zero in most of their many dimensions, so that only the
+/// others are kept.
+///
+/// Every vector that has a dimension in common with the query has a score, but few are good. So the
+/// vectors are taken in blocks of a few, and an index knows the largest value that each block has in a
+/// dimension. That tells how good the vectors of a block can be at most. The most promising blocks are
+/// looked at first, and as soon as enough good vectors are known, no other block has to be.
+namespace blooddb.sparse
+
+/// A query in a form in which its weight for a dimension is found at once.
+pub struct Probe {
+    /// Its dimensions in order and the weights, 4 bytes each.
+    pub dims: [u8],
+    pub weights: [u8],
+    /// For each place a dimension in the upper half, and its weight in the lower one. None are there if
+    /// the query has too many dimensions for that.
+    priv table: Vec<u64>,
+    priv factor: u32,
+    priv shift: u32,
+}
+
+/// Queries with more dimensions are compared one dimension after the other.
+priv const MOST_IN_TABLE: u64 = 256
+/// So many ways to give each dimension a place of its own are tried.
+priv const TRIES: u32 = 200
+/// 2^32 divided by the golden ratio, odd. Multiples of it are spread evenly.
+priv const GOLDEN: u32 = 0x9E37_79B1
+
+@inline
+@overflow(wrap)
+priv fn place_of(dim: u32, factor: u32, shift: u32) -> u64 { ((dim * factor) >> shift).to_u64() }
+
+pub fn Probe.new(dims: [u8], weights: [u8]) -> Probe requires dims.len() == weights.len() {
+    let n = dims.len() / 4
+    let none = Probe { dims, weights, table: [], factor: 0, shift: 0 }
+    if n == 0 || n > MOST_IN_TABLE { return none }
+    // With so many places, about one of seven ways works, or more.
+    let bits = 4u32
+    while n * n > 4u64 << bits { bits = bits + 1 }
+    let shift = 32 - bits
+    let taken = std.Vec.filled<u32>(1u64 << bits, 0)
+    for i in 1..TRIES + 1 {
+        let factor = factor_of(i)
+        let is_free = true
+        for k in 0..n {
+            let at = place_of(std.bytes.load_u32_le(dims, k * 4), factor, shift)
+            if taken[at] == i { is_free = false; break }
+            taken[at] = i
+        }
+        if is_free { return Probe { table: table_of(dims, weights, factor, shift), factor, shift, ..none } }
+    }
+    none
+}
+
+@overflow(wrap)
+priv fn factor_of(i: u32) -> u32 { GOLDEN * (2 * i - 1) }
+
+priv fn table_of(dims: [u8], weights: [u8], factor: u32, shift: u32) -> Vec<u64> {
+    // An empty place has a dimension that belongs elsewhere, so it's never taken for that of a vector:
+    // 0 has the first place, and 1 has another one.
+    let table = std.Vec.filled<u64>(1u64 << (32 - shift), 0)
+    table[0] = 1u64 << 32
+    for k in 0..dims.len() / 4 {
+        let dim = std.bytes.load_u32_le(dims, k * 4)
+        table[place_of(dim, factor, shift)] = dim.to_u64() << 32 | std.bytes.load_u32_le(weights, k * 4).to_u64()
+    }
+    table
+}
+
+/// The product of two sparse vectors, nothing if they have no dimension in common.
+pub fn product(dims: [u8], values: [u8], other_dims: [u8], other_values: [u8]) -> Option<f32> {
+    let (i, k) = (0u64, 0u64)
+    let sum = 0.0f32
+    let has_common = false
+    while i < dims.len() && k < other_dims.len() {
+        let (a, b) = (std.bytes.load_u32_le(dims, i), std.bytes.load_u32_le(other_dims, k))
+        if a == b {
+            sum = sum + std.f32.from_bits(std.bytes.load_u32_le(values, i)) * std.f32.from_bits(std.bytes.load_u32_le(other_values, k))
+            has_common = true
+        }
+        if a <= b { i = i + 4 }
+        if b <= a { k = k + 4 }
+    }
+    if has_common { .Some(sum) } else { .None }
+}
+
+/// Room that [[Probe.score]] needs.
+pub fn Probe.room(p: Probe) -> Vec<u64> { std.Vec.filled<u64>(p.dims.len() / 4 + 1, 0) }
+
+/// The product of the query and a vector, 0 if they have no dimension in common. It's exactly that of
+/// [[product]], since sums are rounded and so their order matters.
+@overflow(wrap)
+pub fn Probe.score(p: Probe, dims: [u8], values: [u8], mut room: [u64]) -> f32 {
+    if p.table.len() == 0 { return product(dims, values, p.dims, p.weights) ?? 0.0 }
+    // Which dimensions are in the query follows no pattern, so the processor couldn't guess it. That's why
+    // every one is noted down, and the next one takes its place if it isn't.
+    let (table, found): ([u64], u64) = (p.table, 0)
+    for i in 0..dims.len() / 4 {
+        let dim = std.bytes.load_u32_le(dims, i * 4)
+        let there = table[place_of(dim, p.factor, p.shift)]
+        room[found] = there << 32 | i
+        found = found + (if (there >> 32).to_u32() == dim { 1u64 } else { 0 })
+    }
+    let sum = 0.0f32
+    for k in 0..found {
+        let value = std.bytes.load_u32_le(values, (room[k] & 0xFFFF_FFFF) * 4)
+        sum = sum + std.f32.from_bits((room[k] >> 32).to_u32()) * std.f32.from_bits(value)
+    }
+    sum
+}

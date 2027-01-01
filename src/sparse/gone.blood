@@ -1,0 +1,58 @@
+/// How many vectors have a dimension now that some of them are gone.
+namespace blooddb.sparse
+
+/// What is known about the vectors of an index that are gone. It's kept, because going through all of them for
+/// each search would take long.
+pub struct Gone {
+    /// The last change that made any of them go.
+    priv last: u64,
+    /// How many rows of the segment were gone by then.
+    priv rows: u64,
+    /// How many of them had a vector with any dimension, and for each dimension of the index how many had it.
+    priv filled: u64,
+    priv holders: Vec<u32>,
+}
+
+pub fn Gone.new() -> Gone { Gone { last: 0, rows: 0, filled: 0, holders: [] } }
+
+/// How many vectors there are that have any dimension, and how many that have each one of a query.
+@derive(Eq, Show)
+pub struct Holders { pub filled: u64, pub each: Vec<u64> }
+
+/// Counts the vectors of an index that `t` shows. None if `g` already knows of rows that are only gone later.
+pub fn SparseIndex.holders_in(x: SparseIndex, t: blooddb.segment.Table, v: blooddb.segment.Vectors, dims: [u8], mut g: Gone) -> Option<Holders> {
+    let all = Holders { filled: x.filled, each: x.holders(dims) }
+    if t.is_whole() { return .Some(all) }
+    if t.op < g.last { return .None }
+    if t.segment.gone_count() != g.rows { x.note_gone(t, v, mut g) }
+    let places = x.find_dims(dims)
+    .Some(Holders {
+        filled: all.filled - g.filled,
+        each: [all.each[k] - (if places[k] == NOT_THERE || g.holders.len() == 0 { 0u64 } else { g.holders[places[k]].to_u64() }) for k in 0..places.len()],
+    })
+}
+
+/// Adds the rows that are gone since the last time.
+priv fn SparseIndex.note_gone(x: SparseIndex, t: blooddb.segment.Table, v: blooddb.segment.Vectors, mut g: Gone) {
+    let rows = [row for row in t.gone_rows() if t.segment.gone_at(row) > g.last]
+    if rows.len() == 0 { return }
+    if g.holders.len() == 0 { g.holders = std.Vec.filled<u32>(x.dims, 0) }
+    // For many rows, it's worth it to make a table that leads to the dimensions.
+    let all = x.parts.at(x.places.dims)
+    let numbers = Numbers.of(if rows.len() >= MANY_GONE { [std.bytes.load_u32_le(all, i * 4) for i in 0..x.dims] } else { [] })
+    for row in rows {
+        g.last = std.num.max<u64>(g.last, t.segment.gone_at(row))
+        let slot = v.slot(row)
+        if slot == blooddb.segment.NOWHERE { continue }
+        let (dims, at) = (v.dims_of(slot), 0u64)
+        if dims.len() > 0 { g.filled = g.filled + 1 }
+        for i in 0..dims.len() / 4 {
+            let dim = std.bytes.load_u32_le(dims, i * 4)
+            at = if numbers.dims.len() > 0 { numbers.at(dim) } else { x.first_from(at, dim) }
+            g.holders[at] = g.holders[at] + 1
+        }
+    }
+    g.rows = g.rows + rows.len()
+}
+
+priv const MANY_GONE: u64 = 1000

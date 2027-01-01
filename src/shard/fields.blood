@@ -1,12 +1,18 @@
-/// The indexes of payload fields that a piece has in files.
+/// The indexes of payload fields and of sparse vectors that a piece has in files.
 ///
-/// Each of them only says again what the payloads say. So one that's missing or can't be read costs time,
-/// but never an answer: conditions go by the payloads until there's a new one.
+/// Each of them only says again what the rows say. So one that's missing or can't be read costs time, but
+/// never an answer: conditions go by the payloads, and searches by the vectors, until there's a new one.
 namespace blooddb.shard
 
+/// What an index is of.
+enum Subject { Field(blooddb.field.FieldSpec), Sparse(blooddb.segment.VectorSpec) }
+
+/// What the names of the files end with.
+fn Subject.ending(s: Subject) -> str { match s { .Field(_) => "field", .Sparse(_) => "sparse" } }
+
 /// An index that a new piece gets.
-struct FieldWish {
-    spec: blooddb.field.FieldSpec,
+struct IndexWish {
+    of: Subject,
     file: u64,
     /// Whether the file is there already, for the same rows.
     is_there: bool,
@@ -17,7 +23,9 @@ struct FieldWish {
 struct SavedField { of: u64, file: u64 }
 
 /// The indexes of a new piece, and the marks of fields that have too many values for one.
-struct Indexed { fields: Vec<blooddb.terms.FieldIndex>, unfit: Vec<u64> }
+struct Indexed { fields: Vec<blooddb.terms.FieldIndex>, sparse: Vec<blooddb.sparse.SparseIndex>, unfit: Vec<u64> }
+
+fn Indexed.nothing() -> Indexed { Indexed { fields: [], sparse: [], unfit: [] } }
 
 /// The payloads of a segment.
 priv struct PayloadsOf { table: blooddb.segment.Table }
@@ -30,17 +38,27 @@ impl blooddb.terms.Source for PayloadsOf {
 /// The file with the index that a piece has of a field.
 fn Piece.field_file(p: Piece, of: u64) -> Option<u64> { let file = p.fields[p.field_at(of)?].file; .Some(file) }
 
+/// The file with the index that a piece has of its sparse vectors with the number `of`.
+fn Piece.sparse_file(p: Piece, of: u32) -> Option<u64> { let file = p.sparse[p.sparse_at(of)?].file; .Some(file) }
+
 /// Whether a piece with files has just those indexes that it should have.
-fn Piece.has_fields(p: Piece, schema: blooddb.segment.Schema) -> bool {
+fn Piece.has_indexes(p: Piece, schema: blooddb.segment.Schema) -> bool {
+    let wanted: Vec<u32> = [v.number for v in schema.vectors if v.form is .Sparse { .. } && p.segment.table(0).vectors(v) is .Some(_)]
     p.fields.len() + p.unfit.len() == schema.fields.len() && schema.fields.all(|f: blooddb.field.FieldSpec| -> bool { p.field_file(f.mark) is .Some(_) || p.unfit.contains(f.mark) })
+        && p.sparse.len() == wanted.len() && wanted.all(|n: u32| -> bool { p.sparse_file(n) is .Some(_) })
 }
 
 /// Indexes for everything that the schema wants, in files of their own. Those that `old` has stay.
-fn Writer.wish_fields(mut w: Writer, schema: blooddb.segment.Schema, old: Option<view Piece>) -> Vec<FieldWish> {
-    let out: Vec<FieldWish> = []
+fn Writer.wish_indexes(mut w: Writer, schema: blooddb.segment.Schema, old: Option<view Piece>) -> Vec<IndexWish> {
+    let out: Vec<IndexWish> = []
     for spec in schema.fields {
         let (there, is_unfit): (Option<u64>, bool) = match old { .Some(p) => (p.field_file(spec.mark), p.unfit.contains(spec.mark)), .None => (.None, false) }
-        if !is_unfit { out.push(FieldWish { spec: spec.clone(), file: there ?? w.new_number(), is_there: there is .Some(_) }) }
+        if !is_unfit { out.push(IndexWish { of: .Field(spec.clone()), file: there ?? w.new_number(), is_there: there is .Some(_) }) }
+    }
+    for spec in schema.vectors {
+        if !(spec.form is .Sparse { .. }) { continue }
+        let there: Option<u64> = match old { .Some(p) => p.sparse_file(spec.number), .None => .None }
+        out.push(IndexWish { of: .Sparse(spec.clone()), file: there ?? w.new_number(), is_there: there is .Some(_) })
     }
     out
 }
@@ -81,17 +99,62 @@ priv fn fits_into(mut w: blooddb.disk.PartsWriter, spec: blooddb.field.FieldSpec
     }
 }
 
+/// Opens the index of the sparse vectors of these rows.
+fn Home.open_sparse(h: Home, file: u64, spec: blooddb.segment.VectorSpec, rows: blooddb.segment.Segment) -> blooddb.sparse.SparseIndex needs { blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(file, "sparse")
+    let x = try { blooddb.sparse.SparseIndex.new(h.open_parts(file, "sparse")?, spec.number, file)? } catch {
+        Trouble { why } => fail Trouble { why },
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+    let t = rows.table(0)
+    let v = t.vectors(spec) ?? { fail Trouble { why: "there's an index without vectors: $path" } }
+    if x.count != v.count(t) { fail Trouble { why: "there's an index of another number of vectors: $path" } }
+    x
+}
+
+/// Writes the index of the sparse vectors of some rows.
+priv fn Home.write_sparse(h: Home, file: u64, v: blooddb.segment.Vectors, count: u64) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(file, "sparse")
+    try { write_sparse_file(path, v, count)? } catch {
+        std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+}
+
+priv fn write_sparse_file(path: str, v: blooddb.segment.Vectors, count: u64) needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.to_file(path)?
+    match try blooddb.sparse.write(v, count, mut w) {
+        .Ok(_) => { let _ = w.finish(.Often)? }
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
 /// Makes the indexes of a new piece, or opens those that are there. None if it had to stop.
-fn Home.index_fields(h: Home, rows: blooddb.segment.Segment, wishes: [FieldWish], stop: blooddb.graph.Stopper) -> Option<Indexed> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let out = Indexed { fields: [], unfit: [] }
+fn Home.make_indexes(h: Home, rows: blooddb.segment.Segment, wishes: [IndexWish], stop: blooddb.graph.Stopper) -> Option<Indexed> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let out = Indexed.nothing()
     for x in wishes {
         if stop.is_set() { return .None }
-        if x.is_there { if (try h.open_field(x.file, x.spec, rows)) is .Ok(there) { out.fields.push(there); continue } }
-        if !h.write_field(x.file, x.spec, rows)? { out.unfit.push(x.spec.mark); continue }
-        out.fields.push(h.open_field(x.file, x.spec, rows)?)
+        match x.of {
+            .Field(spec) => h.add_field(x, spec, rows, mut out)?,
+            .Sparse(spec) => h.add_sparse(x, spec, rows, mut out)?,
+        }
     }
     .Some(out)
 }
 
+priv fn Home.add_field(h: Home, x: IndexWish, spec: blooddb.field.FieldSpec, rows: blooddb.segment.Segment, mut out: Indexed) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    if x.is_there { if (try h.open_field(x.file, spec, rows)) is .Ok(there) { out.fields.push(there); return } }
+    if !h.write_field(x.file, spec, rows)? { out.unfit.push(spec.mark); return }
+    out.fields.push(h.open_field(x.file, spec, rows)?)
+}
+
+priv fn Home.add_sparse(h: Home, x: IndexWish, spec: blooddb.segment.VectorSpec, rows: blooddb.segment.Segment, mut out: Indexed) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let t = rows.table(0)
+    let v = t.vectors(spec) ?? { return }
+    if x.is_there { if (try h.open_sparse(x.file, spec, rows)) is .Ok(there) { out.sparse.push(there); return } }
+    h.write_sparse(x.file, v, v.count(t))?
+    out.sparse.push(h.open_sparse(x.file, spec, rows)?)
+}
+
 /// Removes the files of indexes that were made for nothing.
-fn Home.remove_fields(h: Home, wishes: [FieldWish]) needs { std.sys.Fs } { h.remove([Named { number: x.file, kind: "field" } for x in wishes if !x.is_there]) }
+fn Home.remove_indexes(h: Home, wishes: [IndexWish]) needs { std.sys.Fs } { h.remove([Named { number: x.file, kind: x.of.ending() } for x in wishes if !x.is_there]) }

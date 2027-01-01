@@ -29,7 +29,7 @@ priv fn facts_of(p: Part, a: Aims, schema: blooddb.segment.Schema) -> Facts {
         let size = v.rows.len() * v.rows.stride()
         if p.piece.has_links(w) { linked = std.num.max<u64>(linked, size) } else { bare = std.num.max<u64>(bare, size) }
     }
-    Facts { rows: count, gone, size: bytes - bytes / std.num.max<u64>(count, 1) * std.num.min<u64>(gone, count), bare, linked, is_off: !p.piece.has_fields(schema) }
+    Facts { rows: count, gone, size: bytes - bytes / std.num.max<u64>(count, 1) * std.num.min<u64>(gone, count), bare, linked, is_off: !p.piece.has_indexes(schema) }
 }
 
 /// The pieces of a view that nobody is working on. Everything that's only in memory counts as one
@@ -69,7 +69,7 @@ priv struct Work {
     number: u64,
     keeps_rows: bool,
     wishes: Vec<Wish>,
-    fields: Vec<FieldWish>,
+    indexes: Vec<IndexWish>,
     /// The files that nobody needs any more after that.
     old_files: Vec<u64>,
     why: Why,
@@ -114,11 +114,11 @@ priv fn Shard.next_work(s: Shard, a: Aims, pace: Pace, most: u64, may_save: bool
 priv fn Writer.plan_work(mut w: Writer, move view: std.sync.Shared<View>, pieces: [u64], c: Choice, a: Aims) -> Work {
     let keeps_rows = pieces.len() == 1 && (c.why == .Links || c.why == .Fields)
     let number = if keeps_rows { pieces[0] } else { w.new_number() }
-    let (wishes, fields, old_files): (Vec<Wish>, Vec<FieldWish>, Vec<u64>) = ([], [], [])
+    let (wishes, indexes, old_files): (Vec<Wish>, Vec<IndexWish>, Vec<u64>) = ([], [], [])
     open(view, |o: Opened| -> () {
         let old: Option<view Piece> = .None
         for p in o.parts { if has_number(pieces, p.piece.number) { old_files.append_cloned(p.piece.files()); if keeps_rows { old = .Some(p.piece) } } }
-        fields = w.wish_fields(o.schema, old)
+        indexes = w.wish_indexes(o.schema, old)
         if c.why == .Fields { if old is .Some(p) { wishes = p.own_links(o.schema) }; return }
         if !c.is_linked { return }
         for x in a.graphs {
@@ -128,9 +128,9 @@ priv fn Writer.plan_work(mut w: Writer, move view: std.sync.Shared<View>, pieces
         }
     })
     let kept: Vec<u64> = [x.file for x in wishes if x.is_there]
-    for x in fields { if x.is_there { kept.push(x.file) } }
+    for x in indexes { if x.is_there { kept.push(x.file) } }
     if keeps_rows { kept.push(number) }
-    Work { view, op: w.op, pieces: pieces.to_vec(), number, keeps_rows, wishes, fields, old_files: [f for f in old_files if !has_number(kept, f)], why: c.why }
+    Work { view, op: w.op, pieces: pieces.to_vec(), number, keeps_rows, wishes, indexes, old_files: [f for f in old_files if !has_number(kept, f)], why: c.why }
 }
 
 /// All links of a piece, as they are.
@@ -215,10 +215,10 @@ priv fn Shard.carry_through(s: Shard, move w: Work, meanwhile: () -> ()) -> bool
 priv struct Made { rows: Option<blooddb.segment.Segment>, indexed: Indexed, is_whole: bool }
 
 priv fn Home.make(h: Home, w: Work, stop: blooddb.graph.Stopper, mut indexes: Vec<blooddb.index.VectorIndex>) -> Made needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let none = Indexed { fields: [], unfit: [] }
+    let none = Indexed.nothing()
     match h.join(w)? {
         .None => Made { rows: .None, indexed: none, is_whole: true },
-        .Some(rows) => match h.index_fields(rows, w.fields, stop)? {
+        .Some(rows) => match h.make_indexes(rows, w.indexes, stop)? {
             .Some(indexed) => { let is_whole = h.link(rows, w.wishes, stop, mut indexes)?; Made { rows: .Some(move rows), indexed, is_whole } }
             .None => Made { rows: .Some(move rows), indexed: none, is_whole: false },
         },
@@ -227,11 +227,11 @@ priv fn Home.make(h: Home, w: Work, stop: blooddb.graph.Stopper, mut indexes: Ve
 
 /// Puts a new piece in the place of the old ones.
 priv fn Shard.finish_work(s: Shard, move work: Work, move rows: Option<blooddb.segment.Segment>, move indexes: Vec<blooddb.index.VectorIndex>, move indexed: Indexed) {
-    let Indexed { fields, unfit } = indexed
+    let Indexed { fields, sparse, unfit } = indexed
     let Work { view: old, op, pieces, number, keeps_rows, old_files, .. } = move work
     let fresh: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
     match move rows {
-        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes, fields, unfit })),
+        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes, fields, sparse, gone: nothing_gone(), unfit })),
         .None => drop_indexes(move indexes),
     }
     std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
@@ -254,10 +254,10 @@ priv fn Shard.finish_work(s: Shard, move work: Work, move rows: Option<blooddb.s
 
 /// Forgets some work. Everything stays as it was.
 priv fn Shard.give_up(s: Shard, h: Home, move work: Work) needs { std.sys.Fs } {
-    let Work { view, pieces, number, keeps_rows, wishes, fields, .. } = move work
+    let Work { view, pieces, number, keeps_rows, wishes, indexes, .. } = move work
     std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () { w.busy = [n for n in w.busy if !has_number(pieces, n)] })
     let_go(move view)
     h.remove([Named { number: x.file, kind: "graph" } for x in wishes if !x.is_there])
-    h.remove_fields(fields)
+    h.remove_indexes(indexes)
     if !keeps_rows { h.remove([Named { number, kind: "rows" }]) }
 }
