@@ -1,0 +1,247 @@
+/// Shards that are closed, or lose their power, and are opened again.
+namespace blooddb.shard
+
+test "an entry's head comes back the same" {
+    let uuid = blooddb.api.PointId { is_uuid: true, high: 7, low: 9 }
+    let told = read_head(head_of([blooddb.api.PointId.number(5), uuid, blooddb.api.PointId.number(u64.MAX)], .Some(test_schema())))?
+    assert told.gone == [blooddb.api.PointId.number(5), blooddb.api.PointId.number(u64.MAX), uuid].to_vec()
+    assert told.schema is .Some(s) && s.vectors == test_schema().vectors
+    let plain = read_head(head_of([], .None))?
+    assert plain.gone.len() == 0 && plain.schema is .None
+    assert (try read_head([1u8, 0u8, 0u8])) is .Err(_)
+    let lying = Vec.zeroed_u8(16)
+    lying[0] = 9u8
+    assert (try read_head(lying)) is .Err(_)
+}
+
+priv fn Shard.last_op(s: Shard) -> u64 { std.sync.Mutex.with<Writer, u64>(s.writer, |mut w: Writer| -> u64 { w.op }) }
+
+test "a shard that's closed and opened again has the same points" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let folder = "${place.path()}/0"
+        let s = Shard.create(folder, test_schema())?
+        let m = Model { points: [] }
+        for _ in 0u64..60 {
+            let op = s.last_op() + 1
+            let (change, expected) = m.step(mut random, op)
+            m.sort()
+            let done = try s.apply(move change)
+            assert done is .Ok(d) && d.op == op && d.missing == expected
+            let kind = random.below(10)
+            if kind == 0 || kind == 1 { assert (try s.save()) is .Ok(_) }
+            if kind == 1 || kind == 2 {
+                s.close()
+                s = Shard.open(folder)?
+                assert s.last_op() == op
+            }
+            assert read_all(s) == m.points
+        }
+        s.close()
+    }
+}
+
+test "changes that come while the shard is being saved are there, now and when it's opened again" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let folder = "${place.path()}/0"
+        let s = Shard.create(folder, test_schema())?
+        let m = Model { points: [] }
+        for _ in 0u64..8 {
+            for _ in 0..random.below(12) { assert is_done(s, mut m, mut random) }
+            let all_right = true
+            let saved = std.sync.Mutex.with<Manifest, Result<(), Trouble>>(s.saved, |mut known: Manifest| -> Result<(), Trouble> {
+                try s.save_while(Home { folder: folder.clone() }, mut known, || -> () {
+                    for _ in 0..random.below(12) { all_right = all_right && is_done(s, mut m, mut random) }
+                })
+            })
+            assert saved is .Ok(_) && all_right
+            assert read_all(s) == m.points
+            if random.below(2) == 0 {
+                s.close()
+                s = Shard.open(folder)?
+                assert read_all(s) == m.points
+            }
+        }
+        s.close()
+    }
+}
+
+/// Makes a random change, and tells whether everything went as the model says.
+priv fn is_done(s: Shard, mut m: Model, mut random: std.rand.Rng) -> bool needs { std.sys.Fs, blooddb.disk.Files } {
+    let op = s.last_op() + 1
+    let (change, expected) = m.step(mut random, op)
+    m.sort()
+    let done = try s.apply(move change)
+    if done is .Ok(d) { d.op == op && d.missing == expected && read_all(s) == m.points } else { false }
+}
+
+/// How many changes a test makes, and how many of them before the power can fail.
+priv const STEPS: u64 = 16
+priv const EARLY: u64 = 4
+
+/// What a shard was like after each step of a test, before the first one too. Whatever happens, it
+/// has to be as it was after the step `safe` or a later one.
+struct Past { states: Vec<Vec<(blooddb.segment.NewPoint, u64)>>, safe: u64, failures: u64 = 0 }
+
+priv fn Past.new() -> Past { Past { states: [[]], safe: 0 } }
+
+priv fn Past.fits(p: Past, there: [(blooddb.segment.NewPoint, u64)]) -> bool {
+    for i in p.safe..p.states.len() { if p.states[i] == there.to_vec() { return true } }
+    false
+}
+
+/// Makes random changes, and saves every now and then. Changes that fail leave everything as it was.
+/// Ends at the first failure if `is_strict`.
+priv fn act(s: Shard, mut m: Model, mut random: std.rand.Rng, steps: u64, mut past: Past, is_strict: bool) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    for _ in 0..steps {
+        let before = Model { points: m.points.clone() }
+        let (change, _) = m.step(mut random, s.last_op() + 1)
+        m.sort()
+        let kind = random.below(6)
+        // If the power fails now, the change may be there or not.
+        past.states.push(m.points.clone())
+        if (try s.apply(move change)) is .Err(e) {
+            if is_strict { fail e }
+            m = Model { points: before.points.clone() }
+            past.states.push(m.points.clone())
+            past.failures = past.failures + 1
+        }
+        if kind <= 1 { past.reach(try s.sync(), is_strict)? }
+        if kind >= 1 && kind <= 3 { past.reach(try s.save(), is_strict)? }
+    }
+}
+
+/// Everything so far is safe if `done` is.
+priv fn Past.reach(mut p: Past, done: Result<(), Trouble>, is_strict: bool) fails { Trouble } {
+    match done {
+        .Ok(_) => { p.safe = p.states.len() - 1 }
+        .Err(e) => { if is_strict { fail e.clone() }; p.failures = p.failures + 1 }
+    }
+}
+
+priv fn as_io(t: Trouble) -> std.sys.IoError { std.sys.IoError { kind: .Other { code: 1 }, path: t.why.clone() } }
+
+/// Opens the shard and checks that it is as it was at some time that `past` allows. Then it changes
+/// something and checks that this is there too when the shard is opened again.
+priv fn is_well(past: Past) -> bool needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let s = Shard.open("/shard")?
+    let there = read_all(s)
+    let id = blooddb.api.PointId.number(777)
+    let done = try s.apply(.Put { points: [blooddb.segment.NewPoint { id, payload: [], vectors: [] }], only: .None, mode: .All })
+    s.close()
+    let op = done?.op
+    let is_known = past.fits(there)
+    let again = Shard.open("/shard")?
+    there.push((blooddb.segment.NewPoint { id, payload: [], vectors: [] }, op))
+    there.sort_by(|x: (blooddb.segment.NewPoint, u64), y: (blooddb.segment.NewPoint, u64)| -> std.Ordering { x.0.id.cmp(y.0.id) })
+    let is_same = read_all(again) == there
+    again.close()
+    is_known && is_same
+}
+
+/// A shard whose power is cut at any moment.
+priv layer Play(seed: u64): std.sim.CutSweepTarget needs { std.sys.Fs, blooddb.disk.Files } {
+    let past: std.sync.Mutex<Past> = std.sync.Mutex.new<Past>(Past.new())
+    fn setup() fails { std.sys.IoError } { play(past, seed, true)? }
+    fn run() fails { std.sys.IoError } { play(past, seed, false)? }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let now = std.sync.Mutex.with<Past, Past>(past, |mut p: Past| -> Past { p.clone() })
+        try { is_well(now)? } catch { e => fail as_io(e) }
+    }
+}
+
+/// Makes a shard with some changes that are only in its log, or opens it again and goes on.
+priv fn play(past: std.sync.Mutex<Past>, seed: u64, is_first: bool) needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError } {
+    let known = if is_first { Past.new() } else { std.sync.Mutex.with<Past, Past>(past, |mut p: Past| -> Past { p.clone() }) }
+    let done = try play_some(mut known, seed, is_first)
+    std.sync.Mutex.with<Past, ()>(past, |mut p: Past| -> () { p = known.clone() })
+    if done is .Err(e) { fail as_io(e) }
+}
+
+priv fn play_some(mut past: Past, seed: u64, is_first: bool) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let random = std.rand.seeded(if is_first { seed } else { seed + 1000 })
+    let m = Model { points: if is_first { [] } else { past.states[past.states.len() - 1].clone() } }
+    let s = if is_first { Shard.create("/shard", test_schema())? } else { Shard.open("/shard")? }
+    let done = if is_first { try act_early(s, mut m, mut random, mut past) } else { try act(s, mut m, mut random, STEPS - EARLY, mut past, true) }
+    s.close()
+    done?
+}
+
+/// Some changes that are only in the log, but safe.
+priv fn act_early(s: Shard, mut m: Model, mut random: std.rand.Rng, mut past: Past) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    for _ in 0..EARLY {
+        let (change, _) = m.step(mut random, s.last_op() + 1)
+        m.sort()
+        let _ = s.apply(move change)?
+        past.states.push(m.points.clone())
+    }
+    past.reach(try s.sync(), true)?
+}
+
+@timeout(ms: 180000)
+test "no loss of power at any write loses a change that was safe, or leaves half a change" {
+    for seed in 0u64..4 {
+        provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, Play(seed) } {
+            let swept = std.sim.sim_fs_cut_sweep()?
+            assert swept.edges() > 20 && swept.baseline()
+            assert swept.first_bad() == (0u64, false)
+            assert swept.passed()
+        }
+    }
+}
+
+/// Goes through some changes while the disk fails once or is full for a while. Returns how often
+/// something failed, or nothing if the shard wasn't right then or after the power was gone.
+priv fn survive(seed: u64, faults: std.sim.SimFsFaults) -> Option<u64> needs { std.sim.Disk, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let random = std.rand.seeded(seed)
+    let m = Model { points: [] }
+    let past = Past.new()
+    let s = Shard.create("/shard", test_schema())?
+    std.sim.Disk.faults(faults)
+    let first = try act(s, mut m, mut random, 16, mut past, false)
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let second = try act(s, mut m, mut random, 6, mut past, false)
+    let is_right = read_all(s) == m.points
+    let last = try s.save()
+    s.close()
+    first?
+    second?
+    past.reach(last, true)?
+    std.sim.Disk.crash(seed)
+    if is_right && is_well(past)? { .Some(past.failures) } else { .None }
+}
+
+/// The disk troubles that a shard has to survive, number `n` of each kind.
+priv fn troubles(n: u64) -> Vec<std.sim.SimFsFaults> {
+    [
+        std.sim.SimFsFaults { eio_at: n, space: 0 },
+        std.sim.SimFsFaults { eio_at: n, space: 0, drop_dirty_on_sync_eio: true },
+        std.sim.SimFsFaults { eio_at: 0, space: n * 400 },
+        std.sim.SimFsFaults { eio_at: 0, space: 0, meta_eio_at: n },
+        std.sim.SimFsFaults { eio_at: 0, space: 0, short_write_at: n },
+    ]
+}
+
+test "a disk that fails at any one moment, or is full, does no harm" {
+    provide { std.sim.SimDisk, blooddb.disk.Copied, std.sys.SimFs } {
+        let seen: Vec<u64> = [0, 0, 0, 0, 0]
+        for seed in 0u64..4 {
+            for n in 1u64..90 {
+                let all = troubles(n)
+                for i in 0..all.len() {
+                    let _ = std.sim.Disk.run(.Reset)?
+                    let failures = survive(seed, all[i])?
+                    assert failures is .Some(_)
+                    if failures is .Some(f) && f > 0 { seen[i] = seen[i] + 1 }
+                }
+            }
+        }
+        // Otherwise the troubles came when nobody noticed, and this test proves nothing.
+        for n in seen { assert n > 50 }
+    }
+}

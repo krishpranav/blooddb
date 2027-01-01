@@ -72,7 +72,7 @@ pub fn Segment.new(move parts: blooddb.disk.Parts) -> Segment fails { blooddb.di
 }
 
 /// A segment in memory.
-pub fn Segment.in_memory<O: Origin>(o: O, specs: [VectorSpec]) -> Segment needs { std.sys.Fs, blooddb.disk.Pages } fails { std.sys.IoError, blooddb.disk.Damaged } {
+pub fn Segment.in_memory<O: Origin>(o: O, specs: [VectorSpec]) -> Segment needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
     let w = blooddb.disk.PartsWriter.in_memory(room_for(o, specs))
     match try write(o, specs, mut w) {
         .Ok(_) => Segment.new(w.finish(.Often)?)?,

@@ -1,0 +1,115 @@
+/// The files of a shard. Each has a number that no other file of the shard ever gets:
+///
+///     manifest.json  what of all the other files counts
+///     N.rows         the rows of a piece
+///     N.gone         which rows are gone
+///     N.log          changes that the pieces don't know of yet
+namespace blooddb.shard
+
+pub struct Home { priv folder: str }
+
+/// The form of the files that this program writes, and the only one that it reads.
+priv const FORMAT: u32 = 1
+
+/// What a shard has on the disk: all changes up to one of them.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+priv struct Manifest {
+    format: u32,
+    /// The last change that counts.
+    op: u64,
+    /// The number of the first log that has later ones.
+    log: u64,
+    /// The numbers of the pieces.
+    pieces: Vec<u64>,
+    /// The number of the file that tells which rows of the pieces are gone, if any are.
+    gone: Option<u64>,
+    schema: blooddb.segment.SavedSchema,
+}
+
+/// The kind of parts that a file with gone rows has: one for each piece that has any. Its index is
+/// the place of the piece in the manifest.
+priv const GONE: u32 = 60
+
+priv fn no_disk(e: std.sys.IoError) -> Trouble { Trouble { why: if e.path == "" { e.kind.message() } else { "${e.kind.message()}: ${e.path}" } } }
+
+priv fn no_file(d: blooddb.disk.Damaged, path: str) -> Trouble { Trouble { why: "${d.why}: $path" } }
+
+fn Home.path(h: Home, number: u64, kind: str) -> str { "${h.folder}/$number.$kind" }
+
+priv fn Home.manifest_path(h: Home) -> str { "${h.folder}/manifest.json" }
+
+/// Makes the folder of a new shard.
+pub fn Home.create(folder: str, schema: blooddb.segment.Schema) -> Home needs { std.sys.Fs } fails { Trouble } {
+    let h = Home { folder: folder.clone() }
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail no_disk(e) }
+    h.write_manifest(Manifest { format: FORMAT, op: 0, log: 0, pieces: [], gone: .None, schema: schema.saved() })?
+    h
+}
+
+/// From now on, the files that `m` tells of are those that count. They have to be there completely.
+fn Home.write_manifest(h: Home, m: Manifest) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(h.folder))?
+        std.sys.Fs.write_durable(h.manifest_path(), std.bytes.of_str(blooddb.json.to_text(m)), .Stable)?
+    } catch { e => fail no_disk(e) }
+}
+
+fn Home.read_manifest(h: Home) -> Manifest needs { std.sys.Fs } fails { Trouble } {
+    let path = h.manifest_path()
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail no_disk(e) }
+    let m = try { blooddb.json.parse<Manifest>(bytes)? } catch { e => fail Trouble { why: "${e.describe(bytes)}: $path" } }
+    if m.format != FORMAT { fail Trouble { why: "the files have the form ${m.format}, but this program only knows $FORMAT: $path" } }
+    m
+}
+
+/// A file of the shard.
+priv struct Named { number: u64, kind: str }
+
+/// All files with numbers, the smallest number first.
+fn Home.files(h: Home) -> Vec<Named> needs { std.sys.Fs } fails { Trouble } {
+    let out: Vec<Named> = []
+    let entries = try { std.sys.Fs.list(h.folder)? } catch { e => fail no_disk(e) }
+    for e in entries {
+        let halves = std.text.split(e.name, ".")
+        if halves.len() != 2 { continue }
+        let number: Option<u64> = try std.num.parse_u64(halves[0])
+        if number is .Some(n) { out.push(Named { number: n, kind: halves[1].clone() }) }
+    }
+    out.sort_by(|a: Named, b: Named| -> std.Ordering { a.number.cmp(b.number) })
+    out
+}
+
+/// Removes files that don't count any more. One that stays does no harm: it's removed at the next start.
+fn Home.remove(h: Home, files: [Named]) needs { std.sys.Fs } {
+    for f in files { let _ = try std.sys.Fs.remove(h.path(f.number, f.kind)) }
+}
+
+fn Home.open_parts(h: Home, number: u64, kind: str) -> blooddb.disk.Parts needs { blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(number, kind)
+    try { blooddb.disk.Parts.new(blooddb.disk.Files.open(path, .Often)?)? } catch {
+        std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+}
+
+/// Opens the pieces that a manifest tells of, and marks the rows that are gone.
+fn Home.open_pieces(h: Home, m: Manifest) -> Vec<Piece> needs { blooddb.disk.Files } fails { Trouble } {
+    let out: Vec<Piece> = []
+    for number in m.pieces {
+        let parts = h.open_parts(number, "rows")?
+        let segment = try { blooddb.segment.Segment.new(parts)? } catch { blooddb.disk.Damaged { why } => fail Trouble { why: "$why: ${h.path(number, "rows")}" } }
+        out.push(Piece { number, segment, is_saved: true })
+    }
+    let number = m.gone ?? { return out }
+    let gone = h.open_parts(number, "gone")?
+    for i in gone.indexes(GONE) {
+        let rows = gone.get(blooddb.disk.Key { kind: GONE, index: i })
+        if i.to_u64() >= out.len() { fail Trouble { why: "there are gone rows of a piece that doesn't exist: ${h.path(number, "gone")}" } }
+        for k in 0..rows.len() / 4 {
+            let row = std.bytes.load_u32_le(rows, k * 4)
+            if row.to_u64() >= out[i.to_u64()].segment.count { fail Trouble { why: "a row that doesn't exist is gone: ${h.path(number, "gone")}" } }
+            let _ = out[i.to_u64()].segment.mark_gone(row, m.op)
+        }
+    }
+    out
+}

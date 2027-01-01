@@ -1,0 +1,127 @@
+/// Collections on the disk.
+namespace blooddb.store
+
+/// The file with the settings of a collection, in its folder.
+const SETTINGS: str = "collection.json"
+
+/// The form of the file that this program writes, and the only one that it reads.
+priv const FORMAT: u32 = 1
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+priv struct SavedShard { number: u32, key: Option<blooddb.api.ShardKey> }
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+priv struct SavedCollection {
+    format: u32,
+    name: str,
+    next_number: u32,
+    shards: Vec<SavedShard>,
+    schema: blooddb.segment.SavedSchema,
+    config: Config,
+}
+
+/// Where a collection is on the disk.
+pub struct Place { folder: str, name: str }
+
+/// Writes the settings of a collection, if it's on the disk at all.
+fn State.save(s: State) needs { std.sys.Fs } fails { Failure } {
+    let p = s.place ?? { return }
+    let shards: Vec<SavedShard> = [SavedShard { number: s.slots[i].number, key: s.slots[i].key.clone() } for i in 0..s.slots.len()]
+    write_json<SavedCollection>("${p.folder}/$SETTINGS", SavedCollection { format: FORMAT, name: p.name.clone(), next_number: s.next_number, shards, schema: s.schema.saved(), config: s.config.clone() })?
+}
+
+/// Makes the shards of a new collection in `folder`, and then the file that makes it count.
+fn Collection.create(name: str, config: Config, folder: str) -> Collection needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
+    let schema = first_schema(config)
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    for n in first_shards(config) {
+        match try blooddb.shard.Shard.create("$folder/$n", schema) {
+            .Ok(x) => slots.push_linear(Slot { number: n, key: .None, shard: std.sync.Shared.new<blooddb.shard.Shard>(move x) }),
+            .Err(t) => { drop_slots(move slots); fail trouble(t) }
+        }
+    }
+    let next_number = schema.vectors.len().to_u32()
+    let state = State.with(config, schema, move slots, next_number, .Some(Place { folder: folder.clone(), name: name.clone() }))
+    match try state.save() { .Ok(_) => Collection.of(name, move state), .Err(e) => { drop_state(move state); fail e } }
+}
+
+/// Opens the collection in a folder.
+fn Collection.open(folder: str) -> Collection needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
+    let m = read_json<SavedCollection>("$folder/$SETTINGS")?
+    if m.format != FORMAT { fail service_error("the files have the form ${m.format}, but this program only knows $FORMAT: $folder") }
+    let schema = m.schema.schema()
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    for x in m.shards {
+        match try open_shard("$folder/${x.number}", schema) {
+            .Ok(shard) => slots.push_linear(Slot { number: x.number, key: x.key.clone(), shard: std.sync.Shared.new<blooddb.shard.Shard>(move shard) }),
+            .Err(t) => { drop_slots(move slots); fail trouble(t) }
+        }
+    }
+    Collection.of(m.name, State.with(m.config, schema, move slots, m.next_number, .Some(Place { folder: folder.clone(), name: m.name.clone() })))
+}
+
+/// Opens a shard. If a new schema didn't get there any more, it gets it now.
+priv fn open_shard(folder: str, schema: blooddb.segment.Schema) -> blooddb.shard.Shard needs { std.sys.Fs, blooddb.disk.Files } fails { blooddb.shard.Trouble } {
+    let s = blooddb.shard.Shard.open(folder)?
+    let is_same = false
+    s.read(|o: blooddb.shard.Opened| -> () { is_same = o.schema.saved() == schema.saved() })
+    if is_same { return s }
+    match try s.apply(.SetSchema(schema.clone())) { .Ok(_) => s, .Err(t) => { s.close(); fail t } }
+}
+
+/// Returns when all changes so far would survive a loss of power.
+pub fn State.finish(s: State) needs { std.sys.Fs } fails { Failure } {
+    for i in 0..s.slots.len() {
+        let done = std.sync.Shared.with<blooddb.shard.Shard, Result<(), blooddb.shard.Trouble>>(s.slots[i].shard, |x: blooddb.shard.Shard| -> Result<(), blooddb.shard.Trouble> { try x.sync() })
+        if done is .Err(t) { fail trouble(t) }
+    }
+}
+
+/// The bytes that a shard may have in memory and in the log only, before it's saved out of turn.
+priv const MUCH: u64 = 67108864
+
+/// Saves the shards that have much to save, or all with something new if `is_time`. What goes wrong
+/// shows in the collection's status.
+fn State.save_shards(s: State, is_time: bool) needs { std.sys.Fs, blooddb.disk.Files } {
+    for i in 0..s.slots.len() {
+        std.sync.Shared.with<blooddb.shard.Shard, ()>(s.slots[i].shard, |x: blooddb.shard.Shard| -> () { if is_time || x.unsaved() > MUCH { x.save_quietly() } })
+    }
+}
+
+/// Opens the store in the server's folder, with all collections that it has.
+pub fn Store.open(storage: Storage) -> Store needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
+    let root = Root.open(storage.storage_path)?
+    match try load(root) {
+        .Ok(names) => Store.with_names(storage, move names, move root),
+        .Err(e) => { root.close(); fail e }
+    }
+}
+
+priv fn load(r: Root) -> Names needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
+    let folders = r.folders()?
+    let aliases = r.read_aliases()?
+    let names = Names { entries: Vec.new_linear<Entry>(), aliases: [] }
+    for (_, folder) in folders {
+        match try Collection.open(folder) {
+            .Ok(c) => { names = names.with_added(move c) }
+            .Err(e) => { let Names { entries, .. } = move names; drop_entries(move entries); fail e }
+        }
+    }
+    // Aliases go after their collection, so there can be some that have none.
+    names.aliases = [(a.clone(), of.clone()) for (a, of) in aliases if names.place(of) is .Some(_)]
+    names
+}
+
+/// Looks after all collections. `round`: how often that was before, with a second in between.
+pub fn Store.tend(s: Store, round: u64) needs { std.sys.Fs, blooddb.disk.Files } {
+    for name in s.names() {
+        let _ = try s.with<()>(name, |c: Collection| -> () {
+            c.with<()>(|now: State| -> () { now.save_shards(round % std.num.max<u64>(now.config.optimizer_config.flush_interval_sec, 1) == 0) })
+        })
+    }
+}
+
+/// Saves everything, for the end of the program.
+pub fn Store.save_all(s: Store) needs { std.sys.Fs, blooddb.disk.Files } {
+    for name in s.names() { let _ = try s.with<()>(name, |c: Collection| -> () { c.with<()>(|now: State| -> () { now.save_shards(true) }) }) }
+}

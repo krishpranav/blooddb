@@ -12,7 +12,7 @@ priv const POINTS: str = r#"{"points": [
 ]}"#
 
 /// The answer to a request: its result, or why there is none.
-priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
+priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let parts = std.text.split(address, "?")
     let query: str = if parts.len() > 1 { parts[1].clone() } else { "" }
     let reply = Reply.new()
@@ -26,7 +26,7 @@ priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str need
     }
 }
 
-priv fn post(s: Server, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } { ask(s, .Post, address, body) }
+priv fn post(s: Server, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } { ask(s, .Post, address, body) }
 
 /// The ids in an answer, in their order.
 priv fn ids(answer: str) -> str {
@@ -44,7 +44,7 @@ priv fn ids(answer: str) -> str {
 }
 
 /// A server with the collection `c`.
-priv fn filled() -> Server needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
+priv fn filled() -> Server needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let s = Server.new(Setup { processors: 2 })
     assert ask(s, .Put, "/collections/c", MADE) == "true"
     assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", POINTS), "completed")
@@ -55,7 +55,7 @@ priv fn filled() -> Server needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages
 }
 
 test "points are found by their vectors, in every old and new way" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
         let s = filled()
         defer s.close()
         assert ids(post(s, "/collections/c/points/query", r#"{"query": [0, 0], "using": "a"}"#)) == "1 2 3 4"
@@ -75,7 +75,7 @@ test "points are found by their vectors, in every old and new way" {
 }
 
 test "searches build on each other" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
         let s = filled()
         defer s.close()
         let sources = r#""prefetch": [{"query": [0, 0], "using": "a", "limit": 3}, {"query": [1, 0], "using": "b", "limit": 3}]"#
@@ -94,7 +94,7 @@ test "searches build on each other" {
 }
 
 test "points come in groups with what belongs to them" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
         let s = filled()
         defer s.close()
         assert post(s, "/collections/c/points/query/groups", r#"{"query": [0, 0], "using": "a", "group_by": "g", "group_size": 2}"#) ==
@@ -107,7 +107,7 @@ test "points come in groups with what belongs to them" {
 }
 
 test "values are counted and distances listed" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
         let s = filled()
         defer s.close()
         assert post(s, "/collections/c/facet", r#"{"key": "g"}"#) == r#"{"hits":[{"value":"x","count":3},{"value":"y","count":1},{"value":"z","count":1}]}"#
@@ -120,7 +120,7 @@ test "values are counted and distances listed" {
 }
 
 test "scrolling follows ids or the values of a field" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.machine.Computer } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer } {
         let s = filled()
         defer s.close()
         assert post(s, "/collections/c/points/scroll", r#"{"limit": 2, "offset": 2, "with_payload": false}"#) == r#"{"points":[{"id":2},{"id":3}],"next_page_offset":4}"#

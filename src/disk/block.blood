@@ -42,12 +42,22 @@ pub enum Use {
     Seldom,
 }
 
-/// The bytes of the file `path`, which must not change while they are in use.
-pub fn Block.open(path: str, r#use: Use) -> Block needs { Pages } fails { std.sys.IoError } {
-    match try map_file(path, r#use) {
-        .Ok(b) => b,
-        .Err(e) => fail std.sys.IoError { path: path.clone(), kind: match e.code { 2 => .NotFound, 13 => .Denied, code => .Other { code } } }
+/// Opens files for reading. They must not change while they are in use.
+pub shareable service Files { fn open(path: str, r#use: Use) -> Block fails { std.sys.IoError } }
+
+/// Leaves the bytes in their files, as long as the system doesn't need them.
+pub layer Mapped: Files needs { Pages } {
+    fn open(path: str, r#use: Use) -> Block fails { std.sys.IoError } {
+        match try map_file(path, r#use) {
+            .Ok(b) => b,
+            .Err(e) => fail std.sys.IoError { path: path.clone(), kind: match e.code { 2 => .NotFound, 13 => .Denied, code => .Other { code } } }
+        }
     }
+}
+
+/// Reads files at once, from any kind of file system.
+pub layer Copied: Files needs { std.sys.Fs } {
+    fn open(path: str, _use: Use) -> Block fails { std.sys.IoError } { Block.kept(std.sys.Fs.read(path)?) }
 }
 
 priv fn map_file(path: str, r#use: Use) -> Block needs { Pages } fails { std.os.Errno } {

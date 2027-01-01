@@ -1,0 +1,131 @@
+/// The folder of a server:
+///
+///     .blooddb.lock                  held while a server uses the folder
+///     state.json                     what the server has to remember about itself
+///     aliases/data.json              every alias with its collection
+///     collections/N/collection.json  the settings of a collection
+///     collections/N/M/               its shard with the number M, see [[blooddb.shard.Home]]
+///     deleted/N/                     a collection that is gone, as long as its files are being removed
+///
+/// The folders of collections have numbers, as names can be too long for a file, or differ only in a
+/// way that the file system doesn't see. No two collections ever get the same number.
+namespace blooddb.store
+
+pub struct Root {
+    /// Whether there is a folder at all. Otherwise everything is only in memory.
+    pub is_real: bool,
+    priv path: str,
+    priv lock: std.sync.Mutex<Option<std.sys.Fs.Lock>>,
+    /// The number of the next collection.
+    priv next: std.sync.Atomic<u64>,
+}
+
+/// For a server that keeps nothing.
+fn Root.nowhere() -> Root { Root { is_real: false, path: "", lock: std.sync.Mutex.new<Option<std.sys.Fs.Lock>>(.None), next: std.sync.Atomic.new<u64>(1) } }
+
+fn disk_failure(e: std.sys.IoError) -> Failure { service_error(if e.path == "" { e.kind.message() } else { "${e.kind.message()}: ${e.path}" }) }
+
+/// Writes a file so that it has either its old content or the new one, even if the power goes.
+fn write_json<T: blooddb.json.Write>(path: str, x: T) needs { std.sys.Fs } fails { Failure } {
+    try { std.sys.Fs.write_durable(path, std.bytes.of_str(blooddb.json.to_text<T>(x)), .Stable)? } catch { e => fail disk_failure(e) }
+}
+
+fn read_json<T: blooddb.json.Read>(path: str) -> T needs { std.sys.Fs } fails { Failure } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail disk_failure(e) }
+    try { blooddb.json.parse<T>(bytes)? } catch { e => fail service_error("${e.describe(bytes)}: $path") }
+}
+
+/// Whether something is there. If the disk can't tell, that's a failure.
+fn is_there(path: str) -> bool needs { std.sys.Fs } fails { Failure } { try { std.sys.Fs.exists(path)? } catch { e => fail disk_failure(e) } }
+
+/// Makes the names in a folder last.
+fn sync_folder(path: str) needs { std.sys.Fs } fails { Failure } { try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))? } catch { e => fail disk_failure(e) } }
+
+/// Takes a folder for this server alone.
+fn Root.open(path: str) -> Root needs { std.sys.Fs } fails { Failure } {
+    try { for d in ["collections", "aliases", "deleted"] { std.sys.Fs.make_dir_all("$path/$d")? } } catch { e => fail disk_failure(e) }
+    let lock = match try std.sys.Fs.try_lock_path("$path/blooddb") {
+        .Ok(.Some(l)) => move l,
+        .Ok(.None) => fail Failure { kind: .Locked, why: "another server uses the folder $path" },
+        .Err(e) => fail disk_failure(e),
+    }
+    Root { is_real: true, path: path.clone(), lock: std.sync.Mutex.new<Option<std.sys.Fs.Lock>>(.Some(move lock)), next: std.sync.Atomic.new<u64>(1) }
+}
+
+fn Root.close(move r: Root) needs { std.sys.Fs } {
+    let Root { lock, .. } = move r
+    if std.sync.Mutex.into_inner<Option<std.sys.Fs.Lock>>(move lock) is .Some(l) { std.sys.Fs.Lock.release(move l) }
+}
+
+priv fn Root.collections(r: Root) -> str { "${r.path}/collections" }
+
+priv fn Root.aliases_path(r: Root) -> str { "${r.path}/aliases/data.json" }
+
+/// The folders of all collections, each with its number. Folders whose making was cut short, and
+/// what's left of deleted collections, are removed.
+fn Root.folders(r: Root) -> Vec<(u64, str)> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<(u64, str)> = []
+    let _ = try std.sys.Fs.remove_tree("${r.path}/deleted")
+    try { std.sys.Fs.make_dir_all("${r.path}/deleted")? } catch { e => fail disk_failure(e) }
+    let entries = try { std.sys.Fs.list(r.collections())? } catch { e => fail disk_failure(e) }
+    let most = 0u64
+    for e in entries {
+        let number: Option<u64> = try std.num.parse_u64(e.name)
+        let n = number ?? { continue }
+        most = std.num.max<u64>(most, n)
+        let folder = "${r.collections()}/${e.name}"
+        if is_there("$folder/$SETTINGS")? { out.push((n, folder)) } else { let _ = try std.sys.Fs.remove_tree(folder) }
+    }
+    std.sync.Atomic.store<u64>(r.next, most + 1, .Relaxed)
+    out.sort_by(|a: (u64, str), b: (u64, str)| -> std.Ordering { a.0.cmp(b.0) })
+    out
+}
+
+/// A new folder for a collection. It only counts when [[Root.keep_folder]] was called.
+fn Root.new_folder(r: Root) -> str needs { std.sys.Fs } fails { Failure } {
+    let folder = "${r.collections()}/${std.sync.Atomic.fetch_add<u64>(r.next, 1, .Relaxed)}"
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail disk_failure(e) }
+    folder
+}
+
+fn Root.keep_folder(r: Root) needs { std.sys.Fs } fails { Failure } { sync_folder(r.collections())? }
+
+/// From now on, there's no such collection any more, even if the power goes. Returns where its
+/// files are now.
+fn Root.delete_folder(r: Root, folder: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let to = "${r.path}/deleted/${std.path.file_name(folder) ?? "0"}"
+    try { std.sys.Fs.rename(folder, to)? } catch { e => fail disk_failure(e) }
+    sync_folder(r.collections())?
+    to
+}
+
+/// The aliases of all collections, sorted.
+fn Root.read_aliases(r: Root) -> Vec<(str, str)> needs { std.sys.Fs } fails { Failure } {
+    if !is_there(r.aliases_path())? { return [] }
+    read_json<blooddb.json.Named<str>>(r.aliases_path())?.items
+}
+
+fn Root.write_aliases(r: Root, aliases: [(str, str)]) needs { std.sys.Fs } fails { Failure } {
+    write_json<blooddb.json.Named<str>>(r.aliases_path(), blooddb.json.Named { items: [(a.clone(), of.clone()) for (a, of) in aliases] })?
+}
+
+/// What a server has to remember about itself.
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct Memory {
+    /// The number that tells it from others in a cluster.
+    pub peer: u64,
+    /// The limits that somebody set while it was running.
+    pub quotas: Option<blooddb.api.QuotaConfig>,
+}
+
+priv fn Root.memory_path(r: Root) -> str { "${r.path}/state.json" }
+
+/// What the server that used the store before this one wanted to be remembered.
+pub fn Store.memory(s: Store) -> Option<Memory> needs { std.sys.Fs } fails { Failure } {
+    if !s.root.is_real || !is_there(s.root.memory_path())? { return .None }
+    .Some(read_json<Memory>(s.root.memory_path())?)
+}
+
+pub fn Store.remember(s: Store, m: Memory) needs { std.sys.Fs } fails { Failure } {
+    if s.root.is_real { write_json<Memory>(s.root.memory_path(), m)? }
+}

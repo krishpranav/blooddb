@@ -63,7 +63,7 @@ test "a filter is about tenants if one of its conditions names their field" {
 }
 
 /// What a collection with a limit says to one more point, after `changes`.
-priv fn grown(limit: str, changes: str, settles: bool) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { blooddb.store.Failure, blooddb.json.Bad } {
+priv fn grown(limit: str, changes: str, settles: bool) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { blooddb.store.Failure, blooddb.json.Bad } {
     let s = blooddb.store.Store.new(blooddb.store.Storage { })
     defer s.close()
     let uuid = blooddb.api.parse_uuid("6f3c1f4e-1d2b-4c3a-8a55-0d1f8f1c2b3a") ?? { fail blooddb.store.bad_input("uuid") }
@@ -83,7 +83,7 @@ priv fn grown(limit: str, changes: str, settles: bool) -> str needs { std.sys.Cl
 }
 
 test "a collection only grows up to its limits" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let two = r#"[{"upsert": {"points": [{"id": 1, "vector": [1, 2, 3, 4], "payload": {"a": 1}}, {"id": 2, "vector": [1, 2, 3, 4], "payload": {"a": 1}}]}}]"#
         assert grown("\"max_points_count\": 3", two, false)? == ""
         assert grown("\"max_points_count\": 2", two, false)? == "Max points count limit of 2 reached!"
@@ -95,7 +95,7 @@ test "a collection only grows up to its limits" {
 }
 
 test "payloads that were replaced count until their space is free" {
-    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let again = r#"[{"upsert": {"points": [{"id": 1, "vector": [1, 2, 3, 4], "payload": {"a": 1}}]}}, {"set_payload": {"payload": {"b": 1}, "points": [1]}}, {"set_payload": {"payload": {"b": 2}, "points": [1]}}]"#
         assert grown("\"max_collection_payload_size_bytes\": 385", again, false)? == ""
         assert grown("\"max_collection_payload_size_bytes\": 384", again, false)? == "Max payload storage size limit of 0.00036621094MB reached!"

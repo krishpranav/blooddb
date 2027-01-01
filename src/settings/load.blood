@@ -11,17 +11,18 @@ pub struct Remark { pub is_error: bool, pub text: str }
 
 pub struct Loaded { pub settings: Settings, pub remarks: Vec<Remark> }
 
-/// `QDRANT__SERVICE__HTTP_PORT=6333` sets `service.http_port`.
-priv const PREFIX: str = "qdrant__"
-
-/// What the environment says.
+/// What the environment says: `BLOODDB__SERVICE__HTTP_PORT=6333` sets `service.http_port`. Qdrant's name
+/// for the same does too, so that a server can take the place of a Qdrant. If both are there,
+/// BloodDB's own counts.
 pub fn Tree.of_vars(vars: [(str, str)]) -> Tree {
     let out = Tree.none()
-    for (name, value) in vars {
-        let low = std.text.ascii_lower_str(name)
-        if !std.text.starts_with(low, PREFIX) { continue }
-        let path = std.text.split(low, "__")
-        out = (move out).under(Tree.at(path[1..], quoted(value)))
+    for prefix in ["qdrant__", "blooddb__"] {
+        for (name, value) in vars {
+            let low = std.text.ascii_lower_str(name)
+            if !std.text.starts_with(low, prefix) { continue }
+            let path = std.text.split(low, "__")
+            out = (move out).under(Tree.at(path[1..], quoted(value)))
+        }
     }
     out
 }

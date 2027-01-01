@@ -21,6 +21,12 @@ test "the environment wins over files, and files over the usual settings" {
     assert (try settings_of(usual.under(vars))) is .Err(_)
 }
 
+test "the server's own names in the environment count more than Qdrant's" {
+    let vars = Tree.of_vars([("BLOODDB__SERVICE__HTTP_PORT", "7002"), ("QDRANT__SERVICE__HTTP_PORT", "7001"), ("QDRANT__SERVICE__HOST", "127.0.0.1")])
+    let got = settings_of(Tree.of_json(USUAL)?.under(vars))?
+    assert got.service.http_port == 7002 && got.service.host == "127.0.0.1"
+}
+
 test "the usual settings are those of a new storage" {
     let got = settings_of(Tree.of_json(USUAL)?)?
     assert got.storage == blooddb.store.Storage { collection: .Some(blooddb.store.CollectionDefaults { vectors: .Some(blooddb.store.VectorDefaults { }) }) }

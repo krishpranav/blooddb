@@ -1,0 +1,123 @@
+/// Logs: files that entries are added to, one after another.
+///
+/// A crash can leave a log with an entry that isn't complete. Every entry has a checksum and tells
+/// which one came before it, so reading stops exactly where something is missing, also if it is in
+/// the middle of several files.
+///
+///     magic u64 | entry | entry | ...
+///     entry: checksum u64, number u64, the number before it u64, length of the head u64, length of the body u64, head, body
+namespace blooddb.disk
+
+priv const LOG_MAGIC: u64 = 0x3167_6C64_6F6F_6C62
+priv const LOG_START: u64 = 8
+priv const ENTRY_START: u64 = 40
+/// Bodies of up to this size are written together with their head.
+priv const SMALL_BODY: u64 = 65536
+
+priv fn log_start() -> Vec<u8> {
+    let out = Vec.with_capacity_u8(LOG_START)
+    out.push_u64_le(LOG_MAGIC)
+    out
+}
+
+/// Everything of an entry but the body.
+priv fn entry_start(number: u64, before: u64, head: [u8], body: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(8)
+    out.push_u64_le(number)
+    out.push_u64_le(before)
+    out.push_u64_le(head.len())
+    out.push_u64_le(body.len())
+    out.push_bytes(head)
+    let sum = entry_sum(out[8..out.len()], body)
+    std.bytes.store_u64_le_slice(mut out, 0, sum)
+    out
+}
+
+priv fn entry_sum(start: [u8], body: [u8]) -> u64 { std.hash.wyhash(body, std.hash.wyhash(start, LOG_MAGIC)) }
+
+/// A log that is being written.
+pub linear struct LogFile {
+    priv file: std.os.Fd,
+    pub path: str,
+    /// How many bytes it has.
+    pub len: u64,
+    /// The number of the last entry, or of the one before the first one.
+    pub last: u64,
+    /// Whether the last entry wasn't written completely. Whatever came after it would never be read.
+    pub is_torn: bool,
+}
+
+/// Starts the new log `path`, which goes on after the entry `last`.
+pub fn LogFile.start(path: str, last: u64) -> LogFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    match try std.sys.Fs.write_all(file, log_start()) {
+        .Ok(_) => LogFile { file, path: path.clone(), len: LOG_START, last, is_torn: false },
+        .Err(e) => { std.sys.Fs.close_quiet(move file); fail e }
+    }
+}
+
+/// Adds an entry. It survives the end of the program at once, but the end of the system only after
+/// the file is synced.
+pub fn LogFile.add(mut l: LogFile, number: u64, head: [u8], body: [u8]) needs { std.sys.Fs } fails { std.sys.IoError }
+    requires number > l.last && !l.is_torn
+{
+    let start = entry_start(number, l.last, head, body)
+    let len = start.len() + body.len()
+    let is_small = body.len() <= SMALL_BODY
+    if is_small { start.push_bytes(body) }
+    l.is_torn = true
+    std.sys.Fs.write_all(l.file, start)?
+    if !is_small { std.sys.Fs.write_all(l.file, body)? }
+    l.is_torn = false
+    l.last = number
+    l.len = l.len + len
+}
+
+pub fn LogFile.close(move l: LogFile) needs { std.sys.Fs } {
+    let LogFile { file, .. } = move l
+    std.sys.Fs.close_quiet(move file)
+}
+
+pub struct LogEntry { pub number: u64, pub head: [u8], pub body: [u8] }
+
+/// Reads logs one after another.
+pub struct Trail {
+    /// The last entry so far.
+    pub last: u64,
+    /// Whether nothing was missing or damaged so far.
+    pub is_whole: bool,
+    /// Whether entries are missing, so that all others are of no use.
+    priv is_broken: bool,
+}
+
+/// For entries after the one with the number `done`.
+pub fn Trail.after(done: u64) -> Trail { Trail { last: done, is_whole: true, is_broken: false } }
+
+/// Hands the entries of the next log to `f`, as far as they go on from those before.
+pub fn Trail.follow(mut t: Trail, log: [u8], f: |LogEntry| -> ()) {
+    if t.is_broken { return }
+    if log.len() < LOG_START || std.bytes.load_u64_le(log, 0) != LOG_MAGIC { t.is_whole = false; return }
+    let at = LOG_START
+    while at < log.len() {
+        let end = entry_end(log, at) ?? { t.is_whole = false; return }
+        let (number, before) = (std.bytes.load_u64_le(log, at + 8), std.bytes.load_u64_le(log, at + 16))
+        let body = at + ENTRY_START + std.bytes.load_u64_le(log, at + 24)
+        if number > t.last {
+            if before > t.last { t.is_whole = false; t.is_broken = true; return }
+            f(LogEntry { number, head: log[at + ENTRY_START..body], body: log[body..end] })
+            t.last = number
+        }
+        at = end
+    }
+}
+
+/// Where the entry at `at` ends. None if it isn't complete.
+priv fn entry_end(log: [u8], at: u64) -> Option<u64> {
+    let left = log.len() - at
+    if left < ENTRY_START { return .None }
+    let (head, body) = (std.bytes.load_u64_le(log, at + 24), std.bytes.load_u64_le(log, at + 32))
+    if head > left - ENTRY_START || body > left - ENTRY_START - head { return .None }
+    let middle = at + ENTRY_START + head
+    if entry_sum(log[at + 8..middle], log[middle..middle + body]) != std.bytes.load_u64_le(log, at) { return .None }
+    .Some(middle + body)
+}

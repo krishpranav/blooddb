@@ -1,0 +1,139 @@
+namespace blooddb.disk
+
+priv struct Found { number: u64, head: Vec<u8>, body: Vec<u8> }
+
+/// Reads files one after another, as if all changes up to `done` were already kept elsewhere.
+priv fn all_of(files: [Vec<u8>], done: u64) -> (Vec<Found>, bool) {
+    let out: Vec<Found> = []
+    let trail = Trail.after(done)
+    for bytes in files { trail.follow(bytes, |e: LogEntry| -> () { out.push(Found { number: e.number, head: e.head.to_vec(), body: e.body.to_vec() }) }) }
+    (out, trail.is_whole)
+}
+
+priv fn numbers(files: [Vec<u8>], done: u64) -> Vec<u64> { [f.number for f in all_of(files, done).0] }
+
+/// A log with the entries `list`, each after the one before it. The first one comes after `before`.
+priv fn log_of(list: [u64], before: u64) -> Vec<u8> {
+    let out = log_start()
+    let last = before
+    for n in list {
+        out.push_bytes(entry_start(n, last, std.bytes.of_str("h$n"), std.bytes.of_str("body of $n")))
+        out.push_str("body of $n")
+        last = n
+    }
+    out
+}
+
+test "a log gives back its entries" {
+    let (found, is_whole) = all_of([log_of([1, 2, 5], 0)], 0)
+    assert is_whole && found.len() == 3
+    assert found[2].number == 5 && found[2].head == std.bytes.of_str("h5") && found[2].body == std.bytes.of_str("body of 5")
+    assert numbers([log_start()], 0).len() == 0 && all_of([log_start()], 0).1
+}
+
+test "entries that are kept elsewhere are left out" {
+    assert numbers([log_of([1, 2, 5], 0), log_of([6, 9], 5)], 2) == [5u64, 6, 9].to_vec()
+    // The number in between belongs to a change that changed nothing.
+    assert numbers([log_of([6, 9], 4)], 5) == [6u64, 9].to_vec()
+    assert numbers([log_of([1, 2], 0)], 7).len() == 0
+}
+
+test "reading stops where an entry is missing" {
+    // The second file continues where the first one was cut off.
+    let first = log_of([1, 2, 5], 0)
+    let cut = first[0..first.len() - 3].to_vec()
+    assert numbers([cut.clone(), log_of([6], 2)], 0) == [1u64, 2, 6].to_vec()
+    let (found, is_whole) = all_of([cut, log_of([6], 5), log_of([7], 6)], 0)
+    assert !is_whole && found.len() == 2
+}
+
+test "no damage goes unnoticed" {
+    let good = log_of([1, 2, 3], 0)
+    for at in 0..good.len() {
+        let bad = good.clone()
+        bad[at] = bad[at] ^ 64u8
+        let (found, is_whole) = all_of([bad], 0)
+        assert !is_whole && found.len() < 3
+        for i in 0..found.len() { assert found[i].number == i + 1 && found[i].body == std.bytes.of_str("body of ${i + 1}") }
+    }
+    for len in 0..good.len() { assert numbers([good[0..len].to_vec()], 0).len() < 3 }
+}
+
+test "entries are added to a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Pages, Mapped } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let path = "${folder.path()}/1.log"
+        let log = LogFile.start(path, 4)?
+        let large = Vec.filled<u8>(100000, 7u8)
+        let first = try log.add(5, std.bytes.of_str("a"), std.bytes.of_str("b"))
+        let second = try log.add(7, [], large)
+        let sizes = (log.len, log.last)
+        log.close()
+        first?
+        second?
+        let (found, is_whole) = all_of([std.sys.Fs.read(path)?], 4)
+        assert is_whole && found.len() == 2 && found[1].body == large && found[0].head == std.bytes.of_str("a")
+        assert sizes == (std.sys.Fs.read(path)?.len(), 7u64)
+    }
+}
+
+test "what was synced is still there after the power was gone" {
+    provide { std.sim.SimDisk } {
+        for seed in 0u64..40 {
+            let _ = std.sim.Disk.run(.Reset)?
+            provide { std.sys.SimFs } {
+                std.sys.Fs.make_dir_all("/d")?
+                let log = LogFile.start("/d/1.log", 0)?
+                let sync = LogSync.new(0)
+                let done = try write_two(mut log, sync)
+                log.close()
+                sync.close()
+                done?
+            }
+            std.sim.Disk.crash(seed)
+            let found = provide { std.sys.SimFs } { numbers([std.sys.Fs.read("/d/1.log")?], 0) }
+            assert found == [1u64, 2].to_vec() || found == [1u64, 2, 3].to_vec()
+        }
+    }
+}
+
+/// Writes three entries, and syncs when there are two.
+priv fn write_two(mut log: LogFile, sync: LogSync) needs { std.sys.Fs } fails { std.sys.IoError } {
+    sync.add("/d/1.log")?
+    for n in 1u64..4 {
+        log.add(n, [], std.bytes.of_str("entry $n"))?
+        sync.note(n)
+        if n == 2 { sync.finish()? }
+    }
+}
+
+test "a disk that failed once isn't trusted until everything is saved in another form" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let log = LogFile.start("/d/1.log", 0)?
+        let sync = LogSync.new(0)
+        let shown = try fail_once(mut log, sync)
+        log.close()
+        sync.close()
+        assert shown? == [true, true, true, false].to_vec()
+    }
+}
+
+/// What failed: the first sync, the second one, one before and one after all was saved elsewhere.
+priv fn fail_once(mut log: LogFile, sync: LogSync) -> Vec<bool> needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError } {
+    sync.add("/d/1.log")?
+    log.add(1, [], [7u8])?
+    sync.note(1)
+    // The writes of the log's start and of its first entry came before.
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 3, space: 0 })
+    let out: Vec<bool> = [(try sync.finish()) is .Err(_)]
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    out.push((try sync.finish()) is .Err(_))
+    log.add(2, [], [7u8])?
+    sync.note(2)
+    out.push((try sync.finish()) is .Err(_))
+    sync.settle(1)
+    out.push((try sync.finish()) is .Err(_))
+    out
+}

@@ -27,7 +27,7 @@ priv fn some_points() -> Vec<NewPoint> {
 }
 
 test "a segment has what was put in, sorted, and only the last of equal ids" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let s = Segment.in_memory(NewPoints.new(some_points(), 12), specs())?
         let t = s.table(100)
         assert t.count() == 3 && t.visible_count() == 3
@@ -52,7 +52,7 @@ test "a segment has what was put in, sorted, and only the last of equal ids" {
 
 test "points are found by id, whether ids are evenly spread or not" (seed: u64) {
     let random = std.rand.seeded(seed)
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         for spread in [1u64, 3, 1000000007] {
             let points: Vec<NewPoint> = []
             for i in 0u64..500 { points.push(NewPoint { id: number(random.below(500 * spread)), payload: [], vectors: [] }) }
@@ -74,7 +74,7 @@ test "points are found by id, whether ids are evenly spread or not" (seed: u64) 
 }
 
 test "rows go at one change and stay visible for whoever looks from before it" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let s = Segment.in_memory(NewPoints.new(some_points(), 1), specs())?
         let before = s.table(4)
         s.mark_gone(1, 5)
@@ -87,9 +87,27 @@ test "rows go at one change and stay visible for whoever looks from before it" {
 }
 
 test "an empty segment is fine" {
-    provide { std.sys.SystemFs, blooddb.disk.Pages } {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let s = Segment.in_memory(NewPoints.new([], 1), specs())?
         assert s.table(1).count() == 0 && s.table(1).find(number(1)) is .None && s.table(1).first_from(uuid(1)) == 0
         assert !s.table(1).may_have(number(0), uuid(0))
     }
+}
+
+test "a schema comes back the same from JSON" {
+    let schema = Schema {
+        vectors: [
+            VectorSpec { name: "", number: 0, form: .Dense { dim: 7, metric: .Manhattan, number: .U8, is_multi: true } },
+            VectorSpec { name: "a \"b\"", number: 3, form: .Dense { dim: 1, metric: .Cosine, number: .F16, is_multi: false } },
+            VectorSpec { name: "s", number: 9, form: .Sparse { number: .F32 } },
+        ],
+        fields: [
+            blooddb.field.FieldSpec.new(blooddb.api.Path.parse("a.b[].c") ?? blooddb.api.Path.key("x"), 4, .FieldType(.Keyword)),
+            blooddb.field.FieldSpec.new(blooddb.api.Path.key("t"), 5, blooddb.json.parse<blooddb.api.PayloadFieldSchema>(std.bytes.of_str("{\"type\":\"text\",\"tokenizer\":\"prefix\",\"min_token_len\":2}"))?),
+        ],
+    }
+    let text = blooddb.json.to_text(schema.saved())
+    let again = blooddb.json.parse<SavedSchema>(std.bytes.of_str(text))?.schema()
+    assert again.vectors == schema.vectors && again.saved() == schema.saved()
+    assert again.fields[0].path == schema.fields[0].path && again.fields[1].number == 5
 }

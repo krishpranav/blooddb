@@ -22,28 +22,55 @@ pub struct Setup {
     pub processors: u64,
 }
 
-pub fn Server.new(setup: Setup) -> Server needs { std.sys.Random } {
+/// A server that has everything only in memory.
+pub fn Server.new(setup: Setup) -> Server needs { std.sys.Random } { Server.with_store(setup, blooddb.store.Store.new(setup.storage), new_memory()) }
+
+/// A server with everything that the one before it had in the same folder.
+pub fn Server.open(setup: Setup) -> Server needs { std.sys.Random, std.sys.Fs, blooddb.disk.Files } fails { blooddb.store.Failure } {
+    let store = blooddb.store.Store.open(setup.storage)?
+    match try remembered(store) { .Ok(m) => Server.with_store(setup, move store, m), .Err(e) => { store.close(); fail e } }
+}
+
+priv fn Server.with_store(setup: Setup, move store: blooddb.store.Store, m: blooddb.store.Memory) -> Server {
     Server {
-        store: blooddb.store.Store.new(setup.storage),
+        store,
         processors: setup.processors,
         routes: Routes.new(),
-        peer: 1 + (std.rand.below(MOST_PEER) ?? 0),
+        peer: m.peer,
         logger: std.sync.Mutex.new<blooddb.api.LoggerConfig>(setup.logger.clone()),
-        quotas: blooddb.machine.Quotas.new(setup.storage.storage_path, setup.storage.quotas),
+        quotas: blooddb.machine.Quotas.new(setup.storage.storage_path, m.quotas.clone() ?? setup.storage.quotas),
     }
+}
+
+/// What a new server knows about itself: only its number, which is a random one.
+priv fn new_memory() -> blooddb.store.Memory needs { std.sys.Random } { blooddb.store.Memory { peer: 1 + (std.rand.below(MOST_PEER) ?? 0), quotas: .None } }
+
+priv fn remembered(store: blooddb.store.Store) -> blooddb.store.Memory needs { std.sys.Random, std.sys.Fs } fails { blooddb.store.Failure } {
+    if store.memory()? is .Some(m) { return m }
+    let m = new_memory()
+    store.remember(m)?
+    m
+}
+
+/// Sets how full the computer may get, also for the time after the next start.
+pub fn Server.set_quotas(s: Server, config: blooddb.api.QuotaConfig) needs { std.sys.Fs } fails { blooddb.store.Failure } {
+    s.store.remember(blooddb.store.Memory { peer: s.peer, quotas: .Some(config.clone()) })?
+    s.quotas.set(config)
 }
 
 /// After so many rounds of [[Server.tend]], payloads that are gone don't count any more for how much
 /// space a collection takes.
 priv const SETTLING: u64 = 5
 
-/// Does what has to be done every now and then. `round`: how often that was before.
-pub fn Server.tend(s: Server, round: u64) {
+/// Does what has to be done every now and then. `round`: how often that was before, with a second in
+/// between.
+pub fn Server.tend(s: Server, round: u64) needs { std.sys.Fs, blooddb.disk.Files } {
     s.quotas.look()
     if round % SETTLING == 0 { s.store.settle() }
+    s.store.tend(round)
 }
 
-pub fn Server.close(move s: Server) {
+pub fn Server.close(move s: Server) needs { std.sys.Fs } {
     let Server { store, logger, quotas, .. } = move s
     store.close()
     let _ = std.sync.Mutex.into_inner<blooddb.api.LoggerConfig>(move logger)
@@ -107,14 +134,14 @@ priv fn is_json(kind: str) -> bool {
 }
 
 /// Answers the requests of all clients.
-pub layer Answers(server: std.sync.Shared<Server>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
+pub layer Answers(server: std.sync.Shared<Server>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.serve(req, rx, date, close, mut tx) })
     }
 }
 
-pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } {
+pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let from = std.sys.Clock.now()
     let w = Wish { date, close, origin: header(rx, req.head, "origin") }
     let reply = Reply.new()
@@ -131,7 +158,7 @@ pub fn Server.serve(s: Server, req: http.WireRequest, rx: [u8], date: [u8], clos
 
 pub fn failed(move f: blooddb.store.Failure) -> Refusal { .Failed(f) }
 
-pub fn Server.answer(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages, std.sys.Random, blooddb.machine.Computer } fails { Refusal } {
+pub fn Server.answer(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } fails { Refusal } {
     match s.routes.find(r.method, r.path)? {
         .Search(t) => s.about_search(t, r, mut reply)?,
         .Point(t) => s.about_points(t, r, mut reply)?,

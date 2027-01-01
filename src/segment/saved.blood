@@ -1,0 +1,55 @@
+/// A schema as JSON, for files.
+namespace blooddb.segment
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct SavedVector {
+    pub name: str,
+    pub number: u32,
+    /// How many numbers a vector has. None for sparse ones.
+    pub size: Option<u64>,
+    pub distance: blooddb.api.Distance,
+    pub datatype: blooddb.api.Datatype,
+    pub is_multi: bool,
+}
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct SavedField { pub path: blooddb.api.Path, pub number: u32, pub schema: blooddb.api.PayloadFieldSchema }
+
+@derive(blooddb.json.Read, blooddb.json.Write, Eq, Show)
+pub struct SavedSchema { pub vectors: Vec<SavedVector>, pub fields: Vec<SavedField> }
+
+priv fn distance_of(m: blooddb.math.Metric) -> blooddb.api.Distance { match m { .Cosine => .Cosine, .Euclid => .Euclid, .Dot => .Dot, .Manhattan => .Manhattan } }
+
+pub fn metric_of(d: blooddb.api.Distance) -> blooddb.math.Metric { match d { .Cosine => .Cosine, .Euclid => .Euclid, .Dot => .Dot, .Manhattan => .Manhattan } }
+
+priv fn datatype_of(n: blooddb.math.Number) -> blooddb.api.Datatype { match n { .F32 => .Float32, .F16 => .Float16, .U8 => .Uint8 } }
+
+/// The numbers that vectors are kept in.
+pub fn number_of(t: blooddb.api.Datatype) -> blooddb.math.Number { match t { .Uint8 => .U8, .Float16 => .F16, _ => .F32 } }
+
+priv fn VectorSpec.saved(v: VectorSpec) -> SavedVector {
+    match v.form {
+        .Dense { dim, metric, number, is_multi } => SavedVector { name: v.name.clone(), number: v.number, size: .Some(dim), distance: distance_of(metric), datatype: datatype_of(number), is_multi },
+        .Sparse { number } => SavedVector { name: v.name.clone(), number: v.number, size: .None, distance: .Dot, datatype: datatype_of(number), is_multi: false },
+    }
+}
+
+priv fn SavedVector.spec(v: SavedVector) -> VectorSpec {
+    let number = number_of(v.datatype)
+    let form: Form = match v.size { .Some(dim) => .Dense { dim, metric: metric_of(v.distance), number, is_multi: v.is_multi }, .None => .Sparse { number } }
+    VectorSpec { name: v.name.clone(), number: v.number, form }
+}
+
+pub fn Schema.saved(s: Schema) -> SavedSchema {
+    SavedSchema {
+        vectors: [v.saved() for v in s.vectors],
+        fields: [SavedField { path: f.path.clone(), number: f.number, schema: f.schema.clone() } for f in s.fields],
+    }
+}
+
+pub fn SavedSchema.schema(s: SavedSchema) -> Schema {
+    Schema {
+        vectors: [v.spec() for v in s.vectors],
+        fields: [blooddb.field.FieldSpec.new(f.path, f.number, f.schema) for f in s.fields],
+    }
+}

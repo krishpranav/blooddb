@@ -4,13 +4,11 @@ namespace blooddb.store
 /// One of the shards that a collection consists of.
 pub struct Slot { pub number: u32, pub key: Option<blooddb.api.ShardKey>, pub shard: std.sync.Shared<blooddb.shard.Shard> }
 
-priv fn new_slot(number: u32, key: Option<blooddb.api.ShardKey>, schema: blooddb.segment.Schema) -> Slot {
-    Slot { number, key: key.clone(), shard: std.sync.Shared.new<blooddb.shard.Shard>(blooddb.shard.Shard.new(schema)) }
-}
-
 priv fn Slot.share(s: Slot) -> Slot { Slot { number: s.number, key: s.key.clone(), shard: s.shard.share() } }
 
-priv fn close_slot(move s: Slot) { let Slot { shard, .. } = move s; shard.release_with({ move x => x.close() }) }
+priv fn close_slot(move s: Slot) needs { std.sys.Fs } { let Slot { shard, .. } = move s; shard.release_with({ move x => x.close() }) }
+
+fn drop_slots(move all: Vec<Slot>) needs { std.sys.Fs } { std.Vec.drain_with(move all) { move x => close_slot(move x) } }
 
 /// The shards that belong to the same shard key, or all of them if there are no keys.
 pub struct Family { pub key: Option<blooddb.api.ShardKey>, pub shards: Vec<u32>, pub ring: Ring }
@@ -25,14 +23,28 @@ pub struct State {
     pub families: Vec<Family>,
     /// The number of the next vector name or index.
     next_number: u32,
+    /// None if the collection is only in memory.
+    place: Option<Place>,
 }
 
-priv fn drop_state(move s: State) {
-    let State { slots, .. } = move s
-    std.Vec.drain_with(move slots) { move x => close_slot(move x) }
+/// The families of some shards, in the order in which they come first.
+priv fn families_of(slots: Vec<Slot>) -> Vec<Family> {
+    let out: Vec<(Option<blooddb.api.ShardKey>, Vec<u32>)> = []
+    for i in 0..slots.len() {
+        let at = out.find_index(|f: (Option<blooddb.api.ShardKey>, Vec<u32>)| -> bool { f.0 == slots[i].key }) ?? { out.push((slots[i].key.clone(), [])); out.len() - 1 }
+        out[at].1.push(slots[i].number)
+    }
+    [Family { key: key.clone(), ring: Ring.of(shards), shards: shards.clone() } for (key, shards) in out]
 }
 
-priv fn let_go(move s: std.sync.Shared<State>) { s.release_with({ move x => drop_state(move x) }) }
+fn State.with(config: Config, schema: blooddb.segment.Schema, move slots: Vec<Slot>, next_number: u32, place: Option<Place>) -> State {
+    let families = families_of(slots)
+    State { config: config.clone(), schema: schema.clone(), slots, families, next_number, place: place.clone() }
+}
+
+fn drop_state(move s: State) needs { std.sys.Fs } { let State { slots, .. } = move s; drop_slots(move slots) }
+
+priv fn let_go(move s: std.sync.Shared<State>) needs { std.sys.Fs } { s.release_with({ move x => drop_state(move x) }) }
 
 pub struct Collection {
     pub name: str,
@@ -41,23 +53,24 @@ pub struct Collection {
     priv changing: std.sync.Mutex<()>,
 }
 
-/// An empty collection. One whose shards belong to keys has no shards before it has keys.
+/// The numbers of the shards of a new collection. One whose shards belong to keys has none before it
+/// has keys.
+fn first_shards(c: Config) -> Vec<u32> { if c.params.sharding_method is .Some(.Custom) { [] } else { [i for i in 0..c.params.shard_number] } }
+
+/// An empty collection that's only in memory.
 pub fn Collection.new(name: str, config: Config) -> Collection {
     let schema = first_schema(config)
     let slots: Vec<Slot> = Vec.new_linear<Slot>()
-    let families: Vec<Family> = []
-    if !(config.params.sharding_method is .Some(.Custom)) {
-        let shards: Vec<u32> = [i for i in 0..config.params.shard_number]
-        for s in shards { slots.push_linear(new_slot(s, .None, schema)) }
-        families.push(Family { key: .None, ring: Ring.of(shards), shards })
-    }
-    let next_number = schema.vectors.len().to_u32()
-    let state = State { config: config.clone(), schema, slots, families, next_number }
-    Collection { name: name.clone(), now: std.sync.Mutex.new<std.sync.Shared<State>>(std.sync.Shared.new<State>(move state)), changing: std.sync.Mutex.new<()>(()) }
+    for number in first_shards(config) { slots.push_linear(Slot { number, key: .None, shard: std.sync.Shared.new<blooddb.shard.Shard>(blooddb.shard.Shard.new(schema)) }) }
+    Collection.of(name, State.with(config, schema, move slots, schema.vectors.len().to_u32(), .None))
+}
+
+fn Collection.of(name: str, move s: State) -> Collection {
+    Collection { name: name.clone(), now: std.sync.Mutex.new<std.sync.Shared<State>>(std.sync.Shared.new<State>(move s)), changing: std.sync.Mutex.new<()>(()) }
 }
 
 /// Frees everything that nobody reads any more.
-pub fn Collection.close(move c: Collection) {
+pub fn Collection.close(move c: Collection) needs { std.sys.Fs } {
     let Collection { now, changing, .. } = move c
     std.sync.Mutex.into_inner<()>(move changing)
     let_go(std.sync.Mutex.into_inner<std.sync.Shared<State>>(move now))
@@ -68,7 +81,7 @@ priv fn Collection.state_now(c: Collection) -> std.sync.Shared<State> {
 }
 
 /// Lets `f` look at the collection as it is now.
-pub fn Collection.with<R>(c: Collection, f: |State| -> R) -> R {
+pub fn Collection.with<R>(c: Collection, f: |State| -> R) -> R needs { std.sys.Fs } {
     let state = c.state_now()
     let result = std.sync.Shared.with<State, R>(state, f)
     let_go(move state)
@@ -79,7 +92,12 @@ pub fn Collection.with<R>(c: Collection, f: |State| -> R) -> R {
 pub fn State.with_config(s: State, config: Config, schema: blooddb.segment.Schema, next_number: u32) -> State {
     let slots: Vec<Slot> = Vec.new_linear<Slot>()
     for i in 0..s.slots.len() { slots.push_linear(s.slots[i].share()) }
-    State { config: config.clone(), schema: schema.clone(), slots, families: s.families.clone(), next_number }
+    State { config: config.clone(), schema: schema.clone(), slots, families: s.families.clone(), next_number, place: s.place.clone() }
+}
+
+/// Writes down that `next` comes after this state.
+priv fn State.followed_by(_: State, move next: State, move outcome: Outcome) -> Next needs { std.sys.Fs } fails { Failure } {
+    match try next.save() { .Ok(_) => Next { state: move next, outcome }, .Err(e) => { drop_state(move next); fail e } }
 }
 
 /// What a change of the settings leads to.
@@ -90,12 +108,12 @@ pub struct Next {
 }
 
 /// Changes the settings: `f` makes the new state from the present one. Only one at a time.
-pub fn Collection.replace(c: Collection, f: |State| -> Result<Next, Failure>) -> Outcome fails { Failure } {
+pub fn Collection.replace(c: Collection, f: |State| -> Result<Next, Failure>) -> Outcome needs { std.sys.Fs } fails { Failure } {
     std.sync.Mutex.with<(), Result<Outcome, Failure>>(c.changing, |mut _: ()| -> Result<Outcome, Failure> { try c.replace_now(f) })?
 }
 
 /// [[Collection.replace]] for whoever holds `changing`.
-priv fn Collection.replace_now(c: Collection, f: |State| -> Result<Next, Failure>) -> Outcome fails { Failure } {
+priv fn Collection.replace_now(c: Collection, f: |State| -> Result<Next, Failure>) -> Outcome needs { std.sys.Fs } fails { Failure } {
     let state = c.state_now()
     let made = std.sync.Shared.with<State, Result<Next, Failure>>(state, f)
     let_go(move state)
@@ -113,13 +131,13 @@ priv fn Collection.replace_now(c: Collection, f: |State| -> Result<Next, Failure
 }
 
 /// Changes the settings that can be changed later, like `PATCH` wants it.
-pub fn Collection.change(c: Collection, r: blooddb.api.UpdateCollection) fails { Failure } {
+pub fn Collection.change(c: Collection, r: blooddb.api.UpdateCollection) needs { std.sys.Fs } fails { Failure } {
     let _ = c.replace(|s: State| -> Result<Next, Failure> {
         let config = try s.config.changed(r)
         match config {
             .Ok(x) => {
                 if r.strict_mode_config is .Some(_) { s.refill() }
-                .Ok(Next { state: s.with_config(x, s.schema, s.next_number), outcome: Outcome { op: .None, failure: .None } })
+                try s.followed_by(s.with_config(x, s.schema, s.next_number), Outcome { op: .None, failure: .None })
             }
             .Err(e) => .Err(e),
         }

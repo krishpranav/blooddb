@@ -8,7 +8,9 @@ namespace blooddb.shard
 pub struct Piece {
     /// The same for as long as the rows are the same.
     pub number: u64,
-    pub segment: std.sync.Shared<blooddb.segment.Segment>,
+    pub segment: blooddb.segment.Segment,
+    /// Whether it has files of its own. The others are only in memory and in the log.
+    pub is_saved: bool,
 }
 
 pub struct View {
@@ -18,12 +20,10 @@ pub struct View {
     pub pieces: Vec<std.sync.Shared<Piece>>,
 }
 
-pub fn drop_piece(move p: Piece) { let Piece { segment, .. } = move p; segment.release() }
-
 pub fn drop_view(move v: View) {
     let View { schema, pieces, .. } = move v
     schema.release()
-    std.Vec.drain_with(move pieces) { move p => p.release_with({ move x => drop_piece(move x) }) }
+    std.Vec.drain_with(move pieces) { move p => p.release() }
 }
 
 /// Lets go of a view after reading it.
@@ -65,16 +65,12 @@ priv fn open_views(views: [Seen<View>], schema: blooddb.segment.Schema, f: |Open
         }
     }
     with_all<Piece>(pieces, |seen: [Seen<Piece>]| -> () {
-        let segments: Vec<Closed<blooddb.segment.Segment>> = []
-        for p in seen { segments.push(Closed<blooddb.segment.Segment> { it: p.it.segment }) }
-        with_all<blooddb.segment.Segment>(segments, |open: [Seen<blooddb.segment.Segment>]| -> () {
-            let parts: Vec<Part> = []
-            for i in 0..open.len() {
-                let op = views[owners[i].to_u64()].it.op
-                parts.push(Part { view_number: owners[i], piece: seen[i].it, table: open[i].it.table(op) })
-            }
-            f(Opened { schema, parts })
-        })
+        let parts: Vec<Part> = []
+        for i in 0..seen.len() {
+            let op = views[owners[i].to_u64()].it.op
+            parts.push(Part { view_number: owners[i], piece: seen[i].it, table: seen[i].it.segment.table(op) })
+        }
+        f(Opened { schema, parts })
     })
 }
 

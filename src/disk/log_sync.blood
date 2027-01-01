@@ -1,0 +1,99 @@
+/// Brings logs to the disk, for many threads at once: whoever comes while another one waits for the
+/// disk is served together with all that came in the meantime.
+namespace blooddb.disk
+
+pub struct LogSync {
+    /// The last entry that was written.
+    priv written: std.sync.Atomic<u64>,
+    /// The last entry that's on the disk together with all before it.
+    priv safe: std.sync.Atomic<u64>,
+    /// The last entry that may have got lost when the disk didn't work. 0 if that never happened.
+    priv lost: std.sync.Atomic<u64>,
+    priv waiting: std.sync.Mutex<Waiting>,
+}
+
+/// What may not be on the disk yet.
+priv linear struct Waiting {
+    /// The logs with entries that may be missing there, the newest one last.
+    files: Vec<std.os.Fd>,
+    /// The folder of a new log, if its name may be missing there.
+    folder: Option<str>,
+}
+
+/// For entries after the one with the number `last`.
+pub fn LogSync.new(last: u64) -> LogSync {
+    LogSync { written: std.sync.Atomic.new<u64>(last), safe: std.sync.Atomic.new<u64>(last), lost: std.sync.Atomic.new<u64>(0), waiting: std.sync.Mutex.new<Waiting>(Waiting { files: Vec.new_linear<std.os.Fd>(), folder: .None }) }
+}
+
+/// Entries go to the new log `path` from now on.
+pub fn LogSync.add(s: LogSync, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? "."
+    let held: Option<std.os.Fd> = .Some(std.sys.Fs.open(path, .WriteOnly)?)
+    std.sync.Mutex.with<Waiting, ()>(s.waiting, |mut w: Waiting| -> () {
+        if std.mem.replace<Option<std.os.Fd>>(mut held, .None) is .Some(f) { w.files.push_linear(move f) }
+        w.folder = .Some(folder.clone())
+    })
+    if move held is .Some(f) { std.sys.Fs.close_quiet(move f) }
+}
+
+/// Notes that an entry was written.
+pub fn LogSync.note(s: LogSync, number: u64) { std.sync.Atomic.store<u64>(s.written, number, .Release) }
+
+/// Whether an entry could have got lost if the system had ended before the last [[LogSync.settle]].
+pub fn LogSync.has_lost(s: LogSync) -> bool { std.sync.Atomic.load<u64>(s.lost, .Acquire) > std.sync.Atomic.load<u64>(s.safe, .Acquire) }
+
+/// Returns when all entries that were written before the call are on the disk.
+pub fn LogSync.finish(s: LogSync) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted = std.sync.Atomic.load<u64>(s.written, .Acquire)
+    if std.sync.Atomic.load<u64>(s.safe, .Acquire) >= wanted { return }
+    std.sync.Mutex.with<Waiting, Result<(), std.sys.IoError>>(s.waiting, |mut w: Waiting| -> Result<(), std.sys.IoError> {
+        if std.sync.Atomic.load<u64>(s.safe, .Acquire) >= wanted { return .Ok(()) }
+        try s.finish_all(mut w)
+    })?
+}
+
+/// Once the disk has failed, trying again proves nothing: the system may have forgotten what it
+/// couldn't write. Only [[LogSync.settle]] helps then.
+priv fn LogSync.finish_all(s: LogSync, mut w: Waiting) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.has_lost() { fail std.sys.IoError { kind: .Other { code: EIO }, path: "" } }
+    let now = std.sync.Atomic.load<u64>(s.written, .Acquire)
+    if (try w.bring_to_disk()) is .Err(e) {
+        std.sync.Atomic.store<u64>(s.lost, now, .Release)
+        fail e
+    }
+    w.folder = .None
+    leave_last(mut w.files)
+    std.sync.Atomic.store<u64>(s.safe, now, .Release)
+}
+
+priv fn Waiting.bring_to_disk(w: Waiting) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..w.files.len() { std.sys.Fs.sync(w.files[i], .Ordered)? }
+    if w.folder is .Some(folder) { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))? }
+}
+
+priv const EIO: i32 = 5
+
+/// Closes all logs but the newest one.
+priv fn leave_last(mut files: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    let old = std.mem.replace<Vec<std.os.Fd>>(mut files, Vec.new_linear<std.os.Fd>())
+    let left = old.len()
+    std.Vec.drain_with(move old) { move f =>
+        left = left - 1
+        if left == 0 { files.push_linear(move f) } else { std.sys.Fs.close_quiet(move f) }
+    }
+}
+
+/// Everything up to the entry `number` is on the disk in another form, so all logs but the newest
+/// one don't matter any more.
+pub fn LogSync.settle(s: LogSync, number: u64) needs { std.sys.Fs } {
+    std.sync.Mutex.with<Waiting, ()>(s.waiting, |mut w: Waiting| -> () {
+        leave_last(mut w.files)
+        if number > std.sync.Atomic.load<u64>(s.safe, .Acquire) { std.sync.Atomic.store<u64>(s.safe, number, .Release) }
+    })
+}
+
+pub fn LogSync.close(move s: LogSync) needs { std.sys.Fs } {
+    let LogSync { waiting, .. } = move s
+    let Waiting { files, .. } = std.sync.Mutex.into_inner<Waiting>(move waiting)
+    std.Vec.drain_with(move files) { move f => std.sys.Fs.close_quiet(move f) }
+}

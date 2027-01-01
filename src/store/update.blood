@@ -24,7 +24,7 @@ pub struct Part { pub shard: u32, pub change: blooddb.shard.Change, priv refused
 
 priv fn trouble(t: blooddb.shard.Trouble) -> Failure { service_error(t.why) }
 
-priv fn Slot.apply(s: Slot, move c: blooddb.shard.Change) -> blooddb.shard.Done needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn Slot.apply(s: Slot, move c: blooddb.shard.Change) -> blooddb.shard.Done needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let held: Option<blooddb.shard.Change> = .Some(move c)
     let done = std.sync.Shared.with<blooddb.shard.Shard, Result<blooddb.shard.Done, blooddb.shard.Trouble>>(s.shard, |x: blooddb.shard.Shard| -> Result<blooddb.shard.Done, blooddb.shard.Trouble> {
         try x.apply(std.mem.replace<Option<blooddb.shard.Change>>(mut held, .None) ?? .Nothing)
@@ -42,7 +42,7 @@ pub fn all_in_one(failures: Vec<Failure>, total: u64) -> Option<Failure> {
 }
 
 /// Carries out a change that is shared out already.
-priv fn State.carry_out(s: State, move parts: Vec<Part>) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } {
+priv fn State.carry_out(s: State, move parts: Vec<Part>) -> Outcome needs { std.sys.Fs, blooddb.disk.Files } {
     let total = parts.len()
     let failures: Vec<Failure> = []
     for p in parts { if p.refused is .Some(r) { failures.push(r.failure.clone()) } }
@@ -88,7 +88,7 @@ priv fn State.writable(s: State, key: blooddb.api.ShardKey) -> u64 fails { Failu
 }
 
 /// Carries out a change. `wrong`: points that can't be stored.
-pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.api.ShardKeySelector>, wrong: [Wrong]) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.api.ShardKeySelector>, wrong: [Wrong]) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let targets = s.targets(key)?
     if targets.len() == 1 { return s.apply_to(s.families[targets[0]], move c, wrong)? }
     let first: Option<Outcome> = .None
@@ -99,7 +99,7 @@ pub fn State.apply(s: State, move c: blooddb.shard.Change, key: Option<blooddb.a
     first ?? Outcome { op: .None, failure: .None }
 }
 
-priv fn State.apply_to(s: State, f: Family, move c: blooddb.shard.Change, wrong: [Wrong]) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+priv fn State.apply_to(s: State, f: Family, move c: blooddb.shard.Change, wrong: [Wrong]) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let parts: Vec<Part> = []
     for (shard, change) in move split(move c, f.ring, f.shards) { parts.push(Part { shard, change }) }
     for w in wrong { refuse(mut parts, f.ring.shard(w.id), w) }
@@ -119,7 +119,7 @@ priv fn refuse(mut parts: Vec<Part>, shard: u32, w: Wrong) {
 }
 
 /// Carries out a change that concerns all shards, whatever keys they belong to.
-pub fn State.apply_to_all(s: State, c: blooddb.shard.Change) -> Outcome needs { std.sys.Fs, blooddb.disk.Pages } fails { Failure } {
+pub fn State.apply_to_all(s: State, c: blooddb.shard.Change) -> Outcome needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     let parts: Vec<Part> = []
     for i in 0..s.slots.len() { parts.push(Part { shard: s.slots[i].number, change: c.clone() }) }
     let outcome = s.carry_out(move parts)

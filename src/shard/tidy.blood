@@ -1,0 +1,70 @@
+/// Merging pieces.
+namespace blooddb.shard
+
+/// Pieces in memory of up to this many bytes are merged at once by whoever made the last of them.
+priv const SMALL: u64 = 262144
+/// So many pieces of about the same size become one.
+priv const GROUP_OF_PIECES: u64 = 8
+
+/// Merges small pieces if there are too many of them. If that doesn't work, they stay as they are.
+fn Shard.tidy(s: Shard, mut w: Writer) needs { std.sys.Fs, blooddb.disk.Files } {
+    loop {
+        let view = s.view_now()
+        let group = small_group(view, w.busy)
+        if group.len() == 0 { let_go(move view); return }
+        let merged = try merge(view, group)
+        match move merged {
+            .Err(e) => { let_go(move view); s.note(.Some(e)); return }
+            .Ok(segment) => {
+                let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+                added.push_linear(std.sync.Shared.new<Piece>(Piece { number: w.new_number(), segment: move segment, is_saved: false }))
+                s.publish(next_view(view, w.op, move added, group, .None))
+                let_go(move view)
+            }
+        }
+    }
+}
+
+/// The numbers of pieces to be merged now, none if there's nothing to do.
+priv fn small_group(view: std.sync.Shared<View>, busy: [u64]) -> Vec<u64> {
+    let groups: Vec<Vec<u64>> = [[], []]
+    open(view, |o: Opened| -> () {
+        for p in o.parts {
+            let size = p.table.segment.parts().len()
+            if size <= SMALL && !p.piece.is_saved && !has_number(busy, p.piece.number) { groups[if size <= SMALL / 8 { 0u64 } else { 1u64 }].push(p.piece.number) }
+        }
+    })
+    for g in groups { if g.len() >= GROUP_OF_PIECES { return g.clone() } }
+    []
+}
+
+/// The open tables of the pieces with these numbers.
+priv fn tables_of(o: Opened, numbers: [u64]) -> Vec<Seen<blooddb.segment.Table>> {
+    let out: Vec<Seen<blooddb.segment.Table>> = []
+    for i in 0..o.parts.len() { if has_number(numbers, o.parts[i].piece.number) { out.push(Seen<blooddb.segment.Table> { it: o.parts[i].table }) } }
+    out
+}
+
+/// The rows of some pieces of a view as one segment.
+priv fn merge(view: std.sync.Shared<View>, numbers: [u64]) -> blooddb.segment.Segment needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let made: Result<blooddb.segment.Segment, Trouble> = .Err(Trouble { why: "nothing to merge" })
+    open(view, |o: Opened| -> () {
+        let tables = tables_of(o, numbers)
+        made = try make<Merged>(Merged.of(tables, o.schema.vectors), o.schema.vectors)
+    })
+    made?
+}
+
+/// What is gone since the change `op` from the pieces `old` of a view, is gone from `new` too. It was
+/// made of them as they were after that change.
+priv fn carry_over(view: std.sync.Shared<View>, old: [u64], new: blooddb.segment.Segment, op: u64) {
+    open(view, |o: Opened| -> () {
+        for p in o.parts {
+            if !has_number(old, p.piece.number) || p.piece.segment.gone_count() == 0 { continue }
+            for row in 0..p.table.count().to_u32() {
+                let at = p.piece.segment.gone_at(row)
+                if at > op { if new.table(at).find(p.table.id(row)) is .Some(there) { let _ = new.mark_gone(there, at) } }
+            }
+        }
+    })
+}

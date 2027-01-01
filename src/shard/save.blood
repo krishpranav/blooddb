@@ -1,0 +1,204 @@
+/// Bringing a shard to the disk. Until then, changes are only in memory and in the log.
+///
+/// The pieces that are only in memory become one piece with a file, and a manifest tells which files
+/// count from now on. Changes go on in the meantime: they go into a new log.
+namespace blooddb.shard
+
+/// A shard as it was after one change, to be saved.
+priv struct Cut {
+    view: std.sync.Shared<View>,
+    op: u64,
+    /// The first log with later changes.
+    log: u64,
+    /// The numbers for the piece and for the file with the gone rows.
+    piece: u64,
+    gone: u64,
+    /// The pieces that are only in memory.
+    memory: Vec<u64>,
+    /// Pieces with files that were replaced before.
+    dropped: Vec<u64>,
+}
+
+/// What was written for a cut.
+priv struct Written {
+    manifest: Manifest,
+    segment: Option<blooddb.segment.Segment>,
+    /// Pieces with files all of whose rows are gone.
+    dead: Vec<u64>,
+}
+
+/// Writes everything that is only in memory and in the log into files of its own. Does nothing if
+/// there is nothing new.
+pub fn Shard.save(s: Shard) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let h = s.home ?? { return }
+    std.sync.Mutex.with<Manifest, Result<(), Trouble>>(s.saved, |mut m: Manifest| -> Result<(), Trouble> { try s.save_while(h, mut m, || -> () { }) })?
+}
+
+/// Saves the shard for somebody who doesn't wait for it. What goes wrong is noted.
+pub fn Shard.save_quietly(s: Shard) needs { std.sys.Fs, blooddb.disk.Files } { if (try s.save()) is .Err(t) { s.note(.Some(t)) } }
+
+/// How many bytes of points are only in memory and in the log.
+pub fn Shard.unsaved(s: Shard) -> u64 {
+    let n = 0u64
+    s.read(|o: Opened| -> () { for p in o.parts { if !p.piece.is_saved { n = n + p.piece.segment.parts().len() } } })
+    n
+}
+
+/// Saves the shard. `meanwhile` is called whenever other threads can change it, so that tests can do
+/// that too.
+fn Shard.save_while(s: Shard, h: Home, mut m: Manifest, meanwhile: () -> ()) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let found = std.sync.Mutex.with<Writer, Result<Option<Cut>, Trouble>>(s.writer, |mut w: Writer| -> Result<Option<Cut>, Trouble> { try s.cut(h, mut w) })
+    match move found {
+        .Err(e) => fail e,
+        .Ok(.None) => (),
+        .Ok(.Some(cut)) => {
+            meanwhile()
+            let written = try write_cut(h, cut)
+            let op = cut.op
+            meanwhile()
+            match move written {
+                .Err(e) => { s.take_back(move cut); fail e }
+                .Ok(x) => {
+                    let Written { manifest, segment, dead } = move x
+                    let old = std.mem.replace<Manifest>(mut m, manifest)
+                    let useless = s.finish_cut(move cut, move segment, dead)
+                    s.sync.settle(op)
+                    h.clean(old, m, useless)
+                }
+            }
+        }
+    }
+}
+
+/// Takes the shard as it is, and starts a new log. None if the files have everything already.
+priv fn Shard.cut(s: Shard, h: Home, mut w: Writer) -> Option<Cut> needs { std.sys.Fs } fails { Trouble } {
+    if !w.is_changed { return .None }
+    let log = w.next
+    s.start_log(h, mut w)?
+    let view = s.view_now()
+    let memory: Vec<u64> = []
+    open(view, |o: Opened| -> () { memory = [p.piece.number for p in o.parts if !p.piece.is_saved] })
+    for n in memory { w.busy.push(n) }
+    let dropped = std.mem.replace<Vec<u64>>(mut w.dropped, [])
+    w.is_changed = false
+    .Some(Cut { view, op: w.op, log, piece: w.new_number(), gone: w.new_number(), memory, dropped })
+}
+
+priv fn write_cut(h: Home, cut: Cut) -> Written needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let made: Result<Written, Trouble> = .Err(Trouble { why: "nothing was written" })
+    open(cut.view, |o: Opened| -> () { made = try h.write_files(o, cut) })
+    let written = match move made {
+        .Ok(x) => move x,
+        .Err(e) => { h.remove([Named { number: cut.piece, kind: "rows" }, Named { number: cut.gone, kind: "gone" }]); fail e }
+    }
+    // If this fails, the new manifest can be there all the same. So the files have to stay.
+    h.write_manifest(written.manifest)?
+    written
+}
+
+/// Writes the files that the next manifest tells of.
+priv fn Home.write_files(h: Home, o: Opened, cut: Cut) -> Written needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let segment = h.write_rows(o, cut)?
+    let (pieces, dead): (Vec<u64>, Vec<u64>) = ([], [])
+    let marks: Vec<(u32, Vec<u32>)> = []
+    for p in o.parts {
+        if !p.piece.is_saved { continue }
+        if p.piece.segment.gone_count() > 0 {
+            let rows: Vec<u32> = [row for row in 0..p.table.count().to_u32() if !p.table.is_visible(row)]
+            if rows.len() == p.table.count() { dead.push(p.piece.number); continue }
+            if rows.len() > 0 { marks.push((pieces.len().to_u32(), rows)) }
+        }
+        pieces.push(p.piece.number)
+    }
+    if segment is .Some(_) { pieces.push(cut.piece) }
+    if marks.len() > 0 { h.write_gone(cut.gone, marks)? }
+    let gone: Option<u64> = if marks.len() > 0 { .Some(cut.gone) } else { .None }
+    Written { manifest: Manifest { format: FORMAT, op: cut.op, log: cut.log, pieces, gone, schema: o.schema.saved() }, segment, dead }
+}
+
+/// The rows that are only in memory as one segment with a file. None if there are none.
+priv fn Home.write_rows(h: Home, o: Opened, cut: Cut) -> Option<blooddb.segment.Segment> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let tables = tables_of(o, cut.memory)
+    let merged = Merged.of(tables, o.schema.vectors)
+    if merged.order.len() == 0 { return .None }
+    .Some(h.write_segment(cut.piece, merged, o.schema.vectors)?)
+}
+
+/// Writes the file with the rows of a piece.
+priv fn Home.write_segment(h: Home, number: u64, rows: Merged, specs: [blooddb.segment.VectorSpec]) -> blooddb.segment.Segment needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(number, "rows")
+    try { write_segment(path, rows, specs)? } catch {
+        std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+}
+
+priv fn write_segment(path: str, rows: Merged, specs: [blooddb.segment.VectorSpec]) -> blooddb.segment.Segment needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.to_file(path)?
+    match try blooddb.segment.write<Merged>(rows, specs, mut w) {
+        .Ok(_) => blooddb.segment.Segment.new(w.finish(.Often)?)?,
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
+/// Writes which rows are gone, for each piece that has any.
+priv fn Home.write_gone(h: Home, number: u64, marks: [(u32, Vec<u32>)]) needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let path = h.path(number, "gone")
+    try { write_marks(path, marks)? } catch {
+        std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+}
+
+priv fn write_marks(path: str, marks: [(u32, Vec<u32>)]) needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.to_file(path)?
+    let failed: Option<std.sys.IoError> = .None
+    for (piece, rows) in marks {
+        w.begin(blooddb.disk.Key { kind: GONE, index: piece })
+        if (try w.add_u32s(rows)) is .Err(e) { failed = .Some(e); break }
+    }
+    if failed is .Some(e) { w.abandon(); fail e }
+    let _ = w.finish(.Seldom)?
+}
+
+/// Puts the new piece in the place of those that were only in memory. Returns the numbers of the
+/// pieces whose files nobody needs any more.
+priv fn Shard.finish_cut(s: Shard, move cut: Cut, move segment: Option<blooddb.segment.Segment>, dead: [u64]) -> Vec<u64> {
+    let Cut { view: old, op, piece, memory, dropped, .. } = move cut
+    let held: Option<blooddb.segment.Segment> = move segment
+    std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
+        let view = s.view_now()
+        let added: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
+        if std.mem.replace<Option<blooddb.segment.Segment>>(mut held, .None) is .Some(x) {
+            carry_over(view, memory, x, op)
+            added.push_linear(std.sync.Shared.new<Piece>(Piece { number: piece, segment: move x, is_saved: true }))
+        }
+        let without = memory.clone()
+        without.append_cloned(dead.to_vec())
+        s.publish(next_view(view, w.op, move added, without, .None))
+        let_go(move view)
+        w.busy = [n for n in w.busy if !memory.contains(n)]
+    })
+    let_go(move old)
+    s.note(.None)
+    dropped.append_cloned(dead.to_vec())
+    dropped
+}
+
+/// Forgets a cut that couldn't be written. The next one will have everything that this one had.
+priv fn Shard.take_back(s: Shard, move cut: Cut) {
+    let Cut { view, memory, dropped, .. } = move cut
+    std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {
+        w.busy = [n for n in w.busy if !memory.contains(n)]
+        w.dropped.append_cloned(dropped)
+        w.is_changed = true
+    })
+    let_go(move view)
+}
+
+/// Removes what the manifest `new` doesn't need any more: older logs, the list of gone rows that
+/// `old` had, and all files of the pieces `useless`.
+priv fn Home.clean(h: Home, old: Manifest, new: Manifest, useless: [u64]) needs { std.sys.Fs } {
+    let all: Option<Vec<Named>> = try h.files()
+    h.remove([f.clone() for f in all ?? [] if (f.kind == "log" && f.number < new.log) || (f.kind == "gone" && old.gone == .Some(f.number)) || has_number(useless, f.number)])
+}
