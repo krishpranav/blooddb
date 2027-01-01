@@ -1,0 +1,14 @@
+[package]
+name = "scores"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+half = "2"
+common = { path = "common" }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 3

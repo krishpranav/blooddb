@@ -1,0 +1,90 @@
+namespace blooddb.math
+
+/// Repeatable numbers between -1 and 1.
+priv fn numbers(seed: u64, count: u64) -> Vec<f32> {
+    let random = std.rand.seeded(seed)
+    [random.range_f32(-1.0f32, 1.0f32) for _ in 0..count]
+}
+
+priv fn stored(v: [f32], number: Number) -> Vec<u8> {
+    let out: Vec<u8> = []
+    encode(v, number, mut out)
+    out
+}
+
+/// The definition, one number at a time, in double precision.
+priv fn plain(metric: Metric, a: [f32], b: [f32]) -> f64 {
+    let (sum, own_a, own_b) = (0.0f64, 0.0f64, 0.0f64)
+    for i in 0..a.len() {
+        let (x, y) = (a[i].to_f64(), b[i].to_f64())
+        sum = sum + match metric { .Euclid => -(x - y) * (x - y), .Manhattan => -(x - y).abs(), _ => x * y }
+        own_a = own_a + x * x
+        own_b = own_b + y * y
+    }
+    if metric == .Cosine { if own_a * own_b == 0.0f64 { 0.0f64 } else { sum / (own_a * own_b).sqrt() } } else { sum }
+}
+
+test "scores match the definition at every length around the block sizes" (seed: u64) {
+    for n in 1u64..100 {
+        let (a, b) = (numbers(seed * 2 + 1, n), numbers(seed * 2 + 2, n))
+        for metric in [Metric.Dot, Metric.Euclid, Metric.Manhattan] {
+            assert (score(metric, .F32, stored(a, .F32), stored(b, .F32)).to_f64() - plain(metric, a, b)).abs() < 0.0001f64
+            assert (score(metric, .F16, stored(a, .F16), stored(b, .F16)).to_f64() - plain(metric, a, b)).abs() < 0.1f64
+        }
+        let (c, d): (Vec<f32>, Vec<f32>) = ([((x + 1.0f32) * 100.0f32).floor() for x in a], [((x + 1.0f32) * 100.0f32).floor() for x in b])
+        for metric in [Metric.Dot, Metric.Euclid, Metric.Manhattan, Metric.Cosine] {
+            let want = plain(metric, c, d)
+            assert (score(metric, .U8, stored(c, .U8), stored(d, .U8)).to_f64() - want).abs() <= want.abs() * 0.000001f64
+        }
+    }
+}
+
+test "a row scores the same alone and in company" (seed: u64) {
+    for number in [Number.F32, Number.F16, Number.U8] {
+        for dim in [1u64, 15, 16, 47, 64, 100] {
+            let bytes = stored([x * 100.0f32 for x in numbers(seed, dim * 11)], number)
+            let rows = Rows { bytes, dim, number }
+            assert rows.len() == 11
+            for metric in [Metric.Dot, Metric.Euclid, Metric.Manhattan, Metric.Cosine] {
+                let ids: Vec<u32> = [7, 3, 9, 0, 1, 1, 10]
+                let scores = Vec.filled<f32>(7, 0.0f32)
+                score_each(metric, rows.row(2), rows, ids, mut scores)
+                for i in 0u64..7 { assert scores[i].to_bits() == score(metric, number, rows.row(2), rows.row(ids[i])).to_bits() }
+            }
+        }
+    }
+}
+
+test "stored numbers can be read back" {
+    let v = [0.5f32, -2.0f32, 3.75f32, 300.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let out = Vec.filled<f32>(9, 0.0f32)
+    decode(stored(v, .F32), .F32, mut out)
+    assert out == v.to_vec()
+    decode(stored(v, .F16), .F16, mut out)
+    assert out == v.to_vec()
+    decode(stored(v, .U8), .U8, mut out)
+    assert out == [0.0f32, 0.0f32, 3.0f32, 255.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32].to_vec()
+}
+
+test "scaling gives length 1, leaves zero alone and is stable" (seed: u64) {
+    for n in [5u64, 15, 16, 17, 100, 1536] {
+        for scale in [1.0f32, 0.01f32, 1000.0f32, 9.0e24f32] {
+            let v: Vec<f32> = [x * scale for x in numbers(seed, n)]
+            normalize(mut v)
+            assert (dot(v, v) - 1.0f32).abs() < 0.00001f32
+            let again = v.clone()
+            normalize(mut again)
+            assert again == v
+        }
+        let zero = Vec.filled<f32>(n, 0.0f32)
+        normalize(mut zero)
+        assert zero.all(|x: f32| x == 0.0f32)
+    }
+}
+
+test "shown scores can be turned back" {
+    for metric in [Metric.Dot, Metric.Euclid, Metric.Manhattan, Metric.Cosine] {
+        assert (shown_score(metric, inner_score(metric, 1.5f32)) - 1.5f32).abs() < 0.000001f32
+    }
+    assert shown_score(.Euclid, -4.0f32) == 2.0f32
+}

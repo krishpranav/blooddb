@@ -1,0 +1,57 @@
+namespace blooddb.disk
+
+priv fn fill(mut w: PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.begin(Key { kind: 1 })
+    w.add([1u8, 2u8, 3u8])?
+    w.begin(Key { kind: 2, index: 7 })
+    w.add_u32s([5u32, 6u32])?
+    w.add_u64s([7u64])?
+    w.begin(Key { kind: 3 })
+    // Larger than the writer's buffer.
+    for i in 0u64..5 { w.add(Vec.filled<u8>(1500000, i.to_u8()))? }
+    w.add(Vec.filled<u8>(5000000, 9u8))?
+}
+
+priv fn write_some(move writer: PartsWriter) -> Parts needs { std.sys.Fs, Pages } fails { std.sys.IoError, Damaged } {
+    let w = writer
+    match try fill(mut w) {
+        .Ok(_) => w.finish(.Often)?,
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
+priv fn check_some(p: Parts) {
+    assert p.get(Key { kind: 1 }).to_vec() == [1u8, 2u8, 3u8].to_vec()
+    let two = p.get(Key { kind: 2, index: 7 })
+    assert two.len() == 16 && std.bytes.load_u32_le(two, 4) == 6 && std.bytes.load_u64_le(two, 8) == 7
+    let three = p.get(Key { kind: 3 })
+    assert three.len() == 12500000
+    for i in 0u64..5 { assert three[i * 1500000] == i.to_u8() && three[i * 1500000 + 1499999] == i.to_u8() }
+    assert three[12499999] == 9u8
+    assert p.has(Key { kind: 1 }) && !p.has(Key { kind: 2 }) && p.get(Key { kind: 2 }).len() == 0
+}
+
+test "parts come back the same from memory and from a file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Pages } {
+        check_some(write_some(PartsWriter.in_memory(0))?)
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let path = "${folder.path()}/parts"
+        check_some(write_some(PartsWriter.to_file(path)?)?)
+        // The file stays usable after it is deleted.
+        let again = Parts.new(Block.open(path, .Seldom)?)?
+        std.sys.Fs.remove(path)?
+        check_some(again)
+    }
+}
+
+test "damaged files are refused" {
+    let whole = provide { std.sys.SystemFs, Pages } { write_some(PartsWriter.in_memory(0))? }
+    let bytes = whole.block.view_of().to_vec()
+    assert (try Parts.new(Block.kept(bytes[0..bytes.len() - 1].to_vec()))) is .Err(_)
+    assert (try Parts.new(Block.kept([]))) is .Err(_)
+    let wrong = bytes.clone()
+    let at = wrong.len() - 40
+    wrong[at] = wrong[at] ^ 1u8
+    assert (try Parts.new(Block.kept(wrong))) is .Err(_)
+}

@@ -4,7 +4,7 @@ namespace blooddb.graph
 
 /// The groups of identical rows among `ids`, as places in `ids`. Each group has at least two
 /// places, in rising order, and the groups are ordered by their first place.
-priv fn find_copies(codes: blooddb.codes.Codes, rows: [f32], dim: u64, ids: [u32]) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+priv fn find_copies(codes: blooddb.codes.Codes, rows: blooddb.math.Rows, ids: [u32]) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
     let keyed = Vec.filled<(u64, u32)>(ids.len(), (0u64, 0u32))
     std.tasks.par_for_chunks_mut(mut keyed.view_of_mut(), 1024, |task: u64, mut part: [(u64, u32)]| -> () {
         for i in 0..part.len() {
@@ -18,7 +18,7 @@ priv fn find_copies(codes: blooddb.codes.Codes, rows: [f32], dim: u64, ids: [u32
     while from < keyed.len() {
         let to = from + 1
         while to < keyed.len() && keyed[to].0 == keyed[from].0 { to = to + 1 }
-        if to - from > 1 { split_run([k.1 for k in keyed[from..to]], rows, dim, ids, mut groups) }
+        if to - from > 1 { split_run([k.1 for k in keyed[from..to]], rows, ids, mut groups) }
         from = to
     }
     groups.sort_unstable_by { a, b => a[0].cmp(b[0]) }
@@ -26,15 +26,13 @@ priv fn find_copies(codes: blooddb.codes.Codes, rows: [f32], dim: u64, ids: [u32
 }
 
 /// Adds the groups of truly identical rows in a run of places with the same hash.
-priv fn split_run(move run: Vec<u32>, rows: [f32], dim: u64, ids: [u32], mut groups: Vec<Vec<u32>>) {
+priv fn split_run(move run: Vec<u32>, rows: blooddb.math.Rows, ids: [u32], mut groups: Vec<Vec<u32>>) {
     while run.len() > 1 {
-        let first = blooddb.math.row(rows, dim, ids[run[0].to_u64()])
+        let first = rows.row(ids[run[0].to_u64()])
         let (same, others): (Vec<u32>, Vec<u32>) = ([], [])
         for place in run {
-            if blooddb.math.row(rows, dim, ids[place.to_u64()]) == first { same.push(place) } else { others.push(place) }
+            if rows.row(ids[place.to_u64()]) == first { same.push(place) } else { others.push(place) }
         }
-        // A vector with a value that isn't a number doesn't even equal itself.
-        if same.len() == 0 { others = others[1..].to_vec() }
         if same.len() > 1 { groups.push(same) }
         run = others
     }

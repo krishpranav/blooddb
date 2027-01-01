@@ -1,0 +1,131 @@
+/// Scores of vectors in every kind of number.
+namespace blooddb.math
+
+/// The score of two stored vectors. Higher is nearer.
+pub fn score(metric: Metric, number: Number, x: [u8], y: [u8]) -> f32 requires x.len() == y.len() {
+    match number {
+        .F32 => match metric {
+            .Euclid => one_pair(.Euclid, x, y),
+            .Manhattan => one_pair(.Manhattan, x, y),
+            _ => one_pair(.Dot, x, y)
+        },
+        .F16 => halves(metric, x, y),
+        .U8 => whole_numbers(metric, x, y)
+    }
+}
+
+/// The scores of `x` with each row in `ids`, written to the front of `out`. `x` is stored like the
+/// rows. The score of a row is the same in every company.
+pub fn score_each(metric: Metric, x: [u8], rows: Rows, ids: [u32], mut out: [f32]) requires out.len() >= ids.len() && x.len() == rows.stride() {
+    if rows.number != .F32 {
+        for i in 0..ids.len() { out[i] = score(metric, rows.number, x, rows.row(ids[i])) }
+        return
+    }
+    match metric {
+        .Euclid => euclid_floats(x, rows, ids, mut out),
+        .Manhattan => manhattan_floats(x, rows, ids, mut out),
+        _ => dot_floats(x, rows, ids, mut out)
+    }
+}
+
+/// The score as the API shows it: distances are positive there.
+pub fn shown_score(metric: Metric, score: f32) -> f32 {
+    match metric { .Euclid => score.abs().sqrt(), .Manhattan => score.abs(), .Dot | .Cosine => score }
+}
+
+/// The inner score of a shown one.
+pub fn inner_score(metric: Metric, shown: f32) -> f32 {
+    match metric { .Euclid => -(shown * shown), .Manhattan => -shown, .Dot | .Cosine => shown }
+}
+
+/// Bytes per step of the loop over 16-bit floats, and per register.
+priv const HALF_STEP: u64 = 64
+
+@inline(always)
+priv fn more_halves(metric: Metric, x: simd<f16, 8>, y: simd<f16, 8>, sum: simd<f16, 8>) -> simd<f16, 8> {
+    match metric {
+        .Euclid => { let gap = x - y; std.simd.f16x8.fma(gap, gap, sum) }
+        .Manhattan => sum + std.simd.f16x8.abs(x - y),
+        _ => std.simd.f16x8.fma(x, y, sum)
+    }
+}
+
+/// The score of two vectors of 16-bit floats.
+priv fn halves(metric: Metric, x: [u8], y: [u8]) -> f32 {
+    let i = 0u64
+    let total = 0.0f32
+    let is_long = x.len() >= SHORT * 2
+    if is_long {
+        let zero = std.simd.f16x8.splat(0.0f32.to_f16())
+        let (a, b, c, d) = (zero, zero, zero, zero)
+        while i + HALF_STEP <= x.len() {
+            a = more_halves(metric, std.simd.f16x8.load(x, i), std.simd.f16x8.load(y, i), a)
+            b = more_halves(metric, std.simd.f16x8.load(x, i + 16), std.simd.f16x8.load(y, i + 16), b)
+            c = more_halves(metric, std.simd.f16x8.load(x, i + 32), std.simd.f16x8.load(y, i + 32), c)
+            d = more_halves(metric, std.simd.f16x8.load(x, i + 48), std.simd.f16x8.load(y, i + 48), d)
+            i = i + HALF_STEP
+        }
+        let sum = std.simd.f32x4.splat(0.0f32)
+        for part in [a, b, c, d] {
+            let wide = std.simd.f16x8.to_array(part)
+            for from in [4u64, 0u64] {
+                sum = sum + std.simd.f32x4.from_array([wide[from].to_f32(), wide[from + 1].to_f32(), wide[from + 2].to_f32(), wide[from + 3].to_f32()])
+            }
+        }
+        total = add_lanes(sum)
+    }
+    for k in i / 2..x.len() / 2 {
+        let (a, b) = (half_at(x, k).to_f32(), half_at(y, k).to_f32())
+        // Qdrant's code for long vectors is in C, which rounds each difference to 16 bits.
+        let gap = if is_long { (a - b).to_f16().to_f32() } else { a - b }
+        total = total + match metric { .Euclid => gap * gap, .Manhattan => gap.abs(), _ => a * b }
+    }
+    if metric is .Euclid | .Manhattan { -total } else { total }
+}
+
+/// What two vectors of whole numbers have in common: the sums of products and of squares, as `f32`,
+/// first over whole registers and then over the rest.
+@overflow(wrap)
+priv fn product_sum(x: [u8], y: [u8]) -> f32 {
+    let sum = std.simd.u32x4.splat(0u32)
+    let i = 0u64
+    while i + REGISTER <= x.len() {
+        sum = std.simd.u8x16.udot(sum, std.simd.u8x16.load(x, i), std.simd.u8x16.load(y, i))
+        i = i + REGISTER
+    }
+    let left = 0u32
+    for k in i..x.len() { left = left + x[k].to_u32() * y[k].to_u32() }
+    std.simd.u32x4.reduce_add(sum).to_f32() + left.to_f32()
+}
+
+@overflow(wrap)
+priv fn gap_sum(x: [u8], y: [u8], is_squared: bool) -> f32 {
+    let sum = std.simd.u32x4.splat(0u32)
+    let one = std.simd.u8x16.splat(1u8)
+    let i = 0u64
+    while i + REGISTER <= x.len() {
+        let (a, b) = (std.simd.u8x16.load(x, i), std.simd.u8x16.load(y, i))
+        let gap = std.simd.u8x16.max(a, b) - std.simd.u8x16.min(a, b)
+        sum = std.simd.u8x16.udot(sum, gap, if is_squared { gap } else { one })
+        i = i + REGISTER
+    }
+    let left = 0u32
+    for k in i..x.len() {
+        let gap = std.num.max<u8>(x[k], y[k]).to_u32() - std.num.min<u8>(x[k], y[k]).to_u32()
+        left = left + if is_squared { gap * gap } else { gap }
+    }
+    std.simd.u32x4.reduce_add(sum).to_f32() + left.to_f32()
+}
+
+/// The score of two vectors of whole numbers from 0 to 255.
+priv fn whole_numbers(metric: Metric, x: [u8], y: [u8]) -> f32 {
+    match metric {
+        .Dot => product_sum(x, y),
+        .Euclid => -gap_sum(x, y, true),
+        .Manhattan => -gap_sum(x, y, false),
+        .Cosine => {
+            let squares = product_sum(x, x) * product_sum(y, y)
+            if squares == 0.0f32 { 0.0f32 } else { product_sum(x, y) / squares.sqrt() }
+        }
+    }
+}

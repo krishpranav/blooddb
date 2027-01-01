@@ -1,7 +1,147 @@
+/// Comparing vectors: the innermost loops of every search.
+///
+/// Sums are added up in the same order as Qdrant adds them on ARM processors. Rounding then happens
+/// at the same places, so a score is the same number in both, to the last digit.
 namespace blooddb.math
 
-/// How two vectors are compared. Cosine similarity is `Dot` over vectors scaled to length 1.
+/// How two vectors are compared.
 ///
 /// Inside the search engine a higher score is always nearer, so distances are made negative.
+/// Cosine similarity of `F32` and `F16` vectors is `Dot`, over vectors scaled to length 1.
 @derive(Eq, Show, Copy)
-pub enum Metric { Dot, Euclid, Manhattan }
+pub enum Metric { Dot, Euclid, Manhattan, Cosine }
+
+/// How the numbers of stored vectors are written, lowest byte first.
+@derive(Eq, Show, Copy)
+pub enum Number { F32, F16, U8 }
+
+/// Bytes per number.
+@inline
+pub fn Number.size(n: Number) -> u64 { match n { .F32 => 4, .F16 => 2, .U8 => 1 } }
+
+/// Vectors of `dim` numbers each, stored one after another.
+pub struct Rows {
+    pub bytes: [u8],
+    pub dim: u64,
+    pub number: Number,
+    /// Whether [[Rows.read]] scales vectors to length 1. Whole numbers can't be stored that way, so
+    /// for cosine similarity they are scaled when they are read.
+    pub is_scaled: bool = false,
+}
+
+@inline
+pub fn Rows.stride(r: Rows) -> u64 { r.dim * r.number.size() }
+@inline
+pub fn Rows.len(r: Rows) -> u64 { r.bytes.len() / std.num.max<u64>(r.stride(), 1) }
+
+/// The bytes of row `id`.
+@inline
+pub fn Rows.row(r: Rows, id: u32) -> [u8] {
+    let at = id.to_u64() * r.stride()
+    r.bytes[at..at + r.stride()]
+}
+
+/// Writes the numbers of row `id` to `out`.
+pub fn Rows.read(r: Rows, id: u32, mut out: [f32]) requires out.len() == r.dim {
+    decode(r.row(id), r.number, mut out)
+    if r.is_scaled { normalize(mut out) }
+}
+
+/// Writes stored numbers as floats.
+pub fn decode(bytes: [u8], number: Number, mut out: [f32]) requires bytes.len() == out.len() * number.size() {
+    let i = 0u64
+    let n = out.len()
+    match number {
+        .F32 => {
+            while i + 8 <= n {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load(bytes, i * 4), mut out, i)
+                i = i + 8
+            }
+            while i < n { out[i] = float_at(bytes, i); i = i + 1 }
+        }
+        .F16 => while i < n { out[i] = half_at(bytes, i).to_f32(); i = i + 1 },
+        .U8 => while i < n { out[i] = bytes[i].to_f32(); i = i + 1 }
+    }
+}
+
+/// Appends `v` as stored numbers. Whole numbers are cut off and kept between 0 and 255.
+pub fn encode(v: [f32], number: Number, mut out: Vec<u8>) {
+    let at = out.len()
+    out.resize_u8(at + v.len() * number.size(), 0u8)
+    encode_into(v, number, mut out[at..])
+}
+
+/// [[encode]] over existing bytes.
+pub fn encode_into(v: [f32], number: Number, mut out: [u8]) requires out.len() == v.len() * number.size() {
+    let i = 0u64
+    let n = v.len()
+    match number {
+        .F32 => {
+            while i + 8 <= n {
+                std.simd.f32x8.store(std.simd.f32x8.load_slice(v, i), mut out, i * 4)
+                i = i + 8
+            }
+            while i < n { std.bytes.store_u32_le_slice(mut out, i * 4, v[i].to_bits()); i = i + 1 }
+        }
+        .F16 => while i < n {
+            let half = v[i].to_f16().to_bits()
+            out[i * 2] = (half & 0xFF).to_u8()
+            out[i * 2 + 1] = (half >> 8).to_u8()
+            i = i + 1
+        },
+        .U8 => while i < n { out[i] = v[i].to_u8(); i = i + 1 }
+    }
+}
+
+@inline
+priv fn float_at(bytes: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) }
+@inline
+priv fn half_at(bytes: [u8], i: u64) -> f16 { std.f16.from_bits(bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)) }
+
+/// Scales `v` to length 1, which turns cosine similarity into a plain dot product. A zero vector
+/// has no direction and is left as it is, and so is one that has length 1 already: scaling it again
+/// would change its last digits.
+pub fn normalize(mut v: [f32]) {
+    let is_long = v.len() >= SHORT
+    let square = if is_long { square_long(v) } else {
+        let sum = 0.0f32
+        for x in v { sum = sum + x * x }
+        sum
+    }
+    if square == std.f32.from_bits(0x7F80_0000) { normalize_wide(mut v); return }
+    if square < 1.1920929e-7f32 || (square - 1.0f32).abs() <= 1.0e-6f32 { return }
+    let length = square.sqrt()
+    if is_long {
+        let factor = 1.0f32 / length
+        for i in 0..v.len() { v[i] = v[i] * factor }
+    } else {
+        for i in 0..v.len() { v[i] = v[i] / length }
+    }
+}
+
+/// [[normalize]] for vectors whose squared length is too large for an `f32`.
+priv fn normalize_wide(mut v: [f32]) {
+    let square = 0.0f64
+    for x in v { square = square + x.to_f64() * x.to_f64() }
+    let length = square.sqrt()
+    for i in 0..v.len() { v[i] = (v[i].to_f64() / length).to_f32() }
+}
+
+/// The dot product of `v` with itself, added up as Qdrant does it before scaling.
+priv fn square_long(v: [f32]) -> f32 {
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    let i = 0u64
+    while i + 16 <= v.len() {
+        let (w, x) = (std.simd.f32x4.load_slice(v, i), std.simd.f32x4.load_slice(v, i + 4))
+        let (y, z) = (std.simd.f32x4.load_slice(v, i + 8), std.simd.f32x4.load_slice(v, i + 12))
+        a = std.simd.f32x4.fma(w, w, a)
+        b = std.simd.f32x4.fma(x, x, b)
+        c = std.simd.f32x4.fma(y, y, c)
+        d = std.simd.f32x4.fma(z, z, d)
+        i = i + 16
+    }
+    let sum = add_lanes((a + b) + (c + d))
+    while i < v.len() { sum = sum + v[i] * v[i]; i = i + 1 }
+    sum
+}

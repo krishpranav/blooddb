@@ -1,0 +1,74 @@
+/// Graphs as parts of a file.
+namespace blooddb.graph
+
+/// The kinds of parts a graph has. The index of a part is 16 times the number of the vectors it is for,
+/// plus 0 for the bottom layer, 1 for the layer above it, and so on.
+priv const HEAD: u32 = 40
+priv const LINKS: u32 = 41
+priv const BELOW: u32 = 42
+/// The guides of a layer's own nodes, side by side.
+priv const GUIDES: u32 = 43
+priv const LAYERS_MOST: u32 = 16
+
+/// The guides of some of the nodes, in the order of `ids`.
+priv fn guides_of(guide: Guide, ids: [u32]) -> Vec<u8> {
+    match guide {
+        .Sketched(s) => s.part(ids),
+        .Exact(rows) => {
+            let out = Vec.with_capacity_u8(ids.len() * rows.stride())
+            for id in ids { out.push_bytes(rows.row(id)) }
+            out
+        }
+    }
+}
+
+/// The guide `guide`, but for other nodes, whose bytes are `bytes`.
+priv fn guide_like(guide: Guide, bytes: [u8]) -> Guide {
+    match guide {
+        .Sketched(s) => .Sketched(blooddb.sketch.Sketches { frame: s.frame, records: bytes }),
+        .Exact(rows) => .Exact(blooddb.math.Rows { bytes, dim: rows.dim, number: rows.number, is_scaled: rows.is_scaled })
+    }
+}
+
+/// Writes `g`, whose nodes are guided by `guide`, as the graph of the vectors with the number `vectors`.
+pub fn Built.write(g: Built, mut w: blooddb.disk.PartsWriter, vectors: u32, guide: Guide) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = vectors * LAYERS_MOST
+    w.begin(blooddb.disk.Key { kind: HEAD, index: base })
+    w.add_u64s([g.entry.to_u64(), g.upper.len(), g.bottom.degree, if g.upper.len() > 0 { g.upper[0].degree } else { 0u64 }])?
+    w.begin(blooddb.disk.Key { kind: LINKS, index: base })
+    w.add_u32s(g.bottom.links)?
+    for i in 0..g.upper.len() {
+        let index = base + (g.upper.len() - i).to_u32()
+        w.begin(blooddb.disk.Key { kind: LINKS, index })
+        w.add_u32s(g.upper[i].links)?
+        w.begin(blooddb.disk.Key { kind: BELOW, index })
+        w.add_u32s(g.upper[i].below)?
+        w.begin(blooddb.disk.Key { kind: GUIDES, index })
+        w.add(guides_of(guide, g.ids_of(i)))?
+    }
+}
+
+/// The graph of the vectors with the number `vectors`, if they have one.
+pub fn open(parts: view blooddb.disk.Parts, vectors: u32, guide: Guide) -> Option<Index> {
+    let base = vectors * LAYERS_MOST
+    let head = parts.get(blooddb.disk.Key { kind: HEAD, index: base })
+    if head.len() < 32 { return .None }
+    let count = std.bytes.load_u64_le(head, 8)
+    let none: [u8] = head[0..0]
+    let upper: Vec<(Layer, Guide)> = Vec.with_capacity<(Layer, Guide)>(count)
+    for i in 0..count {
+        let index = base + (count - i).to_u32()
+        let layer = Layer {
+            degree: std.bytes.load_u64_le(head, 24),
+            links: parts.get(blooddb.disk.Key { kind: LINKS, index }),
+            below: parts.get(blooddb.disk.Key { kind: BELOW, index }),
+        }
+        upper.push((layer, guide_like(guide, parts.get(blooddb.disk.Key { kind: GUIDES, index }))))
+    }
+    .Some(Index {
+        bottom: Layer { degree: std.bytes.load_u64_le(head, 16), links: parts.get(blooddb.disk.Key { kind: LINKS, index: base }), below: none },
+        guide,
+        upper,
+        entry: std.bytes.load_u64_le(head, 0).to_u32(),
+    })
+}

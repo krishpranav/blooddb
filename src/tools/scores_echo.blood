@@ -1,0 +1,69 @@
+/// Prints the scores of repeatable vectors, to be compared with `tests/scores`, which prints those of
+/// Qdrant's own functions.
+namespace blooddb.tools.scores
+
+priv fn numbers(seed: u64, count: u64) -> Vec<f32> {
+    let state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15u64) | 1
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out.push(((state >> 40).to_f64() / 8388608.0f64 - 1.0f64).to_f32())
+    }
+    out
+}
+
+priv fn show(mut out: Vec<u8>, kind: str, n: u64, x: f32) {
+    out.push_str("$kind $n ")
+    out.push_hex(x.to_bits().to_u64(), 8, .Lower)
+    out.push_str("\n")
+}
+
+/// The score of `x` with `y`, which has to be the same when it is one of many.
+priv fn score_of(metric: blooddb.math.Metric, number: blooddb.math.Number, x: [u8], y: [u8], dim: u64) -> f32 {
+    let copies: Vec<u8> = []
+    for _ in 0..5 { copies.push_bytes(y) }
+    let scores = Vec.filled<f32>(5, 0.0f32)
+    blooddb.math.score_each(metric, x, blooddb.math.Rows { bytes: copies, dim, number }, [0, 1, 2, 3, 4], mut scores)
+    let one = blooddb.math.score(metric, number, x, y)
+    if scores.all(|s: f32| s.to_bits() == one.to_bits()) { one } else { -12345.0f32 }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    let sizes: Vec<u64> = [n for n in 1u64..131]
+    for n in [200u64, 256, 384, 768, 1000, 1024, 1536] { sizes.push(n) }
+    for n in sizes {
+        let (a, b) = (numbers(n * 2 + 1, n), numbers(n * 2 + 2, n))
+        let (x, y): (Vec<u8>, Vec<u8>) = ([], [])
+        blooddb.math.encode(a, .F32, mut x)
+        blooddb.math.encode(b, .F32, mut y)
+        show(mut out, "dot", n, score_of(.Dot, .F32, x, y, n))
+        show(mut out, "euclid", n, score_of(.Euclid, .F32, x, y, n))
+        show(mut out, "manhattan", n, score_of(.Manhattan, .F32, x, y, n))
+        for scale in [1.0f32, 1.0e-9f32, 9.0e24f32, 0.0f32] {
+            let v: Vec<f32> = [p * scale for p in a]
+            blooddb.math.normalize(mut v)
+            let sum = 0u32
+            for p in v { sum = sum.wrapping_mul(31u32).wrapping_add(p.to_bits()) }
+            out.push_str("scaled $n ")
+            out.push_hex(sum.to_u64(), 8, .Lower)
+            out.push_str("\n")
+        }
+        let (p, q): (Vec<u8>, Vec<u8>) = ([], [])
+        blooddb.math.encode(a, .F16, mut p)
+        blooddb.math.encode(b, .F16, mut q)
+        show(mut out, "half dot", n, score_of(.Dot, .F16, p, q, n))
+        show(mut out, "half euclid", n, score_of(.Euclid, .F16, p, q, n))
+        show(mut out, "half manhattan", n, score_of(.Manhattan, .F16, p, q, n))
+        let (r, s): (Vec<u8>, Vec<u8>) = ([], [])
+        blooddb.math.encode([(k + 1.0f32) * 140.0f32 for k in a], .U8, mut r)
+        blooddb.math.encode([(k + 1.0f32) * 140.0f32 for k in b], .U8, mut s)
+        show(mut out, "whole dot", n, score_of(.Dot, .U8, r, s, n))
+        show(mut out, "whole euclid", n, score_of(.Euclid, .U8, r, s, n))
+        show(mut out, "whole manhattan", n, score_of(.Manhattan, .U8, r, s, n))
+        show(mut out, "whole cosine", n, score_of(.Cosine, .U8, r, s, n))
+    }
+    std.sys.Stdio.write_out(out.into_str_lossy())?
+}

@@ -5,6 +5,17 @@ priv fn noise(seed: u64, count: u64) -> Vec<f32> {
     [random.range_f32(-1.0f32, 1.0f32) for _ in 0..count]
 }
 
+/// `floats` as stored rows.
+priv fn stored(floats: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    blooddb.math.encode(floats, .F32, mut out)
+    out
+}
+
+priv fn codes_of(floats: [f32], dim: u64, metric: blooddb.math.Metric) -> Codes needs { std.tasks.Tasks } {
+    Codes.from_rows(blooddb.math.Rows { bytes: stored(floats), dim, number: .F32 }, metric)
+}
+
 /// The score of two rows by the definition, in the form the engine uses: higher is nearer.
 priv fn true_score(rows: [f32], dim: u64, metric: blooddb.math.Metric, a: u64, b: u64) -> f32 {
     let sum = 0.0f64
@@ -22,7 +33,7 @@ test "codes score pairs almost like the vectors they stand for" (seed: u64) {
         for metric in [blooddb.math.Metric.Dot, blooddb.math.Metric.Euclid] {
             let rows = noise(seed, dim * 9)
             provide { std.tasks.PoolTasks } {
-                let c = Codes.from_rows(rows, dim, metric)
+                let c = codes_of(rows, dim, metric)
                 assert c.len() == 9
                 let out = Vec.filled<f32>(8, 0.0f32)
                 c.score_eight(0, first_ids(9)[1..9], mut out)
@@ -40,7 +51,7 @@ test "nearest_within finds what comparing every pair finds" (seed: u64) {
         let dim = 24u64
         let rows = noise(seed + count, count * dim)
         provide { std.tasks.PoolTasks } {
-            let c = Codes.from_rows(rows, dim, .Euclid)
+            let c = codes_of(rows, dim, .Euclid)
             let g = Group.new(c.stride())
             g.fill(c, first_ids(count))
             let found = nearest_within(g, 5)
@@ -71,7 +82,7 @@ test "nearest_among ranks the rows of another group" (seed: u64) {
     let dim = 40u64
     let rows = noise(seed + 9, 150 * dim)
     provide { std.tasks.PoolTasks } {
-        let c = Codes.from_rows(rows, dim, .Dot)
+        let c = codes_of(rows, dim, .Dot)
         let (g, others) = (Group.new(c.stride()), Group.new(c.stride()))
         g.fill(c, first_ids(70))
         let ids: Vec<u32> = [(i * 3).to_u32() for i in 0u64..50]
@@ -91,7 +102,7 @@ test "nearest_among ranks the rows of another group" (seed: u64) {
 test "a group can be filled again with fewer rows" {
     let rows = noise(4, 100 * 16)
     provide { std.tasks.PoolTasks } {
-        let c = Codes.from_rows(rows, 16, .Dot)
+        let c = codes_of(rows, 16, .Dot)
         let g = Group.new(c.stride())
         g.fill(c, first_ids(100))
         g.fill(c, first_ids(3))
@@ -109,7 +120,7 @@ test "zero, infinite and broken vectors score nothing instead of failing" {
     let nan = std.f32.from_bits(0x7FC0_0000)
     let rows = [0.0f32, 0.0f32, inf, 1.0f32, nan, 1.0f32, 1.0f32, 2.0f32]
     provide { std.tasks.PoolTasks } {
-        let c = Codes.from_rows(rows, 2, .Dot)
+        let c = codes_of(rows, 2, .Dot)
         let out = Vec.filled<f32>(8, 0.0f32)
         c.score_eight(3, [0u32, 1u32, 2u32, 3u32], mut out)
         assert out[0] == 0.0f32 && out[1] == 0.0f32
