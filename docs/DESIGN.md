@@ -259,6 +259,16 @@ a body, and as long as `http_keep_alive_timeout_sec` says between two requests (
 Answers of 4 KiB and more are compressed if the client takes that (`src/rest/coding.blood`). On the same computer that costs more
 time than it saves, so it's only done for those who ask for it, at the fastest level of each method.
 
+## Who may do what
+
+If a server has keys, every request first turns into a visitor with rights, before anybody looks at its body (`src/access`). A key gives
+rights for everything or for reading. A token is a text that says what its owner may do, signed with a secret of the server; the
+signature is checked before anything that the token says is believed.
+
+A handler gets a collection only for a `Pass`, and it gets that only by asking the visitor's rights. So a handler that forgets to ask
+doesn't compile, and a test walks through all addresses with every kind of rights. Lists leave out what the
+visitor may not see.
+
 ## Telling how it goes
 
 Each thread that answers requests counts them in a table of its own, by address, status and collection, with the time they took
