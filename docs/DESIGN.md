@@ -268,3 +268,8 @@ index of vectors. `/collections/NAME/optimizations` shows them, together with th
 
 Every part of a file knows how many of its bytes are in the system's cache, as the system can tell that for mapped pages
 (`mincore`). `/collections/NAME/memory` adds them up for vectors, indexes, payloads and ids.
+
+Requests that take 50 ms or longer are remembered, the 32 slowest of each kind (`src/watch/slow.blood`). Their bodies are shortened
+first: a vector becomes its length, and a payload the names of its fields. So the same search with other vectors is one entry with
+a count. If a search takes longer than `service.slow_query_secs`, its filters are compared with the indexes of the
+collection, by the same rules that strict mode uses, and `/issues` tells which ones are missing.
