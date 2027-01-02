@@ -1,0 +1,116 @@
+/// How lines look.
+namespace blooddb.log
+
+/// The form of lines: for people, in colours or without, or as JSON for programs.
+@derive(Copy, Eq, Show)
+pub enum Form { Plain, Coloured, Json }
+
+priv const MICROSECOND: u64 = 1000
+
+/// Appends `x` with at least `width` digits.
+priv fn push_digits(mut out: std.bytes.Bytes, x: u64, width: u64) {
+    let least = 1u64
+    for _ in 1..width { least = least * 10; if x < least { out.push_byte('0') } }
+    out.push_u64(x)
+}
+
+/// Appends a moment like `2027-01-02T05:18:34.956168Z`. `offset`: how many seconds the clock here is ahead of UTC.
+fn push_moment(mut out: std.bytes.Bytes, t: std.time.Timestamp, offset: i64) {
+    let d = std.time.at_offset(t, offset)
+    push_digits(mut out, d.date.year.to_u64(), 4)
+    out.push_byte('-')
+    push_digits(mut out, d.date.month.to_u64(), 2)
+    out.push_byte('-')
+    push_digits(mut out, d.date.day.to_u64(), 2)
+    out.push_byte('T')
+    push_digits(mut out, d.time.hour.to_u64(), 2)
+    out.push_byte(':')
+    push_digits(mut out, d.time.minute.to_u64(), 2)
+    out.push_byte(':')
+    push_digits(mut out, d.time.second.to_u64(), 2)
+    out.push_byte('.')
+    push_digits(mut out, d.time.nano.to_u64() / MICROSECOND, 6)
+    if offset == 0 { out.push_byte('Z'); return }
+    let minutes = offset.unsigned_abs() / 60
+    out.push_byte(if offset < 0 { '-' } else { '+' })
+    push_digits(mut out, minutes / 60, 2)
+    out.push_byte(':')
+    push_digits(mut out, minutes % 60, 2)
+}
+
+/// Appends a text that stays on one line and can't do anything to a terminal, whoever it came from.
+priv fn push_harmless(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    let from = 0u64
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && b != 127 { continue }
+        out.push_bytes(bytes[from..i])
+        match b { '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), _ => { out.push_str("\\x"); out.push_hex(b.to_u64(), 2, .Lower) } }
+        from = i + 1
+    }
+    out.push_bytes(bytes[from..])
+}
+
+priv const DIM: str = "\u{1b}[2m"
+priv const RESET: str = "\u{1b}[0m"
+
+/// Red, yellow, green, blue and purple.
+priv fn Level.colour(l: Level) -> str { match l { .Error => "\u{1b}[31m", .Warn => "\u{1b}[33m", .Info => "\u{1b}[32m", .Debug => "\u{1b}[34m", .Trace => "\u{1b}[35m" } }
+
+/// The level with five letters, so that whatever follows is in one column.
+priv fn Level.padded(l: Level) -> str { if l.name().len() == 4 { " ${l.name()}" } else { l.name() } }
+
+/// One line: when it was written, how much it matters, what it's about, and what it says.
+pub struct Line { pub at: std.time.Timestamp, pub offset: i64, pub level: Level, pub target: view str, pub text: view str }
+
+/// Appends a line, with its end.
+fn Line.push_to(x: Line, mut out: std.bytes.Bytes, form: Form) {
+    match form {
+        .Plain => {
+            push_moment(mut out, x.at, x.offset)
+            out.push_byte(' ')
+            out.push_str(x.level.padded())
+            out.push_byte(' ')
+            out.push_str(x.target)
+            out.push_str(": ")
+            push_harmless(mut out, x.text)
+        }
+        .Coloured => {
+            out.push_str(DIM)
+            push_moment(mut out, x.at, x.offset)
+            out.push_str("$RESET ${x.level.colour()}${x.level.padded()}$RESET $DIM${x.target}$RESET$DIM:$RESET ")
+            push_harmless(mut out, x.text)
+        }
+        .Json => {
+            out.push_str("{\"timestamp\":\"")
+            push_moment(mut out, x.at, x.offset)
+            out.push_str("\",\"level\":\"${x.level.name()}\",\"fields\":{\"message\":")
+            std.json.push_str(mut out, x.text)
+            out.push_str("},\"target\":")
+            std.json.push_str(mut out, x.target)
+            out.push_byte('}')
+        }
+    }
+    out.push_byte('\n')
+}
+
+priv fn written(form: Form, offset: i64, text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    // 2027-01-02 05:18:34.000168 UTC
+    let at = std.time.Timestamp { ns: 1_798_867_114_000_168_999 }
+    Line { at, offset, level: .Info, target: "blooddb::access", text }.push_to(mut out, form)
+    out.into_str_lossy()
+}
+
+test "lines look like those of Qdrant" {
+    assert written(.Plain, 0, "hello") == "2027-01-02T05:18:34.000168Z  INFO blooddb::access: hello\n"
+    assert written(.Plain, 19_800, "hello") == "2027-01-02T10:48:34.000168+05:30  INFO blooddb::access: hello\n"
+    assert written(.Plain, -12_600, "hello") == "2027-01-02T01:48:34.000168-03:30  INFO blooddb::access: hello\n"
+    assert written(.Coloured, 0, "hello") == "\u{1b}[2m2027-01-02T05:18:34.000168Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m \u{1b}[2mblooddb::access\u{1b}[0m\u{1b}[2m:\u{1b}[0m hello\n"
+    assert written(.Json, 0, "a \"b\"\n") == "{\"timestamp\":\"2027-01-02T05:18:34.000168Z\",\"level\":\"INFO\",\"fields\":{\"message\":\"a \\\"b\\\"\\n\"},\"target\":\"blooddb::access\"}\n"
+}
+
+test "nothing that a client sends can break a line or reach the terminal" {
+    assert written(.Plain, 0, "a\nb\r\tc\u{1b}[31m\u{7f}é") == "2027-01-02T05:18:34.000168Z  INFO blooddb::access: a\\nb\\r\\tc\\x1b[31m\\x7fé\n"
+}

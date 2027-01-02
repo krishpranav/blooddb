@@ -33,10 +33,10 @@ pub fn Server.about_service(s: Server, t: ServiceTask, r: Request, mut reply: Re
         .Health => reply.plain("healthz check passed"),
         .Ready => reply.plain("all shards are ready"),
         .Stacktrace => reply.result(Stacks { threads: [] }),
-        .Logger => reply.result(std.sync.Mutex.with<blooddb.api.LoggerConfig, blooddb.api.LoggerConfig>(s.logger, |mut c: blooddb.api.LoggerConfig| -> blooddb.api.LoggerConfig { c.clone() })),
+        .Logger => reply.result(s.log.config()),
         .SetLogger => {
             let wanted = r.read_plainly<blooddb.api.LoggerConfig>()?
-            std.sync.Mutex.with<blooddb.api.LoggerConfig, ()>(s.logger, |mut c: blooddb.api.LoggerConfig| -> () { c = c.changed(wanted) })
+            try { s.log.change(wanted)? } catch { blooddb.log.CantLog { why } => fail Refusal.Failed(blooddb.store.service_error(why)) }
             reply.result(true)
         }
         .Issues => reply.result(s.watch.hints()),

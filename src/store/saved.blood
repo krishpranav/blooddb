@@ -123,6 +123,25 @@ pub fn Store.tend(s: Store, round: u64) needs { std.sys.Fs, blooddb.disk.Files }
     }
 }
 
+/// What goes wrong at the moment in work that nobody waits for: each with the name of its collection.
+pub fn Store.troubles(s: Store) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for name in s.names() {
+        let some: Option<Vec<str>> = try s.with<Vec<str>>(name, |c: Collection| -> Vec<str> { c.with<Vec<str>>(|now: State| -> Vec<str> { now.troubles() }) })
+        for why in some ?? [] { out.push((name.clone(), why.clone())) }
+    }
+    out
+}
+
+priv fn State.troubles(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..s.slots.len() {
+        let found = std.sync.Shared.with<blooddb.shard.Shard, Option<blooddb.shard.Trouble>>(s.slots[i].shard, |x: blooddb.shard.Shard| -> Option<blooddb.shard.Trouble> { x.trouble() })
+        if found is .Some(t) { out.push(t.why.clone()) }
+    }
+    out
+}
+
 /// Saves everything, for the end of the program.
 pub fn Store.save_all(s: Store) needs { std.sys.Fs, blooddb.disk.Files } {
     for name in s.names() { let _ = try s.with<()>(name, |c: Collection| -> () { c.with<()>(|now: State| -> () { now.save_shards(true) }) }) }

@@ -1,0 +1,238 @@
+/// What the server tells about itself, on the terminal and in a file.
+///
+/// Whoever has something to say only leaves it here. It's written by `flush`, which the threads that answer requests
+/// call when they have nothing to do, or when many lines wait. So nobody waits for a slow terminal before a client
+/// gets its answer.
+namespace blooddb.log
+
+/// One that gets lines: whether there is one, which ones it gets, how they look, and those that it hasn't got yet.
+priv struct Reader { is_there: bool, filter: Filter, form: Form, waiting: std.bytes.Bytes }
+
+priv struct Lines { terminal: Reader, file: Reader }
+
+/// The file that gets lines, if there's one.
+struct Sink { file: Option<std.os.Fd>, path: str, has_failed: bool }
+
+pub struct Log {
+    priv config: std.sync.Mutex<blooddb.api.LoggerConfig>,
+    priv lines: std.sync.Mutex<Lines>,
+    /// Whoever holds it writes, so that lines stay in order.
+    priv sink: std.sync.Mutex<Sink>,
+    /// How many bytes wait, and since when.
+    priv waiting: std.sync.Atomic<u64>,
+    priv since: std.sync.Atomic<u64>,
+    /// Whether anybody reads the lines about answered requests.
+    priv has_access: std.sync.Atomic<bool>,
+    priv is_coloured: bool,
+    priv is_local: bool,
+}
+
+/// What lines are about: the server as a whole, its collections, failed requests, work that nobody waits for, and
+/// answers.
+pub const SERVER: str = "blooddb"
+pub const COLLECTIONS: str = "blooddb::collections"
+pub const REQUESTS: str = "blooddb::requests"
+pub const BACKGROUND: str = "blooddb::background"
+pub const ACCESS: str = "blooddb::access"
+
+priv fn form_of(f: Option<blooddb.api.LogFormat>, is_coloured: bool) -> Form {
+    if f is .Some(.Json) { .Json } else if is_coloured { .Coloured } else { .Plain }
+}
+
+priv fn has_colours(c: Option<blooddb.api.Color>, usual: bool) -> bool { match c { .Some(.Explicit(yes)) => yes, _ => usual } }
+
+/// A reader for a setting, and what's wrong with that.
+priv fn reader(is_there: bool, level: Option<str>, form: Form) -> (Reader, Vec<str>) {
+    let (filter, unclear) = Filter.parse(level ?? "")
+    (Reader { is_there, filter, form, waiting: std.bytes.Bytes.new() }, unclear)
+}
+
+priv fn terminal_for(c: blooddb.api.LoggerConfig, is_coloured: bool) -> (Reader, Vec<str>) { reader(true, c.log_level, form_of(c.format, has_colours(c.color, is_coloured))) }
+
+priv fn file_for(c: blooddb.api.DiskLogger) -> (Reader, Vec<str>) { reader(c.enabled ?? false, c.log_level, form_of(c.format, false)) }
+
+/// Opens the file for lines, if one is wanted.
+priv fn open_file(c: blooddb.api.DiskLogger) -> Option<std.os.Fd> needs { std.sys.Fs } fails { CantLog } {
+    if !(c.enabled ?? false) { return .None }
+    let path = c.log_file ?? { fail CantLog { why: "log file is not specified (it can only be specified in the config file)" } }
+    try { .Some(std.sys.Fs.open(path, .Append)?) } catch { std.sys.IoError { .. } => fail CantLog { why: "failed to open log file $path" } }
+}
+
+/// Why lines can't be written as it was asked for.
+@derive(Show)
+pub struct CantLog { pub why: str }
+
+/// How a log is made for a server's settings.
+pub struct Wanted {
+    pub config: blooddb.api.LoggerConfig = blooddb.api.LoggerConfig { },
+    /// Whether lines go to a terminal that shows colours.
+    pub is_coloured: bool = false,
+    /// Whether times are those of the clock on the wall here, and not UTC.
+    pub is_local: bool = false,
+}
+
+/// A log that writes as it's `wanted`. If that's not possible for the file, it does without, and says so.
+pub fn Log.open(wanted: Wanted) -> Log needs { std.sys.Fs, std.sys.Clock } {
+    match try open_file(wanted.config.on_disk) {
+        .Ok(file) => Log.with_file(wanted, move file, .None),
+        .Err(CantLog { why }) => Log.with_file(wanted, .None, .Some(why)),
+    }
+}
+
+/// A log that only writes to the terminal, whatever is `wanted`.
+pub fn Log.new(wanted: Wanted) -> Log needs { std.sys.Clock } { Log.with_file(wanted, .None, .None) }
+
+priv fn Log.with_file(wanted: Wanted, move file_there: Option<std.os.Fd>, trouble: Option<str>) -> Log needs { std.sys.Clock } {
+    let config = wanted.config.clone()
+    if trouble is .Some(_) { config.on_disk.enabled = .Some(false) }
+    let (terminal, unclear) = terminal_for(config, wanted.is_coloured)
+    let (file, more) = file_for(config.on_disk)
+    let path = config.on_disk.log_file.clone() ?? ""
+    let l = Log {
+        config: std.sync.Mutex.new<blooddb.api.LoggerConfig>(config),
+        lines: std.sync.Mutex.new<Lines>(Lines { terminal, file }),
+        sink: std.sync.Mutex.new<Sink>(Sink { file: move file_there, path, has_failed: false }),
+        waiting: std.sync.Atomic.new<u64>(0),
+        since: std.sync.Atomic.new<u64>(0),
+        has_access: std.sync.Atomic.new<bool>(false),
+        is_coloured: wanted.is_coloured,
+        is_local: wanted.is_local,
+    }
+    l.look()
+    if trouble is .Some(why) { l.say(.Error, SERVER, "No log file is written: $why") }
+    l.complain(unclear)
+    l.complain(more)
+    l
+}
+
+priv fn Log.complain(l: Log, unclear: Vec<str>) needs { std.sys.Clock } {
+    for item in unclear { l.say(.Warn, SERVER, "`$item` in the log level isn't understood, so it's ignored") }
+}
+
+/// Notes whether lines about requests are read at all.
+priv fn Log.look(l: Log) {
+    let is_read = std.sync.Mutex.with<Lines, bool>(l.lines, |mut x: Lines| -> bool {
+        x.terminal.takes(.Info, ACCESS) || x.file.takes(.Info, ACCESS)
+    })
+    std.sync.Atomic.store<bool>(l.has_access, is_read, .Relaxed)
+}
+
+/// What the log is set to.
+pub fn Log.config(l: Log) -> blooddb.api.LoggerConfig {
+    std.sync.Mutex.with<blooddb.api.LoggerConfig, blooddb.api.LoggerConfig>(l.config, |mut c: blooddb.api.LoggerConfig| -> blooddb.api.LoggerConfig { c.clone() })
+}
+
+/// Changes what `wanted` names. If the file can't be opened, everything stays as it is.
+pub fn Log.change(l: Log, wanted: blooddb.api.LoggerConfig) needs { std.sys.Fs, std.sys.Clock } fails { CantLog } {
+    let old = l.config()
+    let new = old.changed(wanted)
+    if new.on_disk != old.on_disk {
+        let fresh = open_file(new.on_disk)?
+        let (file, unclear) = file_for(new.on_disk)
+        let before = std.sync.Mutex.with<Sink, Option<std.os.Fd>>(l.sink, |mut s: Sink| -> Option<std.os.Fd> {
+            // What waits was meant for the file as it was.
+            let rest = l.swap_file(file)
+            if rest.len() > 0 { let _ = s.write(rest.view_of()) }
+            std.mem.replace<Option<std.os.Fd>>(mut s.file, move fresh)
+        })
+        close_file(move before)
+        if new.on_disk.log_level != old.on_disk.log_level { l.complain(unclear) }
+    }
+    let (terminal, unclear) = terminal_for(new, l.is_coloured)
+    std.sync.Mutex.with<Lines, ()>(l.lines, |mut x: Lines| -> () { x.terminal.set(terminal) })
+    std.sync.Mutex.with<blooddb.api.LoggerConfig, ()>(l.config, |mut c: blooddb.api.LoggerConfig| -> () { c = new.clone() })
+    l.look()
+    if new.log_level != old.log_level { l.complain(unclear) }
+}
+
+/// Leaves a line.
+pub fn Log.say(l: Log, level: Level, target: str, text: str) needs { std.sys.Clock } {
+    let at = std.sys.Clock.wall()
+    let offset = if l.is_local { std.sys.Clock.zone_offset(at) ?? 0 } else { 0 }
+    let line = Line { at, offset, level, target, text }
+    let now = std.sys.Clock.now()
+    std.sync.Mutex.with<Lines, ()>(l.lines, |mut x: Lines| -> () {
+        let before = x.waiting()
+        x.terminal.take(line)
+        x.file.take(line)
+        if before == 0 { std.sync.Atomic.store<u64>(l.since, now, .Relaxed) }
+        std.sync.Atomic.store<u64>(l.waiting, x.waiting(), .Release)
+    })
+}
+
+priv fn Reader.takes(r: Reader, level: Level, target: str) -> bool { r.is_there && r.filter.takes(level, target) }
+
+priv fn Reader.take(mut r: Reader, x: Line) { if r.takes(x.level, x.target) { x.push_to(mut r.waiting, r.form) } }
+
+/// Changes what a reader gets from now on. Lines that wait already stay as they are.
+priv fn Reader.set(mut r: Reader, to: Reader) { r.is_there = to.is_there; r.filter = to.filter.clone(); r.form = to.form }
+
+/// Takes the lines that wait.
+priv fn Reader.empty(mut r: Reader) -> std.bytes.Bytes { std.mem.replace<std.bytes.Bytes>(mut r.waiting, std.bytes.Bytes.new()) }
+
+priv fn Lines.waiting(x: Lines) -> u64 { x.terminal.waiting.len() + x.file.waiting.len() }
+
+/// So many bytes, or so much time, and lines are written although there's something else to do.
+priv const MANY: u64 = 65_536
+priv const LONG_NS: u64 = 20_000_000
+
+/// Whether lines have waited long enough.
+pub fn Log.is_due(l: Log) -> bool needs { std.sys.Clock } {
+    let waiting = std.sync.Atomic.load<u64>(l.waiting, .Acquire)
+    waiting >= MANY || (waiting > 0 && std.sys.Clock.now().saturating_sub(std.sync.Atomic.load<u64>(l.since, .Relaxed)) >= LONG_NS)
+}
+
+/// Writes all lines that wait.
+pub fn Log.flush(l: Log) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if std.sync.Atomic.load<u64>(l.waiting, .Acquire) == 0 { return }
+    let trouble = std.sync.Mutex.with<Sink, Option<str>>(l.sink, |mut s: Sink| -> Option<str> {
+        let (terminal, file) = l.take_all()
+        // There's nobody to tell if this fails: it's where the server tells things.
+        if terminal.len() > 0 { std.sys.Stdio.write_out_no_sigpipe(terminal.view_of()) ?? () }
+        if file.len() == 0 { return .None }
+        s.write(file.view_of())
+    })
+    if trouble is .Some(why) { l.say(.Error, SERVER, why) }
+}
+
+/// Takes the lines that wait for the terminal and for the file.
+priv fn Log.take_all(l: Log) -> (std.bytes.Bytes, std.bytes.Bytes) {
+    std.sync.Mutex.with<Lines, (std.bytes.Bytes, std.bytes.Bytes)>(l.lines, |mut x: Lines| -> (std.bytes.Bytes, std.bytes.Bytes) {
+        std.sync.Atomic.store<u64>(l.waiting, 0, .Relaxed)
+        let terminal = x.terminal.empty()
+        (terminal, x.file.empty())
+    })
+}
+
+/// Changes what the file gets. Returns the lines that waited for it.
+priv fn Log.swap_file(l: Log, to: Reader) -> std.bytes.Bytes {
+    std.sync.Mutex.with<Lines, std.bytes.Bytes>(l.lines, |mut x: Lines| -> std.bytes.Bytes {
+        let rest = x.file.empty()
+        x.file.set(to)
+        std.sync.Atomic.store<u64>(l.waiting, x.waiting(), .Release)
+        rest
+    })
+}
+
+/// Appends to the file. Returns what went wrong, but only the first time.
+fn Sink.write(mut s: Sink, lines: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let trouble: Option<std.sys.IoError> = if s.file is .Some(fd) { match try std.sys.Fs.write_all(fd, lines) { .Ok(_) => .None, .Err(e) => .Some(e) } } else { .None }
+    let .Some(e) = trouble else { s.has_failed = false; return .None }
+    let is_new = !s.has_failed
+    s.has_failed = true
+    if is_new { .Some("Can't write to the log file ${s.path}: ${e.kind.message()}") } else { .None }
+}
+
+/// Whether lines about answered requests are worth making.
+@inline
+pub fn Log.reads_access(l: Log) -> bool { std.sync.Atomic.load<bool>(l.has_access, .Relaxed) }
+
+pub fn Log.close(move l: Log) needs { std.sys.Fs } {
+    let Log { config, lines, sink, .. } = move l
+    let _ = std.sync.Mutex.into_inner<blooddb.api.LoggerConfig>(move config)
+    let _ = std.sync.Mutex.into_inner<Lines>(move lines)
+    let Sink { file, .. } = std.sync.Mutex.into_inner<Sink>(move sink)
+    close_file(move file)
+}
+
+priv fn close_file(move f: Option<std.os.Fd>) needs { std.sys.Fs } { match move f { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () } }

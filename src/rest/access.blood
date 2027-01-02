@@ -1,0 +1,34 @@
+/// A line for every answered request, like those of other web servers.
+namespace blooddb.rest
+
+/// What can be asked every second by those who watch the server isn't worth a line.
+priv const QUIET: [str; 6] = ["/", "/metrics", "/telemetry", "/healthz", "/readyz", "/livez"]
+
+/// How a request was answered.
+pub struct Served { pub status: u16, pub ns: u64 }
+
+/// A header in a line: `-` if it isn't there or has anything but plain letters.
+priv fn shown_header(text: Option<str>) -> str {
+    let value = text ?? { return "-" }
+    let bytes: [u8] = value
+    for b in bytes { if b < 32 || b > 126 { return "-" } }
+    value.clone()
+}
+
+/// How long the body is of the only answer in `tx` from `from` on.
+priv fn body_length(tx: [u8], from: u64) -> u64 { tx.len().saturating_sub(std.bytes.find(tx, from, tx.len(), "\r\n\r\n").saturating_add(4)) }
+
+/// The line about a request from `guest` that got the answer that starts at `from` in `tx`.
+priv fn line_about(guest: str, head: http.RequestHead, rx: [u8], done: Served, tx: [u8], from: u64) -> str {
+    let query = http.query_text(rx, head)
+    let asked = "${http.method_name(head.method)} ${http.path(rx, head)}${if query == "" { "" } else { "?$query" }} HTTP/1.${head.minor}"
+    let (referer, agent) = (shown_header(header(rx, head, "referer")), shown_header(header(rx, head, "user-agent")))
+    let seconds = std.text.fmt_f64_fixed_ties_even(done.ns.to_f64() / 1e9, 6)
+    "${if guest == "" { "-" } else { guest }} \"$asked\" ${done.status} ${body_length(tx, from)} \"$referer\" \"$agent\" $seconds"
+}
+
+/// Leaves the line about a request, if anybody reads those.
+pub fn Server.note_access(s: Server, guest: str, head: http.RequestHead, rx: [u8], done: Served, tx: [u8], from: u64) needs { std.sys.Clock } {
+    if QUIET.to_vec().contains(http.path(rx, head)) { return }
+    s.log.say(.Info, blooddb.log.ACCESS, line_about(guest, head, rx, done, tx, from))
+}

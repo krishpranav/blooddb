@@ -11,7 +11,9 @@ priv fn wire(server: std.sync.Shared<Server>, text: [u8]) -> (Vec<u8>, bool) nee
     let config = http.Config { max_body: 1000 }
     let c = http.Conn.open(config, 0)
     c.rx.push_bytes(text)
-    provide { Answers(server, 0) } { http.received_handler_service(mut c, config, http.Now { ms: 0, date: http.date_header(std.time.Timestamp { ns: 0 }) }) }
+    let seat = std.sync.Shared.new<blooddb.net.Seat>(blooddb.net.Seat.new())
+    provide { Answers(server, 0, seat) } { http.received_handler_service(mut c, config, http.Now { ms: 0, date: http.date_header(std.time.Timestamp { ns: 0 }) }) }
+    seat.release_with({ move x => x.close() })
     (c.tx.view_of().to_vec(), c.phase() is .Writing { keep: false, .. })
 }
 

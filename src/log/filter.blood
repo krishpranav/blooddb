@@ -1,0 +1,86 @@
+/// Which lines are written, in the words of a setting like `info,blooddb::access=warn`.
+namespace blooddb.log
+
+/// How much a line matters. Each level includes those before it.
+@derive(Copy, Eq, Show)
+pub enum Level { Error, Warn, Info, Debug, Trace }
+
+priv const LEVELS: [Level; 5] = [.Error, .Warn, .Info, .Debug, .Trace]
+
+/// What levels are called in lines.
+fn Level.name(l: Level) -> str { match l { .Error => "ERROR", .Warn => "WARN", .Info => "INFO", .Debug => "DEBUG", .Trace => "TRACE" } }
+
+/// From 1 on, so that 0 lets nothing through.
+priv fn Level.rank(l: Level) -> u64 { match l { .Error => 1, .Warn => 2, .Info => 3, .Debug => 4, .Trace => 5 } }
+
+priv struct Rule { target: str, most: u64 }
+
+/// How much of what is written.
+pub struct Filter {
+    /// For lines that no rule is about.
+    usual: u64,
+    rules: Vec<Rule>,
+}
+
+/// The highest rank that a word like `info`, `OFF` or `3` lets through.
+priv fn rank_in(word: str) -> Option<u64> {
+    let small = std.text.ascii_lower_str(word)
+    if small == "off" || small == "0" { return .Some(0) }
+    for l in LEVELS { if small == std.text.ascii_lower_str(l.name()) || small == "${l.rank()}" { return .Some(l.rank()) } }
+    .None
+}
+
+/// Reads a setting. What can't be understood is left out and listed.
+pub fn Filter.parse(text: str) -> (Filter, Vec<str>) {
+    let f = Filter { usual: Level.Info.rank(), rules: [] }
+    let unclear: Vec<str> = []
+    for item in std.text.split(text, ",") {
+        let word = std.text.trim(item)
+        if word == "" { continue }
+        if rank_in(word) is .Some(most) { f.usual = most; continue }
+        // A target alone means all about it.
+        let at = std.bytes.find_byte_opt(word, '=') ?? { f.set(word, Level.Trace.rank()); continue }
+        if at > 0 && rank_in(word[at + 1..]) is .Some(most) { f.set(word[..at].clone(), most) } else { unclear.push(word.clone()) }
+    }
+    (f, unclear)
+}
+
+/// A later rule for the same target replaces an earlier one.
+priv fn Filter.set(mut f: Filter, target: str, most: u64) {
+    f.rules.retain(|r: Rule| -> bool { r.target != target })
+    f.rules.push(Rule { target: target.clone(), most })
+}
+
+/// Whether a line about `target` is written. The rule with the longest name that fits decides.
+pub fn Filter.takes(f: Filter, l: Level, target: str) -> bool {
+    let (most, longest) = (f.usual, 0u64)
+    for r in f.rules {
+        if r.target.len() > longest && std.text.starts_with(target, r.target) { most = r.most; longest = r.target.len() }
+    }
+    l.rank() <= most
+}
+
+/// The levels about `target` that a setting lets through.
+priv fn let_through(setting: str, target: str) -> str {
+    let (f, _) = Filter.parse(setting)
+    std.text.join([l.name() for l in LEVELS if f.takes(l, target)], " ")
+}
+
+test "a setting tells how much is written, and about what" {
+    assert let_through("", "blooddb") == "ERROR WARN INFO"
+    assert let_through("warn", "blooddb") == "ERROR WARN" && let_through("WARN", "blooddb") == "ERROR WARN"
+    assert let_through("2", "blooddb") == "ERROR WARN" && let_through("0", "blooddb") == "" && let_through("off", "blooddb") == ""
+    assert let_through("trace", "blooddb") == "ERROR WARN INFO DEBUG TRACE"
+    assert let_through("debug, error", "blooddb") == "ERROR"
+    assert let_through("blooddb::access=warn", "blooddb::access") == "ERROR WARN"
+    assert let_through("blooddb::access=warn", "blooddb::collections") == "ERROR WARN INFO"
+    assert let_through("error,blooddb::access", "blooddb::access") == "ERROR WARN INFO DEBUG TRACE"
+    assert let_through("blooddb::access=off,blooddb=debug", "blooddb::access") == ""
+    assert let_through("blooddb=debug,blooddb=error", "blooddb::access") == "ERROR"
+}
+
+test "what a setting says that nobody understands is listed" {
+    let (f, unclear) = Filter.parse("foo,bar=baz,=info,,a=b=c, warn")
+    assert unclear == ["bar=baz".clone(), "=info", "a=b=c"].to_vec()
+    assert f.takes(.Warn, "x") && !f.takes(.Info, "x") && f.takes(.Trace, "foo::x")
+}
