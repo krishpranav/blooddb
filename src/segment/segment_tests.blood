@@ -94,6 +94,19 @@ test "an empty segment is fine" {
     }
 }
 
+test "the marks of rows that are gone count as memory, and the rows too if they aren't mapped" {
+    provide { std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let points: Vec<NewPoint> = [NewPoint { id: number(i), payload: [], vectors: [] } for i in 0u64..65]
+        let s = Segment.in_memory(NewPoints.new(move points, 1), specs())?
+        // A change for each row, and a bit.
+        let marks = (65u64 + 2) * 8
+        let (fresh, saved) = (s.usage(false).ids, s.usage(true).ids)
+        // Here the rows themselves are in memory as well. A file that's mapped takes none of its own.
+        assert saved.files >= 65 * 8 && fresh.files == 0
+        assert saved.own == marks + saved.files && fresh.own == saved.own
+    }
+}
+
 test "a schema comes back the same from JSON" {
     let schema = Schema {
         vectors: [

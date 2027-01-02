@@ -104,3 +104,12 @@ test "parts tell how much room they take, by kind and by index" {
         }
     }
 }
+
+test "only the bytes on pages that are in memory count" {
+    // The other bits of a page's state say nothing about that.
+    assert bytes_there([1, 0, 3, 254], 100, 0, 400) == 200
+    assert bytes_there([1, 0, 3, 254], 100, 30, 250) == 120
+    assert bytes_there([0, 1], 100, 130, 250) == 50
+    assert bytes_there([1], 100, 530, 531) == 1
+    assert bytes_there([0, 0], 100, 130, 250) == 0
+}

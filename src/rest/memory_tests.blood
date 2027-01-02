@@ -85,6 +85,11 @@ test "a collection tells how much room each part of it takes" {
         }
         let (files, left) = (all_but_total(saved, "disk_bytes").0, all_but_total(saved, "ram_bytes").0)
         assert files >= parts - 16384 && left < 32768
+        // Nothing of it is missing: vectors, payloads, the indexes of sparse vectors and of fields.
+        for (after, least) in [("\"name\":\"a\",\"storage\"", 600u64 * 96), ("\"name\":\"m\",\"storage\"", 600 * 48), ("\"name\":\"s\",\"storage\"", 600 * 8), ("\"payload\":", 600 * 16), ("\"name\":\"city\"", 600 * 4), ("\"name\":\"n\"", 600 * 4)] {
+            let rest = std.text.split(saved, after)
+            assert rest.len() == 2 && (std.num.parse_u64(field(rest[1], "disk_bytes")[0]) ?? 0) >= least
+        }
         assert all_but_total(saved, "cached_bytes").0 <= files
         // Vectors that were asked to stay on the disk needn't be cached.
         let many = std.text.split(saved, "\"name\":\"m\"")

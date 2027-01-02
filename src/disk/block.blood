@@ -86,7 +86,13 @@ priv fn cached_in(b: Block, from: u64, len: u64) -> u64 needs { Pages } {
     let (first, end) = (from / page * page, std.num.min<u64>(from + len, b.len))
     let pages = Vec.zeroed_u8(blooddb.math.steps(end - first, page))
     if Pages.present(b.room[b.from + first..b.from + end], end - first, mut pages.view_of_mut()) != 0 { return 0 }
-    let n = 0u64
+    bytes_there(pages, page, from, end)
+}
+
+/// How many bytes from `from` to `end` are in memory. `pages`: what the system says about each page, from
+/// the one with `from` on.
+priv fn bytes_there(pages: [u8], page: u64, from: u64, end: u64) -> u64 {
+    let (first, n) = (from / page * page, 0u64)
     for i in 0..pages.len() {
         if pages[i] & 1 == 0 { continue }
         let at = first + i * page
