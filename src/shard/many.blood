@@ -1,0 +1,36 @@
+/// The indexes for points with several vectors each. Their files end like those of links, and the manifest lists
+/// them together: both are made when there are enough vectors.
+namespace blooddb.shard
+
+/// Where the index of the vectors with the number `of` is among the piece's `many`.
+pub fn Piece.many_at(p: Piece, of: u32) -> Option<u64> {
+    for i in 0..p.many.len() { if p.many[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// Whether the points may have several vectors with this name.
+fn has_many(spec: blooddb.segment.VectorSpec) -> bool { match spec.form { .Dense { is_multi, .. } => is_multi, .Sparse { .. } => false } }
+
+/// Where the vectors of each point end.
+priv fn ends_of(v: blooddb.segment.Vectors, count: u64) -> Vec<u32> { [v.span(slot.to_u32()).1.to_u32() for slot in 0..count] }
+
+/// Opens an index that was made for these rows.
+fn Home.open_many(h: Home, file: u64, spec: blooddb.segment.VectorSpec, rows: blooddb.segment.Segment) -> blooddb.many.ManyIndex needs { blooddb.disk.Files } fails { Trouble } {
+    let (path, t) = (h.path(file, "graph"), rows.table(0))
+    let v = t.vectors(spec) ?? { fail Trouble { why: "there's an index without vectors: $path" } }
+    let parts = h.open_parts(file, "graph")?
+    let x = try { blooddb.many.ManyIndex.new(parts, spec.number, file, v.metric)? } catch { blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" } }
+    if x.vectors != v.rows.len() || x.points != v.count(t) { fail Trouble { why: "there's an index of other vectors: $path" } }
+    x
+}
+
+/// Makes the index of these vectors. Tells whether it came to the end.
+fn Home.write_many(h: Home, file: u64, spec: blooddb.segment.VectorSpec, rows: blooddb.segment.Segment, stop: blooddb.graph.Stopper) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let (path, t) = (h.path(file, "graph"), rows.table(0))
+    let v = t.vectors(spec) ?? { return true }
+    let made = try { blooddb.many.write_file(v.rows, v.metric, spec.number, ends_of(v, v.count(t)), stop, path)? } catch {
+        std.sys.IoError { kind, path: at } => fail no_disk(std.sys.IoError { kind, path: at }),
+        blooddb.disk.Damaged { why } => fail Trouble { why: "$why: $path" },
+    }
+    made is .Some(_)
+}

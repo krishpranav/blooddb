@@ -1,0 +1,204 @@
+/// Searches that make one score of how well a point matches several examples, each with several vectors.
+///
+/// It's as for a single one ([[Search.near]]): first guesses for many points, better ones for some of them, and the true
+/// likenesses of a few. What's done next is always for the point with the best hope: of its likenesses the one is made
+/// better that the hope depends on most. So for a point that's far from a target, nobody asks how near it is to
+/// anything else. It's over when no point can hope for a better score than the last of the best has.
+namespace blooddb.many
+
+/// How one score is made of a point's likenesses to several examples.
+pub trait Scoring {
+    fn score(m: Self, likenesses: [f32]) -> f32
+    /// What points with these guesses are put into order by.
+    fn guess(m: Self, likenesses: [f32]) -> f32
+    /// The best score that a point can hope for if each likeness may be off by so much.
+    fn hope(m: Self, likenesses: [f32], slack: [f32]) -> f32
+    /// Whether the best points are near to one of the examples.
+    fn wants_any(m: Self) -> bool
+}
+
+/// A search for the best points for some examples. `probes` are their vectors as they are stored.
+pub struct Mixture { pub x: view ManyIndex, pub rows: view blooddb.math.Rows, pub probes: Vec<Vec<u8>>, pub asked: Vec<Asked>, pub aim: Aim }
+
+/// What's known of some points: a likeness to each of `n` examples and its kind. Those of the point number `i` are in
+/// the places `i * n..(i + 1) * n`.
+priv struct Known { n: u64, ids: Vec<u32>, values: Vec<f32>, kinds: Vec<u8> }
+
+priv fn Known.of(k: Known, i: u64) -> [f32] { k.values[i * k.n..(i + 1) * k.n] }
+
+/// Points in the order of what's guessed about them, the best first: packed, with the number of the point.
+priv fn Known.in_order<M: Scoring>(k: Known, m: M, some: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = [blooddb.math.pack(i.to_u32(), m.guess(k.of(i))) for i in some]
+    std.slice.sort_u64(mut out.view_of_mut())
+    out.reverse()
+    out
+}
+
+/// What a point is to a search.
+priv const NEW: u8 = 0
+/// It's accepted, but isn't compared yet.
+priv const OPEN: u8 = 1
+priv const DONE: u8 = 2
+
+/// How far a search is. `outlooks` has three for each example, for the kinds of guesses. `spare` has room for two numbers
+/// for each example: what the likenesses of a point probably are, and how far off that may be.
+priv struct Progress {
+    known: Known, states: Vec<u8>, lessons: Vec<Lessons>, outlooks: Vec<Outlook>, effort: Effort,
+    hits: Vec<blooddb.graph.Hit>, top: Top, guessed: u64, room: blooddb.math.Room, spare: Vec<f32>,
+}
+
+/// The best score that the point number `i` can hope for.
+priv fn Progress.hope<M: Scoring>(mut p: Progress, m: M, i: u64) -> f32 {
+    let n = p.known.n
+    for k in 0..n {
+        let (value, kind) = (p.known.values[i * n + k], p.known.kinds[i * n + k])
+        let (middle, slack) = if kind == TRUE { (value, 0.0f32) } else { let o = p.outlooks[3 * k + kind.to_u64()]; (o.middle(value), o.slack(value)) }
+        p.spare[k] = middle
+        p.spare[n + k] = slack
+    }
+    m.hope(p.spare[0..n], p.spare[n..2 * n])
+}
+
+/// The example whose likeness should be made better next for the point number `i`, whose hope was just asked for: the
+/// one without whose doubts there would be the least hope. None if all are true.
+priv fn Progress.most_doubtful<M: Scoring>(mut p: Progress, m: M, i: u64) -> Option<u64> {
+    let (n, best, least, widest): (u64, Option<u64>, f32, f32) = (p.known.n, .None, std.f32.INFINITY, std.f32.NEG_INFINITY)
+    for k in 0..n {
+        let (kind, slack) = (p.known.kinds[i * n + k], p.spare[n + k])
+        if kind == TRUE { continue }
+        p.spare[n + k] = if kind == GUESSED { 0.0f32 } else { std.f32.min(slack, p.outlooks[3 * k + GUESSED.to_u64()].usual) }
+        let rest = m.hope(p.spare[0..n], p.spare[n..2 * n])
+        p.spare[n + k] = slack
+        if best is .None || rest < least || (rest == least && slack > widest) {
+            best = .Some(k)
+            least = rest
+            widest = slack
+        }
+    }
+    best
+}
+
+/// Makes one likeness better: from a first guess to one from all vectors, or from that to the truth.
+priv fn Mixture.sharpen(s: Mixture, mut p: Progress, i: u64, k: u64) {
+    let (at, id) = (i * p.known.n + k, p.known.ids[i])
+    let (kind, before) = (p.known.kinds[at], p.known.values[at])
+    let after = if kind == GUESSED {
+        let (from, to) = s.x.span(id)
+        blooddb.math.rows_to_rows(s.x.metric, s.probes[k], s.rows, from, to, mut p.room)
+    } else {
+        p.guessed = p.guessed + 1
+        s.x.guess(s.asked[k], id)
+    }
+    p.known.values[at] = after
+    p.known.kinds[at] = if kind == GUESSED { TRUE } else { GUESSED }
+    p.lessons[k].see(kind, before, after)
+    let now = p.lessons[k].outlooks(p.effort.sure)
+    for j in 0..3 { p.outlooks[3 * k + j] = now[j] }
+}
+
+/// Everything about the point number `i` is true now.
+priv fn Progress.finish<M: Scoring>(mut p: Progress, m: M, i: u64) {
+    let score = m.score(p.known.of(i))
+    p.states[i] = DONE
+    p.top.see(score)
+    p.hits.push(blooddb.graph.Hit { id: p.known.ids[i], score })
+}
+
+/// Whether the point number `i` counts.
+priv fn Progress.is_open<A: blooddb.graph.Accept>(mut p: Progress, accept: A, i: u64) -> bool {
+    if p.states[i] == NEW { p.states[i] = if accept.accepts(p.known.ids[i]) { OPEN } else { DONE } }
+    p.states[i] == OPEN
+}
+
+/// The points with the best first guesses tell how far off guesses are.
+priv fn Mixture.learn<M: Scoring, A: blooddb.graph.Accept>(s: Mixture, m: M, accept: A, mut p: Progress) {
+    let some: Vec<u64> = []
+    for item in p.known.in_order<M>(m, [i for i in 0..p.known.ids.len()]) {
+        if some.len() >= p.effort.guessed { break }
+        let i = blooddb.math.packed_id(item).to_u64()
+        if !p.is_open<A>(accept, i) { continue }
+        for k in 0..p.known.n { if p.known.kinds[i * p.known.n + k] < GUESSED { s.sharpen(mut p, i, k) } }
+        some.push(i)
+    }
+    for item in p.known.in_order<M>(m, some) {
+        if p.hits.len() >= p.effort.compared { break }
+        let i = blooddb.math.packed_id(item).to_u64()
+        for k in 0..p.known.n { s.sharpen(mut p, i, k) }
+        p.finish<M>(m, i)
+    }
+}
+
+/// All points that can hope to be among the best, packed with their hope.
+priv fn Progress.hopeful<M: Scoring>(mut p: Progress, m: M) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.known.ids.len() {
+        if p.states[i] == DONE { continue }
+        let hope = p.hope<M>(m, i)
+        if hope > p.top.bar() { out.push(blooddb.math.pack(i.to_u32(), hope)) }
+    }
+    out
+}
+
+priv fn Mixture.search<M: Scoring, A: blooddb.graph.Accept>(s: Mixture, m: M, accept: A, move known: Known) -> Found {
+    let (n, count) = (known.n, known.ids.len())
+    let p = Progress {
+        known: move known, states: std.Vec.filled<u8>(count, NEW), lessons: [Lessons.new() for _ in 0..n], outlooks: [], effort: Effort.of(s.asked[0].count, s.aim).surer(),
+        hits: [], top: Top { scores: [], limit: s.aim.limit, least: s.aim.least }, guessed: 0, room: blooddb.math.Room.new(), spare: std.Vec.filled<f32>(2 * n, 0.0),
+    }
+    for _ in 0..n { for o in Lessons.new().outlooks(p.effort.sure) { p.outlooks.push(o) } }
+    s.learn<M, A>(m, accept, mut p)
+    loop {
+        // What's learned on the way can give hope to points that had none before.
+        let hopes = p.hopeful<M>(m)
+        if hopes.len() == 0 { break }
+        let queue = std.BinaryHeap.from_vec<u64>(move hopes)
+        while queue.pop() is .Some(item) {
+            let i = blooddb.math.packed_id(item).to_u64()
+            let hope = p.hope<M>(m, i)
+            if !(hope > p.top.bar()) || !p.is_open<A>(accept, i) { continue }
+            let now = blooddb.math.pack(i.to_u32(), hope)
+            if now < (queue.peek_cloned() ?? 0) { queue.push(now); continue }
+            if p.most_doubtful<M>(m, i) is .Some(k) {
+                s.sharpen(mut p, i, k)
+                queue.push(blooddb.math.pack(i.to_u32(), p.hope<M>(m, i)))
+            } else { p.finish<M>(m, i) }
+        }
+    }
+    let is_over = p.states.any({ x => x != DONE })
+    Found { hits: p.hits, guessed: p.guessed, is_over }
+}
+
+/// First guesses: of the points that have something near to an example, or of all points if that's not what's wanted.
+priv fn Mixture.glimpse(s: Mixture, is_near: bool) -> Known {
+    let n = s.asked.len()
+    if !is_near {
+        let (all, ids): (Vec<Rough>, Vec<u32>) = ([s.x.rough(q) for q in s.asked], [id.to_u32() for id in 0..s.x.points])
+        let values: Vec<f32> = Vec.with_capacity<f32>(ids.len() * n)
+        for id in ids { for r in all { values.push(s.x.guess_roughly(r, id)) } }
+        let kinds = std.Vec.filled<u8>(values.len(), TOUCHED)
+        return Known { n, ids, values, kinds }
+    }
+    let all: Vec<Glimpse> = [s.x.glimpse(q, Effort.of(q.count, s.aim).budget) for q in s.asked]
+    let (ids, values, kinds): (Vec<u32>, Vec<f32>, Vec<u8>) = ([], [], [])
+    for g in all { ids.append_cloned(g.found().to_vec()) }
+    std.slice.sort_u32(mut ids.view_of_mut())
+    ids.dedup()
+    for id in ids { for g in all { values.push(g.guess(id)); kinds.push(if g.has(id) { TOUCHED } else { FAR }) } }
+    Known { n, ids, values, kinds }
+}
+
+/// The best points that `accept` accepts, with their true scores, and some others. There may be fewer than `limit`
+/// if most points aren't accepted.
+pub fn Mixture.near<M: Scoring, A: blooddb.graph.Accept>(s: Mixture, m: M, accept: A) -> Found { s.search<M, A>(m, accept, s.glimpse(m.wants_any())) }
+
+priv struct Any {}
+impl blooddb.graph.Accept for Any { fn accepts(a: Any, id: u32) -> bool { true } }
+
+/// The best of the points `ids`.
+pub fn Mixture.near_those<M: Scoring>(s: Mixture, m: M, ids: [u32]) -> Found {
+    let n = s.asked.len()
+    let values: Vec<f32> = Vec.with_capacity<f32>(ids.len() * n)
+    for id in ids { for q in s.asked { values.push(s.x.guess(q, id)) } }
+    let kinds = std.Vec.filled<u8>(values.len(), GUESSED)
+    s.search<M, Any>(m, Any {}, Known { n, ids: ids.to_vec(), values, kinds })
+}

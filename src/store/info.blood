@@ -33,6 +33,7 @@ priv fn count(o: blooddb.shard.Opened) -> Counted {
         for spec in o.schema.vectors {
             if !(spec.form is .Sparse { .. }) {
                 if p.piece.index_of(spec.number) is .Some(at) { indexed = indexed + p.piece.indexes[at].count }
+                if p.piece.many_at(spec.number) is .Some(at) { indexed = indexed + p.piece.many[at].points }
                 continue
             }
             if t.vectors(spec) is .Some(v) { for row in 0..t.count().to_u32() { if t.is_visible(row) && v.slot(row) != blooddb.segment.NOWHERE { indexed = indexed + 1 } } }

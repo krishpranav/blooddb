@@ -14,7 +14,7 @@ priv fn example_sorts() -> Vec<Sort> {
 /// Some examples: vectors near the groups, and ids of points that may be gone.
 priv fn example_list(mut random: std.rand.Rng, centres: [Vec<f32>], sort: Sort, count: u64) -> Vec<str> {
     let group = random.below(GROUPS)
-    [member_of(mut random, centres, if random.below(3) == 0 { random.below(GROUPS) } else { group }, sort) for _ in 0..count]
+    [asked_of(mut random, centres, if random.below(3) == 0 { random.below(GROUPS) } else { group }, sort) for _ in 0..count]
 }
 
 priv fn pairs_text(examples: [str]) -> str {
@@ -52,37 +52,55 @@ priv fn example_query(mut random: std.rand.Rng, centres: [Vec<f32>], sort: Sort,
 
 priv fn number_in(text: str) -> f64 { std.num.parse_f64(text) ?? std.f64.NEG_INFINITY }
 
+/// Fills a collection, and searches it with all kinds of examples and many filters. What the searches find with the
+/// indexes has to be nearly always as good as the best that comparing everything finds.
+priv fn is_right_by_examples(sort: Sort, seed: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Random, blooddb.disk.Files, std.tasks.Tasks, std.sys.Env } fails { blooddb.store.Failure, std.sys.IoError, blooddb.json.Bad } {
+    let folder = std.test.TempDir.new()?
+    defer folder.close_quiet()
+    let random = std.rand.seeded(seed)
+    let store = blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?
+    defer store.close()
+    let centres: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..sort.size] for _ in 0..GROUPS]
+    fill_groups(store, mut random, centres, sort)?
+    if with_state<u64>(store, linked_parts)? == 0 { return false }
+    let (is_good, missed, all_wanted) = (true, 0u64, 0u64)
+    for kind in 0..QUERY_KINDS {
+        let (wanted, found) = (0u64, 0u64)
+        for _ in 0u64..20 {
+            let filter = if random.below(2) == 0 { "{}" } else { share_of_points(mut random) }
+            let limit = [1u64, 10, 40][random.below(3)]
+            let start = "{\"query\":${example_query(mut random, centres, sort, kind)},\"filter\":$filter"
+            let all = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":10000,\"params\":{\"exact\":true}}" }) })?)
+            let some = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$limit}" }) })?)
+            let most = std.num.min<u64>(limit, all.len())
+            if some.len() != most { dbg("$sort $kind $filter: ${some.len()} of $most"); return false }
+            // Whatever is found passes the filter and has its true score.
+            for hit in some { if !all.contains(hit) { dbg("$sort $kind $filter ${hit.0} ${hit.1}"); return false } }
+            if most == 0 { continue }
+            wanted = wanted + most
+            // Several points can be equally good.
+            let least = number_in(all[most - 1].1)
+            for hit in some { if number_in(hit.1) >= least { found = found + 1 } }
+        }
+        // With so few of each kind, one more or less may be chance.
+        if wanted <= 100 || found * 100 < wanted * 98 { dbg("$sort, kind $kind: $found of $wanted"); is_good = false }
+        missed = missed + wanted - found
+        all_wanted = all_wanted + wanted
+    }
+    if missed * 200 > all_wanted { dbg("$sort: $missed of $all_wanted missed") }
+    is_good && missed * 200 <= all_wanted
+}
+
 @timeout(ms: 180000)
 test "searches by examples along links find points as good as the best ones" (seed: u64) {
     provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
-        let folder = std.test.TempDir.new()?
-        defer folder.close_quiet()
-        let (random, sort) = (std.rand.seeded(seed), example_sorts()[seed % 8].clone())
-        let store = blooddb.store.Store.open(blooddb.store.Storage { storage_path: "${folder.path()}/s" })?
-        defer store.close()
-        let centres: Vec<Vec<f32>> = [[random.range_f32(-1.0f32, 1.0f32) for _ in 0..sort.size] for _ in 0..GROUPS]
-        fill_groups(store, mut random, centres, sort)?
-        assert with_state<u64>(store, linked_parts)? > 0
-        for kind in 0..QUERY_KINDS {
-            let (wanted, found) = (0u64, 0u64)
-            for _ in 0u64..20 {
-                let filter = if random.below(2) == 0 { "{}" } else { share_of_points(mut random) }
-                let limit = [1u64, 10, 40][random.below(3)]
-                let start = "{\"query\":${example_query(mut random, centres, sort, kind)},\"filter\":$filter"
-                let all = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$MADE,\"params\":{\"exact\":true}}" }) })?)
-                let some = scored_in(with_state<str>(store, |s: blooddb.store.State| -> str { replied(store, s, Asked { kind: "points", body: "$start,\"limit\":$limit}" }) })?)
-                let most = std.num.min<u64>(limit, all.len())
-                assert some.len() == most
-                // Whatever is found passes the filter and has its true score.
-                for hit in some { if !all.contains(hit) { dbg("$sort $kind $filter ${hit.0} ${hit.1}"); assert false } }
-                if most == 0 { continue }
-                wanted = wanted + most
-                // Several points can be equally good.
-                let least = number_in(all[most - 1].1)
-                for hit in some { if number_in(hit.1) >= least { found = found + 1 } }
-            }
-            if found * 100 < wanted * 99 { dbg("$sort, kind $kind: $found of $wanted") }
-            assert wanted > 100 && found * 100 >= wanted * 99
-        }
+        assert is_right_by_examples(example_sorts()[seed % 8], seed)?
+    }
+}
+
+@timeout(ms: 180000)
+test "points with several vectors are found by examples" (seed: u64) {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.SystemFs, blooddb.disk.Pages, blooddb.disk.Mapped, std.tasks.PoolTasks } {
+        assert is_right_by_examples(several_sorts()[seed % 4], seed)?
     }
 }

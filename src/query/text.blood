@@ -116,7 +116,7 @@ pub fn OneShard.by_words(s: OneShard, w: Words, corpus: Option<blooddb.api.Filte
     let (weights, least) = (w.weights(all), std.f32.NEG_INFINITY)
     for i in s.from..s.to {
         let p = s.o.parts[i]
-        let best = BestTexts { best: Best.above(limit, least) }
+        let best = BestTexts { best: blooddb.math.Best.above(limit, least) }
         if p.piece.field_at(field.mark) is .Some(at) {
             TextSearch { t: p.table, x: p.piece.fields[at], w: weights }.find(s.o, i, found[i - s.from].0, scope, mut best)
         } else { found[i - s.from].1.rank(weights, words.len(), scope.rows(s.o, i), mut best) }

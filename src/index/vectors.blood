@@ -10,6 +10,9 @@ pub struct Care {
     pub effort: u64,
 }
 
+/// For vectors that aren't linked but have another index.
+pub const NO_CARE: Care = Care { links: 0, effort: 0 }
+
 /// For each link that `m` asks for, the graph has room for so many. They are cheap: a walk only looks
 /// at the sketch of each.
 priv const LINKS_EACH: u64 = 3

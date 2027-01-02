@@ -54,10 +54,19 @@ pub fn Scope.rows(s: Scope, o: blooddb.shard.Opened, part: u64) -> Vec<u32> {
 }
 
 /// How many bytes all vectors of one name have together.
-priv fn OneShard.bytes_of(s: OneShard, spec: blooddb.segment.VectorSpec) -> u64 {
+fn OneShard.bytes_of(s: OneShard, spec: blooddb.segment.VectorSpec) -> u64 {
     let sum = 0u64
     for i in s.from..s.to { if s.o.parts[i].table.vectors(spec) is .Some(v) { sum = sum + v.rows.len() * v.rows.stride() } }
     sum
+}
+
+/// The parts that have vectors with a name. The largest one probably has most of the best points. Then little is left
+/// to look at in the others.
+fn OneShard.largest_first(s: OneShard, spec: blooddb.segment.VectorSpec) -> Vec<u64> {
+    let parts: Vec<(u64, u64)> = []
+    for i in s.from..s.to { if s.o.parts[i].table.vectors(spec) is .Some(v) { parts.push((v.rows.len(), i)) } }
+    parts.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0).then(a.1.cmp(b.1)) })
+    [p.1 for p in parts]
 }
 
 /// The best points of the shard for a query, sorted. `params`: how the client wants it to be done.
@@ -67,9 +76,15 @@ pub fn OneShard.search(s: OneShard, r: Ready, scope: Scope, limit: u64, threshol
     if limit == 0 || (r.way is .Best { .. } && r.probes.len() == 0) { return out }
     if r.spec.form is .Sparse { .. } && r.way is .Nearest { return best_hits(s.best_sparse(r, scope, limit, threshold), r.rank(), limit, threshold) }
     let how = How.of(s.config, r.spec.name, s.bytes_of(r.spec), params)
-    for i in s.from..s.to {
+    let (parts, best): (Vec<u64>, Vec<u64>) = (s.largest_first(r.spec), [])
+    for i in parts {
         let v = s.o.parts[i].table.vectors(r.spec) ?? { continue }
-        s.add_hits(r, i, s.best_in(r, i, v, scope, limit, how), mut out)
+        let found = s.best_in(r, i, v, scope, limit, how)
+        s.add_hits(r, i, found, mut out)
+        if parts.len() == 1 { break }
+        best.append_move(move found)
+        best.sort_by(|a: u64, b: u64| -> std.Ordering { b.cmp(a) })
+        if best.len() >= limit { how.least = blooddb.math.packed_score(best[limit - 1]) }
     }
     best_hits(move out, r.rank(), limit, threshold)
 }

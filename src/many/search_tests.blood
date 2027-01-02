@@ -1,0 +1,159 @@
+namespace blooddb.many
+
+/// Every second point.
+priv struct Even {}
+impl blooddb.graph.Accept for Even { fn accepts(a: Even, id: u32) -> bool { id % 2 == 0 } }
+
+priv fn best_in(hits: [blooddb.graph.Hit], limit: u64) -> Vec<u64> {
+    let best = blooddb.math.Best.new(limit)
+    for h in hits { best.see(blooddb.math.pack(h.id, h.score)) }
+    best.list()
+}
+
+/// How many of the best ten are found.
+priv fn both(a: [u64], b: [u64]) -> u64 { a.to_vec().count(|x: u64| -> bool { b.to_vec().contains(x) }) }
+
+test "the best points are found for queries with few and with many vectors, in all kinds of numbers" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let (number, metric, dim) = ([blooddb.math.Number.F32, .F16, .U8][seed % 3], [blooddb.math.Metric.Dot, .Euclid][seed / 3 % 2], 40u64)
+        let some = some_points(mut random, 3000, 6, dim)
+        let (bytes, room): (Vec<u8>, blooddb.math.Room) = ([], blooddb.math.Room.new())
+        blooddb.math.encode([if number == .U8 { std.f32.max(40.0f32 * v + 120.0f32, 0.0) } else { v } for v in some.values], number, mut bytes)
+        let rows = blooddb.math.Rows { bytes, dim, number }
+        let x = index_for(rows, metric, some.ends)?
+        let (wanted, found, later) = (0u64, 0u64, 0u64)
+        for count in [1u64, 2, 9, 200] {
+            let from = random.below(4000)
+            let probe = bytes[from * rows.stride()..(from + count) * rows.stride()]
+            let q = x.ask(blooddb.math.Rows { bytes: probe, dim, number }) ?? { assert false; return }
+            let all: Vec<blooddb.graph.Hit> = []
+            for id in 0u32..3000 { let (a, b) = x.span(id); if id % 2 == 0 { all.push(blooddb.graph.Hit { id, score: blooddb.math.rows_to_rows(metric, probe, rows, a, b, mut room) }) } }
+            let (truth, aim) = (best_in(all, 10), Aim { limit: 10, ef: 128, fits: 0.5 })
+            let s = Search { x, rows, probe, q, aim, effort: Effort.of(count, aim) }
+            let (near, those) = (s.near<Even>(Even {}), s.near_those([2 * i for i in 0u32..1500]))
+            // Whatever is found has its true score.
+            for h in near.hits { assert h.id % 2 == 0 && all[h.id.to_u64() / 2].score == h.score }
+            wanted = wanted + 20
+            found = found + both(truth, best_in(near.hits, 10)) + both(truth, best_in(those.hits, 10))
+            // If others have enough points that are better than the fourth one, only three are of use.
+            let bar = blooddb.math.packed_score(truth[3])
+            let fewer = Search { x, rows, probe, q, aim: Aim { least: bar, ..aim }, effort: Effort.of(count, aim) }
+            let hits = fewer.near<Even>(Even {}).hits
+            later = later + both(truth[0..3], best_in(hits, 10))
+            assert hits.len() <= near.hits.len()
+        }
+        assert found * 100 >= wanted * 95 && later >= 11
+    }
+}
+
+/// One point in 97, so that the best ones that count are far behind the best of all.
+priv struct Few {}
+impl blooddb.graph.Accept for Few { fn accepts(a: Few, id: u32) -> bool { id % 97 == 5 } }
+
+priv struct Nobody {}
+impl blooddb.graph.Accept for Nobody { fn accepts(a: Nobody, id: u32) -> bool { false } }
+
+test "a search goes on until it knows enough" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let some = some_points(mut random, 3000, 6, 40)
+        let bytes = bytes_from(some.values)
+        let (rows, room) = (blooddb.math.Rows { bytes, dim: 40, number: .F32 }, blooddb.math.Room.new())
+        let x = index_for(rows, .Dot, some.ends)?
+        let probe = bytes[0..8 * 160]
+        let q = x.ask(blooddb.math.Rows { bytes: probe, dim: 40, number: .F32 }) ?? { assert false; return }
+        let all: Vec<blooddb.graph.Hit> = []
+        for i in 0u32..30 { let id = 97 * i + 5; let (a, b) = x.span(id); all.push(blooddb.graph.Hit { id, score: blooddb.math.rows_to_rows(.Dot, probe, rows, a, b, mut room) }) }
+        let aim = Aim { limit: 10, ef: 128 }
+        let s = Search { x, rows, probe, q, aim, effort: Effort.of(8, aim) }
+        // The first 512 points have about five that count, which isn't enough.
+        let few = s.near<Few>(Few {})
+        assert both(best_in(all, 10), best_in(few.hits, 10)) >= 9
+        // Of all points, a few are looked at, and then it's clear that the others are worse.
+        let near = s.near<Even>(Even {})
+        assert near.is_over && near.guessed < 1500 && near.hits.len() < near.guessed
+        let none = s.near<Nobody>(Nobody {})
+        assert !none.is_over && none.hits.len() == 0 && none.guessed == 0
+        // What has something near to the query is what was found.
+        let g = x.glimpse(q, 300)
+        let count = [id for id in 0u32..3000 if g.has(id)].len()
+        assert count == g.found().len() && count > 200 && count < 2400 && g.found().to_vec().all({ id => g.has(id) })
+    }
+}
+
+/// Sums of likenesses with weights.
+priv struct Weighted { weights: Vec<f32> }
+impl Scoring for Weighted {
+    fn score(m: Weighted, likenesses: [f32]) -> f32 { blooddb.math.dot(m.weights, likenesses) }
+    fn guess(m: Weighted, likenesses: [f32]) -> f32 { blooddb.math.dot(m.weights, likenesses) }
+    fn hope(m: Weighted, likenesses: [f32], slack: [f32]) -> f32 {
+        let sum = 0.0f32
+        for i in 0..likenesses.len() { sum = sum + m.weights[i] * likenesses[i] + m.weights[i].abs() * slack[i] }
+        sum
+    }
+    fn wants_any(m: Weighted) -> bool { m.weights.any(|w: f32| -> bool { w > 0.0f32 }) }
+}
+
+test "the best points for several examples are found" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let (metric, dim) = ([blooddb.math.Metric.Dot, .Euclid][seed % 2], 40u64)
+        let some = some_points(mut random, 3000, 6, dim)
+        let bytes = bytes_from(some.values)
+        let (rows, room) = (blooddb.math.Rows { bytes, dim, number: .F32 }, blooddb.math.Room.new())
+        let x = index_for(rows, metric, some.ends)?
+        let (wanted, found) = (0u64, 0u64)
+        for weights in [[1.0f32].to_vec(), [1.0f32, 1.0].to_vec(), [1.0f32, -0.5, 0.5].to_vec(), [-1.0f32].to_vec(), [-1.0f32, -0.5].to_vec()] {
+            let m = Weighted { weights: weights.clone() }
+            let (probes, asked): (Vec<Vec<u8>>, Vec<Asked>) = ([], [])
+            for _ in weights {
+                let (count, from) = (1 + random.below(12), random.below(4000))
+                let probe = bytes[from * rows.stride()..(from + count) * rows.stride()].to_vec()
+                asked.push(x.ask(blooddb.math.Rows { bytes: probe, dim, number: .F32 }) ?? { assert false; return })
+                probes.push(probe)
+            }
+            let all: Vec<blooddb.graph.Hit> = []
+            for id in 0u32..3000 {
+                let (a, b) = x.span(id)
+                let each: Vec<f32> = []
+                for p in probes { each.push(blooddb.math.rows_to_rows(metric, p, rows, a, b, mut room)) }
+                if id % 2 == 0 { all.push(blooddb.graph.Hit { id, score: m.score(each) }) }
+            }
+            let truth = best_in(all, 10)
+            let s = Mixture { x, rows, probes, asked, aim: Aim { limit: 10, ef: 128, fits: 0.5 } }
+            let (near, those) = (s.near<Weighted, Even>(m, Even {}), s.near_those<Weighted>(m, [2 * i for i in 0u32..1500]))
+            assert near.is_over && those.is_over
+            for hits in [near.hits.view_of(), those.hits.view_of()] {
+                let ids: Vec<u32> = [h.id for h in hits]
+                std.slice.sort_u32(mut ids.view_of_mut())
+                for i in 1..ids.len() { assert ids[i] != ids[i - 1] }
+                for h in hits { assert h.id % 2 == 0 && all[h.id.to_u64() / 2].score == h.score }
+                wanted = wanted + 10
+                found = found + both(truth, best_in(hits, 10))
+            }
+            // Nobody asks for everything.
+            assert near.hits.len() < 700 && those.hits.len() < 700
+            let none = s.near<Weighted, Nobody>(m, Nobody {})
+            assert none.hits.len() == 0 && !none.is_over
+        }
+        assert found == wanted
+    }
+}
+
+test "what's far from an example is found without looking around it" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let some = some_points(mut random, 3000, 6, 40)
+        let bytes = bytes_from(some.values)
+        let (rows, room) = (blooddb.math.Rows { bytes, dim: 40, number: .F32 }, blooddb.math.Room.new())
+        let x = index_for(rows, .Dot, some.ends)?
+        let (m, probe) = (Weighted { weights: [-1.0f32] }, bytes[0..6 * 160].to_vec())
+        let q = x.ask(blooddb.math.Rows { bytes: probe, dim: 40, number: .F32 }) ?? { assert false; return }
+        let all: Vec<blooddb.graph.Hit> = []
+        for id in 0u32..3000 { let (a, b) = x.span(id); if id % 2 == 0 { all.push(blooddb.graph.Hit { id, score: -blooddb.math.rows_to_rows(.Dot, probe, rows, a, b, mut room) }) } }
+        // So little effort that few points are looked at around the example.
+        let s = Mixture { x, rows, probes: [probe], asked: [q], aim: Aim { limit: 10, ef: 8 } }
+        assert both(best_in(all, 10), best_in(s.near<Weighted, Even>(m, Even {}).hits, 10)) >= 9
+    }
+}

@@ -37,8 +37,15 @@ test "the work has limits that the settings tell" {
     assert !made("{\"vectors\":{\"size\":4,\"distance\":\"Dot\"},\"optimizers_config\":{\"max_optimization_threads\":0}}")?.may_improve()
 }
 
-test "only single dense vectors get links" {
-    assert graphs("{\"vectors\":{\"size\":4,\"distance\":\"Dot\",\"multivector_config\":{\"comparator\":\"max_sim\"}},\"sparse_vectors\":{\"s\":{}}}")?.len() == 0
+/// The same if points have several vectors.
+priv fn several(distance: str, more: str) -> Vec<(u32, u64, u64)> fails { blooddb.json.Bad } {
+    graphs("{\"vectors\":{\"size\":4,\"distance\":\"$distance\",\"multivector_config\":{\"comparator\":\"max_sim\"}},\"sparse_vectors\":{\"s\":{}}$more}")?
+}
+
+test "sparse vectors get no links, and for several vectors per point there's only one kind of index" {
+    assert several("Dot", "")? == [(0u32, 0u64, 0u64)].to_vec()
+    assert several("Euclid", ",\"hnsw_config\":{\"m\":32}")? == [(0u32, 0u64, 0u64)].to_vec()
+    assert several("Dot", ",\"hnsw_config\":{\"m\":0}")?.len() == 0 && several("Manhattan", "")?.len() == 0
 }
 
 test "a vector name can say from which size on links are used" {

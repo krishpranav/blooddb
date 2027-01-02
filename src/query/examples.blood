@@ -128,7 +128,7 @@ priv fn Exampled.best_rows(e: Exampled, move rows: Vec<u32>) -> Vec<u64> {
 
 /// The rows of the best `limit` of some vectors.
 priv fn Exampled.rows_of(e: Exampled, hits: [blooddb.graph.Hit]) -> Vec<u32> {
-    let best = Best.new(e.limit)
+    let best = blooddb.math.Best.new(e.limit)
     for h in hits { best.see(blooddb.math.pack(h.id, h.score)) }
     [e.v.row(blooddb.math.packed_id(x)) for x in best.list()]
 }
@@ -228,7 +228,7 @@ fn OneShard.by_examples(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vector
         return match (Linked { t, v, x, query: one.values, limit: wanted, ef: how.ef }).find(s.o, i, rule) {
             .Left(rows) => .Some(r.best_of(v, rows, limit)),
             .Near(hits) => {
-                let near = Best.new(wanted)
+                let near = blooddb.math.Best.new(wanted)
                 for h in hits { near.see(blooddb.math.pack(h.id, h.score)) }
                 .Some(r.best_of(v, [v.row(blooddb.math.packed_id(x)) for x in near.list()], limit))
             }

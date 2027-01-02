@@ -1,0 +1,87 @@
+/// Times searches for points with several vectors each, without network and JSON.
+///
+///     many_bench FOLDER [BUDGET GUESSED COMPARED SURE ROUNDS]
+///
+/// The folder has base.f32, ends.u64, query.f32, truth.u32 (the best 100 of each query) from `bench/texts.py`.
+/// Without further numbers, several ways to search are tried. The index is kept in the folder.
+namespace blooddb.tools.many
+
+priv const LIMIT: u64 = 10
+priv const TRUTH_WIDTH: u64 = 100
+priv const ROUNDS: u64 = 10
+priv const TASK: u64 = 10
+
+priv fn seconds_since(start: u64) -> f64 { (std.perf.now_ns() - start).to_f64() / 1000000000.0 }
+
+priv struct Data { dim: u64, rows: Vec<u8>, ends: Vec<u32>, queries: Vec<u8>, truth: Vec<u32>, each: u64 }
+
+priv fn read_data(folder: str) -> Data needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (ends, truth) = (std.sys.Fs.read("$folder/ends.u64")?, blooddb.tools.read_ids("$folder/truth.u32")?)
+    let (rows, queries) = (std.sys.Fs.read("$folder/base.f32")?, std.sys.Fs.read("$folder/query.f32")?)
+    let ends: Vec<u32> = [std.bytes.load_u64_le(ends, i * 8).to_u32() for i in 0..ends.len() / 8]
+    if ends[0] == 0 { let _ = ends.try_remove(0) }
+    let dim = rows.len() / 4 / ends[ends.len() - 1].to_u64()
+    let each = queries.len() / (truth.len() / TRUTH_WIDTH)
+    Data { dim, rows, ends, queries, truth, each }
+}
+
+priv struct All {}
+impl blooddb.graph.Accept for All { fn accepts(a: All, id: u32) -> bool { true } }
+
+priv struct Answer { ids: Vec<u32>, guessed: u64, compared: u64 }
+
+priv fn search(d: Data, x: blooddb.many.ManyIndex, i: u64, effort: blooddb.many.Effort) -> Answer {
+    let rows = blooddb.math.Rows { bytes: d.rows, dim: d.dim, number: .F32 }
+    let probe = d.queries[i * d.each..(i + 1) * d.each]
+    let q = x.ask(blooddb.math.Rows { bytes: probe, dim: d.dim, number: .F32 }) ?? { return Answer { ids: [], guessed: 0, compared: 0 } }
+    let found = (blooddb.many.Search { x, rows, probe, q, aim: blooddb.many.Aim { limit: LIMIT, ef: 128 }, effort }).near<All>(All {})
+    let best = blooddb.math.Best.new(LIMIT)
+    for h in found.hits { best.see(blooddb.math.pack(h.id, h.score)) }
+    Answer { ids: [blooddb.math.packed_id(item) for item in best.list()], guessed: found.guessed, compared: found.hits.len() }
+}
+
+priv fn measure(d: Data, x: blooddb.many.ManyIndex, e: blooddb.many.Effort) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let count = d.truth.len() / TRUTH_WIDTH
+    let (right, guessed, compared, began) = (0u64, 0u64, 0u64, std.perf.now_ns())
+    for i in 0..count {
+        let a = search(d, x, i, e)
+        for id in a.ids { if d.truth[i * TRUTH_WIDTH..i * TRUTH_WIDTH + LIMIT].to_vec().contains(id) { right = right + 1 } }
+        guessed = guessed + a.guessed
+        compared = compared + a.compared
+    }
+    let alone = seconds_since(began) * 1000000.0 / count.to_f64()
+    let parts: Vec<u64> = [i * TASK for i in 0..count * ROUNDS / TASK]
+    let start = std.perf.now_ns()
+    let _ = std.tasks.par_map_dynamic(parts, 1, |from: u64| -> u64 { let n = 0u64; for i in from..from + TASK { n = n + search(d, x, i % count, e).compared }; n })
+    let busy = (count * ROUNDS).to_f64() / seconds_since(start)
+    let recall = std.text.fmt_f64_fixed_ties_even(100.0 * right.to_f64() / (count * LIMIT).to_f64(), 2)
+    std.sys.Stdio.write_out("budget ${e.budget}, least ${e.guessed} ${e.compared}, sure ${e.sure}: recall $recall%, alone ${alone.to_u64()} us, ${busy.to_u64()}/s, guessed ${guessed / count}, compared ${compared / count}\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow, blooddb.disk.Damaged } {
+    provide { std.tasks.PoolTasks, blooddb.disk.Pages, blooddb.disk.Mapped } {
+        let folder = blooddb.tools.argument(0, ".data/marco")
+        let d = read_data(folder)?
+        let (rows, file) = (blooddb.math.Rows { bytes: d.rows, dim: d.dim, number: .F32 }, "$folder/bench.many")
+        let start = std.perf.now_ns()
+        let w = blooddb.disk.PartsWriter.to_file(file)?
+        let parts = match try blooddb.many.write(rows, .Dot, 1, d.ends, blooddb.graph.Stopper.new(), mut w) {
+            .Ok(_) => w.finish(.Often)?,
+            .Err(e) => { w.abandon(); fail e }
+        }
+        std.sys.Stdio.write_out("${d.ends.len()} points, ${rows.len()} vectors: index of ${parts.len() >> 20} MiB in ${seconds_since(start)} s\n")?
+        let x = blooddb.many.ManyIndex.new(parts, 1, 1, .Dot)?
+        let budget = std.num.parse_u64(blooddb.tools.argument(1, "0"))?
+        let usual = blooddb.many.Effort { budget, guessed: 32, compared: 12, sure: 2.0 }
+        if budget > 0 {
+            for _ in 0..std.num.parse_u64(blooddb.tools.argument(5, "1"))? { measure(d, x, blooddb.many.Effort {
+                guessed: std.num.parse_u64(blooddb.tools.argument(2, "32"))?, compared: std.num.parse_u64(blooddb.tools.argument(3, "12"))?,
+                sure: std.num.parse_f64(blooddb.tools.argument(4, "2"))?.to_f32(), ..usual
+            })? }
+            return
+        }
+        for (budget, sure) in [(1600u64, 1.0f32), (1600, 1.5), (1600, 2.0), (1600, 3.0), (3200, 1.0), (3200, 1.5), (3200, 2.0), (3200, 2.5), (3200, 3.0), (6400, 1.5), (6400, 2.0), (6400, 3.0)] {
+            measure(d, x, blooddb.many.Effort { budget, sure, ..usual })?
+        }
+    }
+}

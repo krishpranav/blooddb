@@ -17,8 +17,8 @@ pub struct Aims { pub graphs: Vec<Wanted>, pub rules: Rules }
 @derive(Copy)
 priv struct Known { number: Option<u64>, facts: Facts }
 
-/// Whether vectors are linked just as they should be.
-fn Piece.has_links(p: Piece, w: Wanted) -> bool { if p.index_of(w.of) is .Some(at) { p.indexes[at].care == w.care } else { false } }
+/// Whether vectors are linked just as they should be. Where points have several, there's only one way.
+fn Piece.has_links(p: Piece, w: Wanted) -> bool { if p.index_of(w.of) is .Some(at) { p.indexes[at].care == w.care } else { p.many_at(w.of) is .Some(_) } }
 
 priv fn facts_of(p: Part, a: Aims, schema: blooddb.segment.Schema) -> Facts {
     let (count, gone, bytes) = (p.table.count(), p.piece.segment.gone_count(), p.piece.segment.parts().len())
@@ -134,18 +134,26 @@ priv fn Writer.plan_work(mut w: Writer, move view: std.sync.Shared<View>, pieces
 }
 
 /// All links of a piece, as they are.
-priv fn Piece.own_links(p: Piece, schema: blooddb.segment.Schema) -> Vec<Wish> {
+fn Piece.own_links(p: Piece, schema: blooddb.segment.Schema) -> Vec<Wish> {
     let out: Vec<Wish> = []
     for i in 0..p.indexes.len() {
         let spec = schema.numbered(p.indexes[i].of) ?? { continue }
         out.push(Wish { spec, care: p.indexes[i].care, file: p.indexes[i].file, is_there: true })
+    }
+    for x in p.many {
+        let spec = schema.numbered(x.of) ?? { continue }
+        out.push(Wish { spec, care: blooddb.index.NO_CARE, file: x.file, is_there: true })
     }
     out
 }
 
 /// The file with the links that a piece has already as they are wanted.
 priv fn kept_file(o: Opened, number: u64, x: Wanted) -> Option<u64> {
-    for p in o.parts { if p.piece.number == number && p.piece.has_links(x) { if p.piece.index_of(x.of) is .Some(at) { let file = p.piece.indexes[at].file; return .Some(file) } } }
+    for p in o.parts {
+        if p.piece.number != number || !p.piece.has_links(x) { continue }
+        if p.piece.index_of(x.of) is .Some(at) { let file = p.piece.indexes[at].file; return .Some(file) }
+        if p.piece.many_at(x.of) is .Some(at) { let file = p.piece.many[at].file; return .Some(file) }
+    }
     .None
 }
 
@@ -158,10 +166,15 @@ priv fn Home.join(h: Home, w: Work) -> Option<blooddb.segment.Segment> needs { s
 }
 
 /// Makes the links of a new piece. Tells whether it came to the end.
-priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: blooddb.graph.Stopper, mut out: Vec<blooddb.index.VectorIndex>) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: blooddb.graph.Stopper, mut out: Vec<blooddb.index.VectorIndex>, mut many: Vec<blooddb.many.ManyIndex>) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     for x in wishes {
         let v = rows.table(0).vectors(x.spec) ?? { continue }
         if v.rows.len() == 0 { continue }
+        if has_many(x.spec) {
+            if !x.is_there && !h.write_many(x.file, x.spec, rows, stop)? { return false }
+            many.push(h.open_many(x.file, x.spec, rows)?)
+            continue
+        }
         if !x.is_there {
             let path = h.path(x.file, "graph")
             let made = try { blooddb.index.link(v.rows, v.metric, x.care, path, stop)? } catch {
@@ -201,9 +214,9 @@ priv fn Shard.carry_through(s: Shard, move w: Work, meanwhile: () -> ()) -> bool
     meanwhile()
     match move made {
         .Ok(x) => {
-            let Made { rows, indexed, is_whole } = move x
+            let Made { rows, many, indexed, is_whole } = move x
             if !is_whole { drop_indexes(move indexes); s.give_up(h, move w); return false }
-            s.finish_work(move w, move rows, move indexes, indexed)
+            s.finish_work(move w, move rows, move indexes, many, indexed)
             s.save()?
             true
         }
@@ -212,26 +225,26 @@ priv fn Shard.carry_through(s: Shard, move w: Work, meanwhile: () -> ()) -> bool
 }
 
 /// What came of some work: the rows, if there are any, and whether it came to the end.
-priv struct Made { rows: Option<blooddb.segment.Segment>, indexed: Indexed, is_whole: bool }
+priv struct Made { rows: Option<blooddb.segment.Segment>, many: Vec<blooddb.many.ManyIndex> = [], indexed: Indexed, is_whole: bool }
 
 priv fn Home.make(h: Home, w: Work, stop: blooddb.graph.Stopper, mut indexes: Vec<blooddb.index.VectorIndex>) -> Made needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let none = Indexed.nothing()
     match h.join(w)? {
         .None => Made { rows: .None, indexed: none, is_whole: true },
         .Some(rows) => match h.make_indexes(rows, w.indexes, stop)? {
-            .Some(indexed) => { let is_whole = h.link(rows, w.wishes, stop, mut indexes)?; Made { rows: .Some(move rows), indexed, is_whole } }
+            .Some(indexed) => { let many: Vec<blooddb.many.ManyIndex> = []; let is_whole = h.link(rows, w.wishes, stop, mut indexes, mut many)?; Made { rows: .Some(move rows), many, indexed, is_whole } }
             .None => Made { rows: .Some(move rows), indexed: none, is_whole: false },
         },
     }
 }
 
 /// Puts a new piece in the place of the old ones.
-priv fn Shard.finish_work(s: Shard, move work: Work, move rows: Option<blooddb.segment.Segment>, move indexes: Vec<blooddb.index.VectorIndex>, move indexed: Indexed) {
+priv fn Shard.finish_work(s: Shard, move work: Work, move rows: Option<blooddb.segment.Segment>, move indexes: Vec<blooddb.index.VectorIndex>, move many: Vec<blooddb.many.ManyIndex>, move indexed: Indexed) {
     let Indexed { fields, sparse, unfit } = indexed
     let Work { view: old, op, pieces, number, keeps_rows, old_files, .. } = move work
     let fresh: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
     match move rows {
-        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes, fields, sparse, gone: nothing_gone(), unfit })),
+        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes, many, fields, sparse, gone: nothing_gone(), unfit })),
         .None => drop_indexes(move indexes),
     }
     std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {

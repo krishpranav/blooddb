@@ -1,0 +1,197 @@
+/// Estimating the products of one vector with sixteen others at once, from one bit per number.
+///
+/// What's kept of a vector is its difference to the centre next to it, rotated, and of that only the signs:
+/// the method of [[blooddb.sketch]]. Sixteen vectors are a block, and the bytes of their signs take turns. So
+/// for half a byte, a table with the sums of four numbers of the query for all sixteen combinations of signs
+/// is looked up for sixteen vectors by one instruction ("fast scan", André, Kermarrec and Le Scouarnec, VLDB 2015).
+namespace blooddb.many
+
+/// So many vectors are a block.
+const LANES: u64 = 16
+/// The signs of so many numbers are added up in one step of the loop.
+priv const STEP_BITS: u64 = 16
+/// Four entries of the tables are added up in a byte, and all of them in 16 bits with a sign.
+priv const MOST_ENTRY: u64 = 63
+priv const MOST_SUM: u64 = 32767
+/// The bytes of 128 bits of sixteen vectors, and of the tables for them.
+priv const LONG_SIGNS: u64 = 256
+priv const LONG_TABLES: u64 = 512
+priv const SEED: u64 = 0x6264_6D61_6E79
+
+/// Turns differences to a centre into signs.
+pub struct Coder { priv dim: u64, pub bits: u64, priv rotation: blooddb.sketch.Rotation }
+
+/// Fewest bits for a vector, and the number that the bits are a multiple of.
+priv const BITS: u64 = 128
+
+pub fn Coder.new(dim: u64) -> Coder {
+    let bits = std.num.max<u64>(blooddb.math.steps(dim, BITS), 1) * BITS
+    Coder { dim, bits, rotation: blooddb.sketch.Rotation.new(bits, SEED) }
+}
+
+/// Rotates the first `dim` numbers of `x`, which has room for as many as there are bits.
+pub fn Coder.turn(c: Coder, mut x: [f32]) requires x.len() == c.bits {
+    for i in c.dim..c.bits { x[i] = 0.0f32 }
+    c.rotation.apply(mut x)
+}
+
+/// Writes the signs of a rotated vector. Returns what the sum of a query's rotated numbers, each with the sign that
+/// it has here, has to be multiplied with for an estimate of the product of both vectors.
+pub fn sign_bits(turned: [f32], mut signs: [u8]) -> f32 requires signs.len() * 8 == turned.len() {
+    let (size, reach) = (0.0f64, 0.0f64)
+    for byte in 0..signs.len() {
+        let packed = 0u32
+        for bit in 0u32..8 {
+            let x = turned[byte * 8 + bit.to_u64()]
+            size = size + x.to_f64() * x.to_f64()
+            reach = reach + x.abs().to_f64()
+            if x > 0.0f32 { packed = packed | (1u32 << bit) }
+        }
+        signs[byte] = packed.to_u8()
+    }
+    if reach > 0.0f64 { (size / reach).to_f32() } else { 0.0f32 }
+}
+
+/// How the blocks of an index are laid out: the signs of all vectors, byte by byte, then for each vector its scale,
+/// then what's added for it if anything is, and then a number: which point or which centre it belongs to.
+@derive(Copy, Eq, Show)
+pub struct Layout { pub bits: u64, pub has_extras: bool }
+
+pub fn Layout.signs(l: Layout) -> u64 { l.bits / 8 * LANES }
+pub fn Layout.scales(l: Layout) -> u64 { l.signs() }
+pub fn Layout.extras(l: Layout) -> u64 { l.signs() + 4 * LANES }
+pub fn Layout.tags(l: Layout) -> u64 { l.signs() + if l.has_extras { 8 * LANES } else { 4 * LANES } }
+/// Bytes per block.
+pub fn Layout.stride(l: Layout) -> u64 { l.tags() + 4 * LANES }
+
+/// Puts a vector into its place in a block.
+pub fn Layout.put(l: Layout, mut block: [u8], lane: u64, signs: [u8], scale: f32, extra: f32, tag: u32) requires block.len() == l.stride() && lane < LANES {
+    for i in 0..signs.len() { block[i * LANES + lane] = signs[i] }
+    std.bytes.store_u32_le_slice(mut block, l.scales() + 4 * lane, scale.to_bits())
+    if l.has_extras { std.bytes.store_u32_le_slice(mut block, l.extras() + 4 * lane, extra.to_bits()) }
+    std.bytes.store_u32_le_slice(mut block, l.tags() + 4 * lane, tag)
+}
+
+@inline
+pub fn Layout.tag(l: Layout, block: [u8], lane: u64) -> u32 { std.bytes.load_u32_le(block, l.tags() + 4 * lane) }
+
+/// The numbers of a rotated query, ready to be added up with the signs of other vectors.
+pub struct Lookup {
+    /// For every four numbers the sums for all combinations of signs, as 16 bytes.
+    priv tables: Vec<u8>,
+    /// The sum for a vector is `base` and `step` times what comes out of the tables.
+    priv base: f32,
+    priv step: f32,
+}
+
+pub fn Lookup.of(turned: [f32]) -> Lookup requires turned.len() % STEP_BITS == 0 && turned.len() > 0 {
+    let fours = turned.len() / 4
+    let (widest, all) = (0.0f32, 0.0f32)
+    for i in 0..fours {
+        let reach = turned[4 * i].abs() + turned[4 * i + 1].abs() + turned[4 * i + 2].abs() + turned[4 * i + 3].abs()
+        widest = std.f32.max(widest, reach)
+        all = all + reach
+    }
+    let most = std.num.min<u64>(MOST_ENTRY, MOST_SUM / fours).to_f32()
+    let step = if widest > 0.0f32 && widest < std.f32.INFINITY { 2.0f32 * widest / most } else { 1.0f32 }
+    let tables = Vec.zeroed_u8(fours * 16)
+    let sums = [0.0f32; 16]
+    for i in 0..fours {
+        // All signs the other way: nothing of any number. Each right one adds the number twice.
+        sums[0] = 0.0
+        for k in 0..4 { let x = turned[4 * i + k]; if x < 0.0f32 { sums[0] = sums[0] - 2.0f32 * x } }
+        for k in 0..4 {
+            let (x, count) = (2.0f32 * turned[4 * i + k], 1u64 << k)
+            for j in 0..count { sums[count + j] = sums[j] + x }
+        }
+        for j in 0..16 { tables[i * 16 + j] = (sums[j] / step + 0.5f32).to_u8() }
+    }
+    Lookup { tables, base: -all, step }
+}
+
+/// What comes out of the tables for the 16 vectors of a block.
+@inline(always)
+@overflow(wrap)
+priv fn look_up(signs: [u8], tables: [u8]) -> simd<i16, 16> {
+    let low = std.simd.u8x16.splat(15u8)
+    let four = std.simd.u8x16.splat(4u8)
+    let sum = std.simd.i16x16.splat(0i16)
+    // Blocks have 128 bits or a multiple of them, so the step is that long. Within it nothing has to be checked.
+    for step in 0..signs.len() / LONG_SIGNS {
+        let (s, t) = (signs[step * LONG_SIGNS..(step + 1) * LONG_SIGNS], tables[step * LONG_TABLES..(step + 1) * LONG_TABLES])
+        for k in 0..LONG_SIGNS / (2 * LANES) {
+            let (a, b) = (std.simd.u8x16.load_slice(s, 2 * k * LANES), std.simd.u8x16.load_slice(s, (2 * k + 1) * LANES))
+            let first = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(t, 4 * k * LANES), a & low) + std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(t, (4 * k + 1) * LANES), a >> four)
+            let second = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(t, (4 * k + 2) * LANES), b & low) + std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(t, (4 * k + 3) * LANES), b >> four)
+            sum = sum + std.simd.i16x16.widen_u8(first + second)
+        }
+    }
+    sum
+}
+
+/// The likenesses of the vectors of a block to a query: `near`, which are those of their centres, and what the signs
+/// say about the rest.
+@inline(always)
+@overflow(wrap)
+pub fn Layout.estimate(l: Layout, block: [u8], q: Lookup, near: simd<f32, 8>, others: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let sums = std.simd.i16x16.to_array(look_up(block[0..l.signs()], q.tables))
+    let (base, step) = (std.simd.f32x8.splat(q.base), std.simd.f32x8.splat(q.step))
+    let first = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(sums, 0))), step, base)
+    let second = std.simd.f32x8.fma(std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(sums, 8))), step, base)
+    let (at, size) = (l.scales(), 2 * LANES)
+    let (a, b) = (std.simd.f32x8.fma(first, std.simd.f32x8.load(block, at), near), std.simd.f32x8.fma(second, std.simd.f32x8.load(block, at + size), others))
+    if !l.has_extras { return (a, b) }
+    let extras = l.extras()
+    (a + std.simd.f32x8.load(block, extras), b + std.simd.f32x8.load(block, extras + size))
+}
+
+test "the signs of sixteen vectors tell about their products with a query" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let dim = 1 + random.below(300)
+    let c = Coder.new(dim)
+    let l = Layout { bits: c.bits, has_extras: random.below(2) == 1 }
+    let block = Vec.zeroed_u8(l.stride())
+    let rows: Vec<Vec<f32>> = [[random.normal_f32() for _ in 0..dim] for _ in 0..LANES]
+    for i in 0..LANES {
+        let (turned, signs) = (std.Vec.filled<f32>(c.bits, 0.0), Vec.zeroed_u8(c.bits / 8))
+        for k in 0..dim { turned[k] = rows[i][k] }
+        c.turn(mut turned)
+        let scale = sign_bits(turned, mut signs)
+        l.put(mut block, i, signs, scale, i.to_f32(), 100 + i.to_u32())
+    }
+    // Half of the query is one of the vectors, so that there are large products and small ones.
+    let query: Vec<f32> = [rows[3][k] + random.normal_f32() for k in 0..dim]
+    let turned = std.Vec.filled<f32>(c.bits, 0.0)
+    for k in 0..dim { turned[k] = query[k] }
+    c.turn(mut turned)
+    let (a, b) = l.estimate(block, Lookup.of(turned), std.simd.f32x8.splat(5.0f32), std.simd.f32x8.splat(7.0f32))
+    let size = blooddb.math.dot(query, query).sqrt()
+    for i in 0..LANES {
+        let got = if i < 8 { std.simd.f32x8.lane(a, i) - 5.0f32 } else { std.simd.f32x8.lane(b, i - 8) - 7.0f32 }
+        let estimate = got - if l.has_extras { i.to_f32() } else { 0.0f32 }
+        let (truth, length) = (blooddb.math.dot(rows[i], query), blooddb.math.dot(rows[i], rows[i]).sqrt())
+        // The standard error is about three quarters of both lengths, divided by the root of the bits.
+        assert (estimate - truth).abs() < 5.0f32 * 0.76 * size * length / c.bits.to_f32().sqrt()
+        assert l.tag(block, i) == 100 + i.to_u32()
+    }
+}
+
+test "the tables add up what the signs say" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let bits = [128u64, 256, 768, 4096][random.below(4)]
+    let turned: Vec<f32> = [random.normal_f32() * random.unit_f32() for _ in 0..bits]
+    let q = Lookup.of(turned)
+    let l = Layout { bits, has_extras: false }
+    let block = Vec.zeroed_u8(l.stride())
+    let all: Vec<Vec<u8>> = [if i == 0 { Vec.zeroed_u8(bits / 8) } else if i == 1 { Vec.filled<u8>(bits / 8, 255u8) } else { [random.below(256).to_u8() for _ in 0..bits / 8] } for i in 0..LANES]
+    for i in 0..LANES { l.put(mut block, i, all[i], 1.0, 0.0, 0) }
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let (a, b) = l.estimate(block, q, zero, zero)
+    for i in 0..LANES {
+        let sum = 0.0f32
+        for k in 0..bits { if (all[i][k / 8] >> (k % 8).to_u8()) & 1 == 1 { sum = sum + turned[k] } else { sum = sum - turned[k] } }
+        let got = if i < 8 { std.simd.f32x8.lane(a, i) } else { std.simd.f32x8.lane(b, i - 8) }
+        // Every entry of a table is rounded to a step.
+        assert (got - sum).abs() <= q.step * (bits / 4).to_f32().sqrt() * 2.0f32 + 0.001
+    }
+}

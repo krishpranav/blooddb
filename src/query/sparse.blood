@@ -23,11 +23,7 @@ priv struct Hunt {
 fn OneShard.best_sparse(s: OneShard, r: Ready, scope: Scope, limit: u64, threshold: Option<f32>) -> Vec<Hit> {
     let out: Vec<Hit> = []
     let h = Hunt { r, p: blooddb.sparse.Probe.new(r.probes[0].dims, r.probes[0].values), limit, top: blooddb.sparse.Leaders.new(limit, threshold), rows: std.Vec.filled<Option<Vec<u32>>>(s.to - s.from, .None), has_zeros: .None }
-    // The largest part probably has most of the best points. Then little is left to look at in the others.
-    let parts: Vec<(u64, u64)> = []
-    for i in s.from..s.to { if s.o.parts[i].table.vectors(r.spec) is .Some(v) { parts.push((v.rows.len(), i)) } }
-    parts.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0).then(a.1.cmp(b.1)) })
-    for (_, i) in parts {
+    for i in s.largest_first(r.spec) {
         let v = s.o.parts[i].table.vectors(r.spec) ?? { continue }
         s.add_hits(r, i, h.best_in(s, i, v, scope), mut out)
     }
@@ -44,7 +40,7 @@ priv fn Hunt.best_in(mut h: Hunt, s: OneShard, i: u64, v: blooddb.segment.Vector
     }
     h.list(s, i, scope)
     let rows = std.mem.replace<Option<Vec<u32>>>(mut h.rows[i - s.from], .None) ?? []
-    let best = Best.new(h.limit)
+    let best = blooddb.math.Best.new(h.limit)
     let zeros = h.compare(v, rows, mut best)
     h.rows[i - s.from] = .Some(rows)
     if zeros.len() > 0 && h.wants_zeros(s, scope) { h.add_zeros(v, zeros, mut best) }
@@ -78,7 +74,7 @@ priv fn Hunt.wants_zeros(mut h: Hunt, s: OneShard, scope: Scope) -> bool {
 }
 
 /// Compares the query with each of the rows. Returns those with a score of 0.
-priv fn Hunt.compare(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut best: Best) -> Vec<u32> {
+priv fn Hunt.compare(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut best: blooddb.math.Best) -> Vec<u32> {
     let (zeros, flip, room): (Vec<u32>, u32, Vec<u64>) = ([], h.r.flip(), h.p.room())
     for row in rows {
         let slot = v.slot(row)
@@ -93,7 +89,7 @@ priv fn Hunt.compare(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut b
 }
 
 /// Adds those of the rows with a score of 0 that have a dimension in common with the query. Most haven't.
-priv fn Hunt.add_zeros(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut best: Best) {
+priv fn Hunt.add_zeros(mut h: Hunt, v: blooddb.segment.Vectors, rows: [u32], mut best: blooddb.math.Best) {
     for row in rows {
         let slot = v.slot(row)
         if blooddb.sparse.product(v.dims_of(slot), v.values(slot), h.p.dims, h.p.weights) is .None { continue }
@@ -119,7 +115,7 @@ priv fn Hunt.by_bounds(mut h: Hunt, s: OneShard, i: u64, v: blooddb.segment.Vect
 }
 
 priv fn Hunt.packed(h: Hunt, v: blooddb.segment.Vectors, found: [blooddb.sparse.Found]) -> Vec<u64> {
-    let (best, flip) = (Best.new(h.limit), h.r.flip())
+    let (best, flip) = (blooddb.math.Best.new(h.limit), h.r.flip())
     for f in found { best.see(blooddb.math.pack(v.row(f.slot) ^ flip, f.score)) }
     best.list()
 }

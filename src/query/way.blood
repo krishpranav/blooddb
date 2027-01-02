@@ -106,6 +106,57 @@ pub fn Way.guess(w: Way, l: Likenesses, point: u64, slack: f32) -> f32 {
     }
 }
 
+priv fn off_by_two(a: f32, b: f32) -> f32 { (a * a + b * b).sqrt() }
+
+/// The best score that a point with these likenesses can hope for, if the one with each vector may be off by what `slack`
+/// says for it. Examples are often alike, and then what's wrong about one of them is wrong about the others too. So for
+/// a sum all may be that far off at once, but for a pair that's unlikely.
+pub fn Way.hope(w: Way, likenesses: [f32], slack: [f32]) -> f32 requires slack.len() == likenesses.len() && likenesses.len() > 0 {
+    let n = likenesses.len()
+    match w {
+        .Nearest => likenesses[0] + slack[0],
+        .Best { wanted } => {
+            let (good, bad) = (std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+            for i in 0..wanted { good = std.f32.max(good, likenesses[i] + slack[i]) }
+            for i in wanted..n { bad = std.f32.max(bad, likenesses[i] - slack[i]) }
+            if good > bad { share(good) } else { -share(bad) }
+        }
+        .Sum { .. } => {
+            let off = 0.0f32
+            for s in slack { off = off + s }
+            w.score(Likenesses { values: likenesses, points: 1 }, 0) + off
+        }
+        .Discover => {
+            let rank = 0.0f32
+            for i in 0..(n - 1) / 2 {
+                let (good, bad) = (1 + 2 * i, 2 + 2 * i)
+                rank = rank + if likenesses[good] + off_by_two(slack[good], slack[bad]) > likenesses[bad] { 1.0f32 } else { -1.0 }
+            }
+            rank + share(likenesses[0] + slack[0])
+        }
+        .Context => {
+            let sum = 0.0f32
+            for i in 0..n / 2 { sum = sum + squeezed(std.f32.min(likenesses[2 * i] - likenesses[2 * i + 1] + off_by_two(slack[2 * i], slack[2 * i + 1]) - std.f32.EPSILON, 0.0f32)) }
+            sum
+        }
+        .Feedback { target, weights } => {
+            let off = target.to_f32().abs() * slack[0]
+            for i in 0..weights.len() { off = off + weights[i].to_f32().abs() * slack[1 + i] }
+            w.score(Likenesses { values: likenesses, points: 1 }, 0) + off
+        }
+    }
+}
+
+/// Whether a point has to be near to one of the vectors to have a good score.
+pub fn Way.wants_any(w: Way) -> bool {
+    match w {
+        .Best { wanted } => wanted > 0,
+        .Sum { wanted } => wanted > 0,
+        .Feedback { target, weights } => target > 0.0 || weights.any({ x => x > 0.0 }),
+        _ => true,
+    }
+}
+
 /// How much each example counts if `scores` tell how good they are. Of every two examples with
 /// different scores the better one gains what the other one loses: more, the further they're apart.
 pub fn feedback_weights(scores: [f32], power: f32, factor: f32) -> Vec<f64> {
@@ -175,4 +226,41 @@ test "the points of a batch are scored on their own" {
     let way: Way = .Sum { wanted: 1 }
     assert way.score(l, 0) == -1.0f32
     assert way.score(l, 1) == 5.0f32
+}
+
+/// Whatever likenesses within the slack turn out to be true, the score isn't better than what was hoped for.
+test "no point is better than its hope" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let ways: [Way; 7] = [.Nearest, .Best { wanted: 2 }, .Best { wanted: 0 }, .Best { wanted: 4 }, .Sum { wanted: 2 }, .Sum { wanted: 0 }, .Feedback { target: 0.7, weights: [0.5, -1.5, 0.2] }]
+    for w in ways {
+        for _ in 0u64..50 {
+            let (middle, slack): (Vec<f32>, Vec<f32>) = ([3.0f32 * random.normal_f32() for _ in 0u64..4], [random.unit_f32() for _ in 0u64..4])
+            let n = if w is .Nearest { 1u64 } else { 4 }
+            let hope = w.hope(middle[0..n], slack[0..n])
+            for _ in 0u64..20 {
+                let truth: Vec<f32> = [middle[i] + slack[i] * random.range_f32(-1.0f32, 1.0f32) for i in 0..n]
+                assert w.score(Likenesses { values: truth, points: 1 }, 0) <= hope + 0.00001f32
+            }
+            // Without any doubt, it's the score.
+            let sure = [0.0f32 for _ in 0..n]
+            assert (w.hope(middle[0..n], sure) - w.score(Likenesses { values: middle[0..n], points: 1 }, 0)).abs() < 0.00001f32
+        }
+    }
+}
+
+test "a pair may be as far off as both of its vectors usually are together" {
+    let w = Way.Discover
+    // The wanted vector of the pair is further away by 5. Each may be off by 3 or 4, so both by 5.
+    assert w.hope([2.0f32, 0.0, 5.0], [0.0f32, 3.0, 4.0]) < 0.0f32 && w.hope([2.0f32, 0.0, 5.0], [0.0f32, 3.0, 4.1]) > 1.0f32
+    // For the target, all of it counts.
+    assert w.hope([2.0f32, 6.0, 5.0], [1.0f32, 0.0, 0.0]) == w.score(Likenesses { values: [3.0f32, 6.0, 5.0], points: 1 }, 0)
+    let c = Way.Context
+    assert c.hope([0.0f32, 5.0], [3.0f32, 4.0]).abs() < 0.00001f32 && c.hope([0.0f32, 5.0], [0.0f32, 4.0]) < -0.4f32
+}
+
+test "only bad examples say nothing about where the best points are" {
+    assert Way.Nearest.wants_any() && Way.Discover.wants_any() && Way.Context.wants_any()
+    assert (Way.Best { wanted: 1 }).wants_any() && !(Way.Best { wanted: 0 }).wants_any() && (Way.Sum { wanted: 1 }).wants_any() && !(Way.Sum { wanted: 0 }).wants_any()
+    assert (Way.Feedback { target: 1.0, weights: [] }).wants_any() && (Way.Feedback { target: 0.0, weights: [-1.0, 0.5] }).wants_any()
+    assert !(Way.Feedback { target: -1.0, weights: [-1.0] }).wants_any()
 }

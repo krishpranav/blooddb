@@ -2,7 +2,8 @@
 ///
 ///     manifest.json  what of all the other files counts
 ///     N.rows         the rows of a piece
-///     N.graph        the links between the vectors of a piece, for one vector name
+///     N.graph        the links between the vectors of a piece, for one vector name, or what finds points with
+///                    several vectors each
 ///     N.field        the index of a payload field, for the rows of a piece
 ///     N.sparse       the index of the sparse vectors of a piece, for one vector name
 ///     N.gone         which rows are gone
@@ -23,7 +24,9 @@ priv struct SavedGraph { of: u32, file: u64 }
 priv struct SavedPiece { number: u64, graphs: Vec<SavedGraph>, fields: Vec<SavedField> = [], sparse: Vec<SavedGraph> = [] }
 
 fn Piece.saved(p: Piece) -> SavedPiece {
-    SavedPiece { number: p.number, graphs: [SavedGraph { of: p.indexes[i].of, file: p.indexes[i].file } for i in 0..p.indexes.len()], fields: saved_fields(p.fields), sparse: saved_sparse(p.sparse) }
+    let graphs = [SavedGraph { of: p.indexes[i].of, file: p.indexes[i].file } for i in 0..p.indexes.len()]
+    for x in p.many { graphs.push(SavedGraph { of: x.of, file: x.file }) }
+    SavedPiece { number: p.number, graphs, fields: saved_fields(p.fields), sparse: saved_sparse(p.sparse) }
 }
 
 fn saved_fields(all: [blooddb.terms.FieldIndex]) -> Vec<SavedField> { [SavedField { of: x.of, file: x.file } for x in all] }
@@ -39,6 +42,7 @@ priv fn SavedPiece.field_file(p: SavedPiece, of: u64) -> Option<u64> {
 fn Piece.files(p: Piece) -> Vec<u64> {
     let out: Vec<u64> = [p.number]
     for i in 0..p.indexes.len() { out.push(p.indexes[i].file) }
+    for x in p.many { out.push(x.file) }
     for x in p.fields { out.push(x.file) }
     for x in p.sparse { out.push(x.file) }
     out
@@ -154,10 +158,11 @@ priv fn Home.open_into(h: Home, m: Manifest, mut out: Vec<Piece>) needs { bloodd
     let schema = m.schema.schema()
     for p in m.pieces {
         let segment = h.open_rows(p.number)?
-        let indexes: Vec<blooddb.index.VectorIndex> = Vec.new_linear<blooddb.index.VectorIndex>()
+        let (indexes, many): (Vec<blooddb.index.VectorIndex>, Vec<blooddb.many.ManyIndex>) = (Vec.new_linear<blooddb.index.VectorIndex>(), [])
         for g in p.graphs {
             let spec = schema.numbered(g.of) ?? { continue }
-            // If the links can't be read, nothing is lost: the vectors get new ones.
+            // If one can't be read, nothing is lost: the vectors get a new one.
+            if has_many(spec) { if (try h.open_many(g.file, spec, segment)) is .Ok(x) { many.push(x) }; continue }
             if (try h.open_graph(g.file, spec, segment)) is .Ok(x) { indexes.push_linear(move x) }
         }
         let fields: Vec<blooddb.terms.FieldIndex> = []
@@ -170,7 +175,7 @@ priv fn Home.open_into(h: Home, m: Manifest, mut out: Vec<Piece>) needs { bloodd
             let spec = schema.numbered(g.of) ?? { continue }
             if (try h.open_sparse(g.file, spec, segment)) is .Ok(x) { sparse.push(x) }
         }
-        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes, fields, sparse, gone: nothing_gone(), unfit: [] })
+        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes, many, fields, sparse, gone: nothing_gone(), unfit: [] })
     }
     h.mark_all(m, out.view_linear())?
 }

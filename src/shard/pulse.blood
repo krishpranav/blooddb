@@ -54,6 +54,15 @@ pub struct Outlook {
     pub is_behind: bool,
 }
 
+/// How many vectors have links, or points an index for several vectors. Called from inside a loop over pieces,
+/// `for x in p.piece.many` would copy every index.
+priv fn Piece.linked(p: Piece) -> u64 {
+    let n = 0u64
+    for i in 0..p.indexes.len() { n = n + p.indexes[i].count }
+    for i in 0..p.many.len() { n = n + p.many[i].points }
+    n
+}
+
 pub fn Shard.outlook(s: Shard, a: Aims) -> Outlook {
     let out = Outlook { all: Facts { rows: 0, gone: 0, size: 0, bare: 0, linked: 0 }, pieces: 0, linked: 0, is_behind: false }
     s.read(|o: Opened| -> () {
@@ -61,7 +70,7 @@ pub fn Shard.outlook(s: Shard, a: Aims) -> Outlook {
         let sum = out.all
         for f in facts { sum = Facts { rows: sum.rows + f.rows, gone: sum.gone + f.gone, size: sum.size + f.size, bare: sum.bare + f.bare, linked: sum.linked + f.linked } }
         let linked = 0u64
-        for p in o.parts { for i in 0..p.piece.indexes.len() { linked = linked + p.piece.indexes[i].count } }
+        for p in o.parts { linked = linked + p.piece.linked() }
         let c = choose(facts, a.rules, Pace { is_calm: true, is_late: false })
         out = Outlook { all: sum, pieces: facts.len(), linked, is_behind: if c is .Some(x) { x.why == .Links || x.why == .Gone } else { false } }
     })

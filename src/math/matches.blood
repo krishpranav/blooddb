@@ -1,0 +1,45 @@
+/// Comparing several vectors with several others.
+namespace blooddb.math
+
+/// Room for what comes up while vectors are compared.
+pub struct Room { priv ids: Vec<u32>, priv scores: Vec<f32> }
+
+pub fn Room.new() -> Room { Room { ids: [], scores: [] } }
+
+/// How near the rows from `from` to `to` are to those of a query: for each row of the query the
+/// nearest one counts, and all of that together.
+pub fn rows_to_rows(metric: Metric, probe: [u8], rows: Rows, from: u64, to: u64, mut room: Room) -> f32 {
+    if rows.number == .F32 { if best_floats(metric, probe, rows.bytes[from * rows.stride()..to * rows.stride()], rows.dim) is .Some(sum) { return sum } }
+    room.ids.clear()
+    for row in from..to { room.ids.push(row.to_u32()) }
+    if room.scores.len() < room.ids.len() { room.scores = std.Vec.filled<f32>(room.ids.len(), 0.0) }
+    let size = rows.stride()
+    let sum = 0.0f32
+    for i in 0..probe.len() / size {
+        score_each(metric, probe[i * size..(i + 1) * size], rows, room.ids, mut room.scores)
+        let best = std.f32.NEG_INFINITY
+        for k in 0..room.ids.len() { if room.scores[k] > best { best = room.scores[k] } }
+        sum = sum + best
+    }
+    sum
+}
+
+test "many rows at once have the same score as one after the other" (seed: u64) {
+    let (random, room) = (std.rand.seeded(seed), Room.new())
+    for (metric, number) in [(Metric.Dot, Number.F32), (Metric.Euclid, Number.F32), (Metric.Manhattan, Number.F32), (Metric.Dot, Number.F16), (Metric.Euclid, Number.U8)] {
+        for _ in 0u64..20 {
+            let (dim, asked, count) = ([1u64, 7, 15, 16, 17, 40, 64, 100, 128, 131][random.below(10)], 1 + random.below(6), 1 + random.below(14))
+            let (probe, bytes): (Vec<u8>, Vec<u8>) = ([], [])
+            encode([20.0f32 * random.normal_f32().abs() for _ in 0..asked * dim], number, mut probe)
+            encode([20.0f32 * random.normal_f32().abs() for _ in 0..(count + 3) * dim], number, mut bytes)
+            let (sum, rows) = (0.0f32, Rows { bytes, dim, number })
+            let size = rows.stride()
+            for i in 0..asked {
+                let best = std.f32.NEG_INFINITY
+                for k in 2..count + 2 { best = std.f32.max(best, score(metric, number, probe[i * size..(i + 1) * size], rows.row(k.to_u32()))) }
+                sum = sum + best
+            }
+            assert rows_to_rows(metric, probe, rows, 2, count + 2, mut room) == sum
+        }
+    }
+}
