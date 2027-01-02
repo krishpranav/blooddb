@@ -1,0 +1,103 @@
+/// How much room a collection takes, part by part.
+namespace blooddb.store
+
+/// What the pieces of a collection take for one thing each.
+priv struct Taken {
+    /// The ids, the versions, and which rows are gone.
+    ids: blooddb.disk.Usage = blooddb.disk.Usage { },
+    payloads: blooddb.disk.Usage = blooddb.disk.Usage { },
+    /// For each place in the schema: the vectors, what finds them, and how much of that is for sketches.
+    vectors: Vec<blooddb.disk.Usage>,
+    indexes: Vec<blooddb.disk.Usage>,
+    sketches: Vec<blooddb.disk.Usage>,
+    /// The same for payload fields.
+    fields: Vec<blooddb.disk.Usage>,
+}
+
+priv fn add_at(mut all: Vec<blooddb.disk.Usage>, at: u64, x: blooddb.disk.Usage) { all[at] = all[at].with(x) }
+
+/// Where the vectors with a number are in the schema.
+priv fn place_of(s: blooddb.segment.Schema, number: u32) -> Option<u64> { s.vectors.find_index(|v: blooddb.segment.VectorSpec| -> bool { v.number == number }) }
+
+priv fn Taken.add(mut t: Taken, s: blooddb.segment.Schema, p: blooddb.shard.Piece) needs { blooddb.disk.Files } {
+    let rows = p.segment.usage(p.is_saved)
+    t.ids = t.ids.with(rows.ids)
+    t.payloads = t.payloads.with(rows.payloads)
+    for (number, x) in rows.vectors { if place_of(s, number) is .Some(at) { add_at(mut t.vectors, at, x) } }
+    for i in 0..p.indexes.len() {
+        let at = place_of(s, p.indexes[i].of) ?? { continue }
+        add_at(mut t.indexes, at, p.indexes[i].usage(p.is_saved))
+        add_at(mut t.sketches, at, p.indexes[i].sketch_usage(p.is_saved))
+    }
+    for i in 0..p.many.len() { if place_of(s, p.many[i].of) is .Some(at) { add_at(mut t.indexes, at, p.many[i].usage(p.is_saved)) } }
+    for i in 0..p.sparse.len() { if place_of(s, p.sparse[i].of) is .Some(at) { add_at(mut t.indexes, at, p.sparse[i].usage(p.is_saved)) } }
+    for i in 0..p.fields.len() {
+        let at = s.fields.find_index(|f: blooddb.field.FieldSpec| -> bool { f.mark == p.fields[i].of }) ?? { continue }
+        add_at(mut t.fields, at, p.fields[i].usage(p.is_saved))
+    }
+}
+
+/// `is_wanted`: whether searches are faster if all of it is in memory.
+priv fn usage_shown(x: blooddb.disk.Usage, is_wanted: bool) -> blooddb.api.MemoryUsageReport {
+    blooddb.api.MemoryUsageReport { disk_bytes: x.files, ram_bytes: x.own, cached_bytes: x.cached, expected_cache_bytes: if is_wanted { x.files } else { 0 } }
+}
+
+priv fn both_of(a: blooddb.api.MemoryUsageReport, b: blooddb.api.MemoryUsageReport) -> blooddb.api.MemoryUsageReport {
+    blooddb.api.MemoryUsageReport {
+        disk_bytes: a.disk_bytes + b.disk_bytes,
+        ram_bytes: a.ram_bytes + b.ram_bytes,
+        cached_bytes: a.cached_bytes + b.cached_bytes,
+        expected_cache_bytes: a.expected_cache_bytes + b.expected_cache_bytes,
+    }
+}
+
+/// What's in `a` and not in `b`, which is a part of it.
+priv fn without(a: blooddb.disk.Usage, b: blooddb.disk.Usage) -> blooddb.disk.Usage {
+    blooddb.disk.Usage { files: a.files.saturating_sub(b.files), own: a.own.saturating_sub(b.own), cached: a.cached.saturating_sub(b.cached) }
+}
+
+/// Whether the settings say that vectors should stay on the disk until somebody needs them.
+priv fn is_cold(v: blooddb.api.VectorParams) -> bool { if v.memory is .Some(m) { m == .Cold } else { v.on_disk ?? false } }
+
+priv fn State.vector_reports(s: State, t: Taken) -> Vec<blooddb.api.NamedVectorMemoryReport> {
+    let out: Vec<blooddb.api.NamedVectorMemoryReport> = []
+    for (name, v) in dense_of(s.config.params.vectors) {
+        let at = s.schema.vector(name) ?? { continue }
+        let is_wanted = !is_cold(v)
+        let has_codes = v.quantization_config is .Some(_) || s.config.quantization_config is .Some(_)
+        out.push(blooddb.api.NamedVectorMemoryReport {
+            name: name.clone(),
+            storage: usage_shown(t.vectors[at], is_wanted),
+            index: usage_shown(if has_codes { without(t.indexes[at], t.sketches[at]) } else { t.indexes[at] }, true),
+            quantized: if has_codes { .Some(usage_shown(t.sketches[at], true)) } else { .None },
+        })
+    }
+    out
+}
+
+priv fn State.sparse_reports(s: State, t: Taken) -> Vec<blooddb.api.NamedSparseVectorMemoryReport> {
+    let out: Vec<blooddb.api.NamedSparseVectorMemoryReport> = []
+    let all = s.config.params.sparse_vectors ?? { return out }
+    for (name, _) in all.items {
+        let at = s.schema.vector(name) ?? { continue }
+        out.push(blooddb.api.NamedSparseVectorMemoryReport { name: name.clone(), storage: usage_shown(t.vectors[at], true), index: usage_shown(t.indexes[at], true) })
+    }
+    out
+}
+
+/// How much room the collection takes, in files and in memory.
+pub fn State.memory(s: State) -> blooddb.api.CollectionMemoryReport needs { blooddb.disk.Files } {
+    let none = blooddb.disk.Usage { }
+    let (vectors, fields) = (s.schema.vectors.len(), s.schema.fields.len())
+    let t = Taken { vectors: [none for _ in 0..vectors], indexes: [none for _ in 0..vectors], sketches: [none for _ in 0..vectors], fields: [none for _ in 0..fields] }
+    for i in 0..s.slots.len() { s.read([i], |o: blooddb.shard.Opened| -> () { for p in o.parts { t.add(s.schema, p.piece) } }) }
+    let (dense, sparse) = (s.vector_reports(t), s.sparse_reports(t))
+    let payload = usage_shown(t.payloads, !(s.config.params.on_disk_payload ?? true))
+    let payload_index: Vec<blooddb.api.NamedPayloadIndexMemoryReport> = [blooddb.api.NamedPayloadIndexMemoryReport { name: s.schema.fields[i].path.text(), usage: usage_shown(t.fields[i], true) } for i in 0..fields]
+    let ids = usage_shown(t.ids, true)
+    let total = both_of(payload, ids)
+    for x in dense { total = both_of(both_of(total, x.storage), both_of(x.index, x.quantized ?? blooddb.api.MemoryUsageReport { })) }
+    for x in sparse { total = both_of(both_of(total, x.storage), x.index) }
+    for x in payload_index { total = both_of(total, x.usage) }
+    blooddb.api.CollectionMemoryReport { total, vectors: dense, sparse_vectors: sparse, payload, payload_index, other: blooddb.api.OtherMemoryReport { id_tracker: ids } }
+}

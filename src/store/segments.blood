@@ -32,14 +32,15 @@ priv fn stored_in_vain(p: blooddb.shard.Part, spec: blooddb.segment.VectorSpec) 
 priv const IN_MEMORY: str = "InRamChunkedMmap"
 priv const IN_FILE: str = "Mmap"
 
-priv fn Config.dense_shown(c: Config, p: blooddb.shard.Part, name: str, v: blooddb.api.VectorParams, number: u32) -> blooddb.api.VectorDataConfig {
-    let is_linked = p.piece.index_of(number) is .Some(_) || p.piece.many_at(number) is .Some(_)
+priv fn Config.dense_shown(c: Config, p: Option<view blooddb.shard.Part>, name: str, v: blooddb.api.VectorParams, number: u32) -> blooddb.api.VectorDataConfig {
+    let (is_linked, is_saved) = (false, false)
+    if p is .Some(x) { is_linked = x.piece.index_of(number) is .Some(_) || x.piece.many_at(number) is .Some(_); is_saved = x.piece.is_saved }
     let h = if c.own_hnsw(name) is .Some(d) { merged_hnsw(c.hnsw_config, d) } else { c.hnsw_config.clone() }
     let wanted = if v.quantization_config is .Some(_) { v.quantization_config.clone() } else { c.quantization_config.clone() }
     blooddb.api.VectorDataConfig {
         size: v.size,
         distance: v.distance.clone(),
-        storage_type: if p.piece.is_saved { IN_FILE } else { IN_MEMORY },
+        storage_type: if is_saved { IN_FILE } else { IN_MEMORY },
         index: if is_linked { .Hnsw(blooddb.api.HnswConfig { ef_construct: .Some(construction(h)), ..h.clone() }) } else { .Plain(blooddb.api.NoOptions { }) },
         quantization_config: if is_linked { wanted } else { .None },
         multivector_config: v.multivector_config.clone(),
@@ -47,13 +48,14 @@ priv fn Config.dense_shown(c: Config, p: blooddb.shard.Part, name: str, v: blood
     }
 }
 
-priv fn sparse_shown(p: blooddb.shard.Part, s: blooddb.api.SparseVectorParams, number: u32) -> blooddb.api.SparseVectorDataConfig {
-    let index_type = if p.piece.sparse_at(number) is .Some(_) { "Mmap" } else { "MutableRam" }
+priv fn sparse_shown(p: Option<view blooddb.shard.Part>, s: blooddb.api.SparseVectorParams, number: u32) -> blooddb.api.SparseVectorDataConfig {
+    let index_type = if p is .Some(x) && x.piece.sparse_at(number) is .Some(_) { "Mmap" } else { "MutableRam" }
     let (least, datatype): (Option<u64>, Option<blooddb.api.Datatype>) = if s.index is .Some(x) { (x.full_scan_threshold, x.datatype.clone()) } else { (.None, .None) }
     blooddb.api.SparseVectorDataConfig { index: blooddb.api.SparseIndexConfig { full_scan_threshold: least, index_type, datatype }, modifier: s.modifier.clone() }
 }
 
-priv fn State.segment_config(s: State, p: blooddb.shard.Part, mask: blooddb.watch.Mask) -> blooddb.api.SegmentConfig {
+/// `p`: the segment, or nothing for one that's empty.
+priv fn State.segment_config(s: State, p: Option<view blooddb.shard.Part>, mask: blooddb.watch.Mask) -> blooddb.api.SegmentConfig {
     let vector_data: blooddb.json.Named<blooddb.api.VectorDataConfig> = blooddb.json.Named.none()
     for (name, v) in dense_of(s.config.params.vectors) {
         if s.schema.vector(name) is .Some(at) { vector_data.set(mask.name(name), s.config.dense_shown(p, name, v, s.schema.vectors[at].number)) }
@@ -123,13 +125,50 @@ priv fn segment_info(o: blooddb.shard.Opened, p: blooddb.shard.Part, uuid: std.U
     }
 }
 
+/// How a segment was searched for the vectors of one name.
+priv fn searches_shown(p: blooddb.shard.Piece, v: blooddb.segment.VectorSpec, mask: blooddb.watch.Mask, dates: blooddb.watch.Dates) -> blooddb.api.IndexSearchesTelemetry {
+    let out = blooddb.api.IndexSearchesTelemetry { index_name: if mask.hides() { .None } else { .Some(v.name.clone()) } }
+    for (kind, x) in p.searches_of(v.number) {
+        let all: Option<blooddb.api.DurationStatistics> = .Some(statistics(x, true, mask, dates))
+        match kind {
+            .Plain => { out.unfiltered_plain = all }
+            .FilteredPlain => { out.filtered_plain = all }
+            .Exact => { out.unfiltered_exact = all }
+            .FilteredExact => { out.filtered_exact = all }
+            .Indexed => { out.unfiltered_hnsw = all }
+            .FilteredFew => { out.filtered_small_cardinality = all }
+            .FilteredMany => { out.filtered_large_cardinality = all }
+            .Sparse => { out.unfiltered_sparse = all }
+            .FilteredSparse => { out.filtered_sparse = all }
+        }
+    }
+    out
+}
+
+/// What a shard without any points has in place of segments: one that's empty, where the next points will go. Programs
+/// that read reports count on finding at least one.
+priv fn State.empty_segment(s: State, uuid: std.Uuid, mask: blooddb.watch.Mask) -> blooddb.api.SegmentTelemetry {
+    let vector_data: blooddb.json.Named<blooddb.api.VectorDataInfo> = blooddb.json.Named.none()
+    for v in s.schema.vectors { vector_data.set(mask.name(v.name), blooddb.api.VectorDataInfo { num_vectors: 0, num_indexed_vectors: 0, num_deleted_vectors: 0 }) }
+    let info = blooddb.api.SegmentInfo {
+        uuid: mask.uuid(uuid), segment_type: .Plain, num_vectors: 0, num_points: 0, num_indexed_vectors: 0, num_deleted_vectors: 0, vectors_size_bytes: 0, payloads_size_bytes: 0,
+        is_appendable: true, index_schema: blooddb.json.Named.none(), vector_data,
+    }
+    let names: Vec<blooddb.api.IndexSearchesTelemetry> = [blooddb.api.IndexSearchesTelemetry { index_name: if mask.hides() { .None } else { .Some(v.name.clone()) } } for v in s.schema.vectors]
+    blooddb.api.SegmentTelemetry { info, config: s.segment_config(.None, mask), vector_index_searches: names, payload_field_indices: [] }
+}
+
+/// No piece ever gets this number.
+priv const OF_NO_PIECE: u64 = u64.MAX - 1
+
 /// Everything about the segments of a shard. `shard`: its number.
-fn State.segments(s: State, shard: u32, o: blooddb.shard.Opened, mask: blooddb.watch.Mask) -> Vec<blooddb.api.SegmentTelemetry> {
+fn State.segments(s: State, shard: u32, o: blooddb.shard.Opened, mask: blooddb.watch.Mask, dates: blooddb.watch.Dates) -> Vec<blooddb.api.SegmentTelemetry> {
     let out: Vec<blooddb.api.SegmentTelemetry> = []
+    if o.parts.len() == 0 { out.push(s.empty_segment(derived_uuid(s.config.uuid ?? std.Uuid.nil(), shard, OF_NO_PIECE), mask)) }
     for p in o.parts {
         let uuid = derived_uuid(s.config.uuid ?? std.Uuid.nil(), shard, p.piece.number)
-        let names: Vec<blooddb.api.IndexSearchesTelemetry> = [blooddb.api.IndexSearchesTelemetry { index_name: if mask.hides() { .None } else { .Some(v.name.clone()) } } for v in o.schema.vectors]
-        out.push(blooddb.api.SegmentTelemetry { info: segment_info(o, p, uuid, mask), config: s.segment_config(p, mask), vector_index_searches: names, payload_field_indices: field_indexes(o, p, mask) })
+        let names: Vec<blooddb.api.IndexSearchesTelemetry> = [searches_shown(p.piece, v, mask, dates) for v in o.schema.vectors]
+        out.push(blooddb.api.SegmentTelemetry { info: segment_info(o, p, uuid, mask), config: s.segment_config(.Some(p), mask), vector_index_searches: names, payload_field_indices: field_indexes(o, p, mask) })
     }
     out
 }

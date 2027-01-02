@@ -161,6 +161,14 @@ priv fn kept_file(o: Opened, number: u64, x: Wanted) -> Option<u64> {
     .None
 }
 
+/// What the work consists of, in its order.
+priv fn Work.steps(w: Work) -> Vec<Step> {
+    let out: Vec<Step> = if w.keeps_rows { [] } else { [Step { chore: .Rows }] }
+    for x in w.indexes { if !x.is_there { out.push(Step { chore: x.of.chore(), name: x.of.label() }) } }
+    for x in w.wishes { if !x.is_there { out.push(Step { chore: .Vectors, name: x.spec.name.clone() }) } }
+    out
+}
+
 /// Writes the rows of some pieces as one. None if all of them are gone.
 priv fn Home.join(h: Home, w: Work) -> Option<blooddb.segment.Segment> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     if w.keeps_rows { return .Some(h.open_rows(w.number)?) }
@@ -170,13 +178,15 @@ priv fn Home.join(h: Home, w: Work) -> Option<blooddb.segment.Segment> needs { s
 }
 
 /// Makes the links of a new piece. Tells whether it came to the end.
-priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: blooddb.graph.Stopper, mut out: Vec<blooddb.index.VectorIndex>, mut many: Vec<blooddb.many.ManyIndex>) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: blooddb.graph.Stopper, note: |Chore, str, bool| -> (), mut out: Vec<blooddb.index.VectorIndex>, mut many: Vec<blooddb.many.ManyIndex>) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     for x in wishes {
         let v = rows.table(0).vectors(x.spec) ?? { continue }
         if v.rows.len() == 0 { continue }
+        if !x.is_there { note(.Vectors, x.spec.name, false) }
         if has_many(x.spec) {
             if !x.is_there && !h.write_many(x.file, x.spec, rows, stop)? { return false }
             many.push(h.open_many(x.file, x.spec, rows)?)
+            if !x.is_there { note(.Vectors, x.spec.name, true) }
             continue
         }
         if !x.is_there {
@@ -188,6 +198,7 @@ priv fn Home.link(h: Home, rows: blooddb.segment.Segment, wishes: [Wish], stop: 
             if made is .None { return false }
         }
         out.push_linear(h.open_graph(x.file, x.spec, rows)?)
+        if !x.is_there { note(.Vectors, x.spec.name, true) }
     }
     true
 }
@@ -211,18 +222,19 @@ fn Shard.improve_while(s: Shard, a: Aims, pace: Pace, most: u64, meanwhile: () -
 
 /// Makes one piece of some others. Tells whether it came to the end.
 priv fn Shard.carry_through(s: Shard, move w: Work, meanwhile: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
-    let id = std.sync.Mutex.with<Jobs, u64>(s.jobs, |mut j: Jobs| -> u64 { j.begin(w.why, w.sources, w.number, std.perf.now_ns()) })
-    let done = try s.do_work(move w, meanwhile)
+    let id = std.sync.Mutex.with<Jobs, u64>(s.jobs, |mut j: Jobs| -> u64 { j.begin(w.why, w.sources, w.number, w.steps(), std.perf.now_ns()) })
+    let done = try s.do_work(move w, id, meanwhile)
     let stage: Stage = match done { .Ok(true) => .Done, .Ok(false) => .Stopped, .Err(t) => .Failed(t.why.clone()) }
     std.sync.Mutex.with<Jobs, ()>(s.jobs, |mut j: Jobs| -> () { j.end(id, stage, std.perf.now_ns()) })
     done?
 }
 
-priv fn Shard.do_work(s: Shard, move w: Work, meanwhile: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+/// `id`: that of the work in the shard's log.
+priv fn Shard.do_work(s: Shard, move w: Work, id: u64, meanwhile: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let h = s.home ?? { let Work { view, .. } = move w; let_go(move view); return false }
     meanwhile()
     let indexes: Vec<blooddb.index.VectorIndex> = Vec.new_linear<blooddb.index.VectorIndex>()
-    let made = try h.make(w, s.stop, mut indexes)
+    let made = try h.make(w, s.stop, |c: Chore, name: str, is_over: bool| -> () { std.sync.Mutex.with<Jobs, ()>(s.jobs, |mut j: Jobs| -> () { j.note(id, c, name, is_over, std.perf.now_ns()) }) }, mut indexes)
     meanwhile()
     match move made {
         .Ok(x) => {
@@ -239,12 +251,15 @@ priv fn Shard.do_work(s: Shard, move w: Work, meanwhile: () -> ()) -> bool needs
 /// What came of some work: the rows, if there are any, and whether it came to the end.
 priv struct Made { rows: Option<blooddb.segment.Segment>, many: Vec<blooddb.many.ManyIndex> = [], indexed: Indexed, is_whole: bool }
 
-priv fn Home.make(h: Home, w: Work, stop: blooddb.graph.Stopper, mut indexes: Vec<blooddb.index.VectorIndex>) -> Made needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+priv fn Home.make(h: Home, w: Work, stop: blooddb.graph.Stopper, note: |Chore, str, bool| -> (), mut indexes: Vec<blooddb.index.VectorIndex>) -> Made needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let none = Indexed.nothing()
-    match h.join(w)? {
+    if !w.keeps_rows { note(.Rows, "", false) }
+    let joined = h.join(w)?
+    if !w.keeps_rows { note(.Rows, "", true) }
+    match move joined {
         .None => Made { rows: .None, indexed: none, is_whole: true },
-        .Some(rows) => match h.make_indexes(rows, w.indexes, stop)? {
-            .Some(indexed) => { let many: Vec<blooddb.many.ManyIndex> = []; let is_whole = h.link(rows, w.wishes, stop, mut indexes, mut many)?; Made { rows: .Some(move rows), many, indexed, is_whole } }
+        .Some(rows) => match h.make_indexes(rows, w.indexes, stop, note)? {
+            .Some(indexed) => { let many: Vec<blooddb.many.ManyIndex> = []; let is_whole = h.link(rows, w.wishes, stop, note, mut indexes, mut many)?; Made { rows: .Some(move rows), many, indexed, is_whole } }
             .None => Made { rows: .Some(move rows), indexed: none, is_whole: false },
         },
     }
@@ -256,7 +271,7 @@ priv fn Shard.finish_work(s: Shard, move work: Work, move rows: Option<blooddb.s
     let Work { view: old, op, pieces, number, keeps_rows, old_files, .. } = move work
     let fresh: Vec<std.sync.Shared<Piece>> = Vec.new_linear<std.sync.Shared<Piece>>()
     match move rows {
-        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes, many, fields, sparse, gone: nothing_gone(), unfit })),
+        .Some(segment) => fresh.push_linear(std.sync.Shared.new<Piece>(Piece { number, segment: move segment, is_saved: true, indexes: move indexes, many, fields, sparse, gone: nothing_gone(), searches: never_searched(), unfit })),
         .None => drop_indexes(move indexes),
     }
     std.sync.Mutex.with<Writer, ()>(s.writer, |mut w: Writer| -> () {

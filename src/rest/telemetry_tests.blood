@@ -89,6 +89,23 @@ test "the more is asked for, the more the server tells" {
     }
 }
 
+test "a collection without points has one segment, which is empty" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = Server.new(Setup { processors: 2 })
+        defer s.close()
+        let _ = ask(s, .Put, "/collections/c", MADE)
+        let empty = ask(s, .Get, "/telemetry?details_level=4", "")
+        assert field(empty, "is_appendable") == ["true"] && field(empty, "index_name") == ["\"a\"", "\"b\"", "\"s\""]
+        assert std.text.contains(empty, "\"vector_data\":{\"a\":{\"num_vectors\":0,\"num_indexed_vectors\":0,\"num_deleted_vectors\":0},\"b\":{")
+        assert std.text.contains(empty, "\"storage_type\":\"InRamChunkedMmap\",\"index\":{\"type\":\"plain\"") && std.text.contains(empty, "\"index_type\":\"MutableRam\"")
+        let hidden = ask(s, .Get, "/telemetry?details_level=4&anonymize=true", "")
+        assert field(hidden, "is_appendable") == ["true"] && field(hidden, "index_name").len() == 0 && field(hidden, "uuid") != field(empty, "uuid")
+        let _ = ask(s, .Put, "/collections/c/points", POINTS)
+        let filled = ask(s, .Get, "/telemetry?details_level=4", "")
+        assert field(filled, "is_appendable") == ["false"] && field(filled, "uuid") != field(empty, "uuid")
+    }
+}
+
 test "a question that can't be understood is refused" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
         let s = Server.new(Setup { processors: 2 })

@@ -73,6 +73,37 @@ pub fn Parts.indexes(p: Parts, kind: u32) -> Vec<u32> {
     out
 }
 
+/// How much room something takes, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Usage {
+    /// In files.
+    pub files: u64 = 0,
+    /// In the program's own memory.
+    pub own: u64 = 0,
+    /// Those bytes of files that the system has in memory.
+    pub cached: u64 = 0,
+}
+
+pub fn Usage.with(a: Usage, b: Usage) -> Usage { Usage { files: a.files + b.files, own: a.own + b.own, cached: a.cached + b.cached } }
+
+/// What the parts take whose kind is one of `kinds`, and whose index is `index` if there is one. `is_saved`:
+/// whether the bytes come from a file.
+pub fn Parts.usage(p: Parts, kinds: [u32], index: Option<u32>, is_saved: bool) -> Usage needs { Files } {
+    let out = Usage { }
+    for (key, from, len) in p.table {
+        if !kinds.any(|k: u32| -> bool { k.to_u64() == key >> 32 }) { continue }
+        if index is .Some(i) && i.to_u64() != key & 0xFFFF_FFFF { continue }
+        out = out.with(Usage { files: if is_saved { len } else { 0 }, own: if p.block.is_mapped() { 0 } else { len }, cached: Files.cached(p.block, from, len) })
+    }
+    out
+}
+
+/// What all parts together take, see [[Parts.usage]].
+pub fn Parts.whole_usage(p: Parts, is_saved: bool) -> Usage needs { Files } {
+    let len = p.len()
+    Usage { files: if is_saved { len } else { 0 }, own: if p.block.is_mapped() { 0 } else { len }, cached: Files.cached(p.block, 0, len) }
+}
+
 pub fn Parts.has(p: Parts, key: Key) -> bool { p.table.any(|e: (u64, u64, u64)| e.0 == packed(key)) }
 pub fn Parts.len(p: Parts) -> u64 { p.block.len() }
 

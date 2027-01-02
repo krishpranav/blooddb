@@ -10,6 +10,24 @@ enum Subject { Field(blooddb.field.FieldSpec), Sparse(blooddb.segment.VectorSpec
 /// What the names of the files end with.
 fn Subject.ending(s: Subject) -> str { match s { .Field(_) => "field", .Sparse(_) => "sparse" } }
 
+/// The name of a type of index, as in the schema of a collection.
+priv fn type_name(k: blooddb.field.Kind) -> str {
+    match k {
+        .Word => "keyword",
+        .Uuid => "uuid",
+        .Whole { .. } => "integer",
+        .Float => "float",
+        .Date => "datetime",
+        .Bool => "bool",
+        .Place => "geo",
+        .Text { .. } => "text",
+    }
+}
+
+/// What a log calls the work on it.
+fn Subject.chore(s: Subject) -> Chore { match s { .Field(_) => .Field, .Sparse(_) => .Sparse } }
+fn Subject.label(s: Subject) -> str { match s { .Field(f) => "${type_name(f.kind)}:${f.path.text()}", .Sparse(v) => v.name.clone() } }
+
 /// An index that a new piece gets.
 struct IndexWish {
     of: Subject,
@@ -130,14 +148,16 @@ priv fn write_sparse_file(path: str, v: blooddb.segment.Vectors, count: u64) nee
 }
 
 /// Makes the indexes of a new piece, or opens those that are there. None if it had to stop.
-fn Home.make_indexes(h: Home, rows: blooddb.segment.Segment, wishes: [IndexWish], stop: blooddb.graph.Stopper) -> Option<Indexed> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+fn Home.make_indexes(h: Home, rows: blooddb.segment.Segment, wishes: [IndexWish], stop: blooddb.graph.Stopper, note: |Chore, str, bool| -> ()) -> Option<Indexed> needs { std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let out = Indexed.nothing()
     for x in wishes {
         if stop.is_set() { return .None }
+        if !x.is_there { note(x.of.chore(), x.of.label(), false) }
         match x.of {
             .Field(spec) => h.add_field(x, spec, rows, mut out)?,
             .Sparse(spec) => h.add_sparse(x, spec, rows, mut out)?,
         }
+        if !x.is_there { note(x.of.chore(), x.of.label(), true) }
     }
     .Some(out)
 }

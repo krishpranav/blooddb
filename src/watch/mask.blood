@@ -60,6 +60,9 @@ pub fn Dates.new(mask: Mask, own: u64, wall: i64) -> Dates { Dates { mask, own, 
 /// The date of something that happened when the server's own clock showed `at`.
 pub fn Dates.of(d: Dates, at: u64) -> blooddb.api.Moment { d.mask.date(rounded(d.wall - (d.own.saturating_sub(at) / 1000).to_i64())) }
 
+/// The same without hiding or rounding anything.
+pub fn Dates.exactly(d: Dates, at: u64) -> blooddb.api.Moment { blooddb.api.Moment { micros: d.wall - (d.own.saturating_sub(at) / 1000).to_i64() } }
+
 /// A date without what's less than a hundredth of a second.
 pub fn rounded(micros: i64) -> blooddb.api.Moment { blooddb.api.Moment { micros: (micros + DATE_STEP / 2) / DATE_STEP * DATE_STEP } }
 

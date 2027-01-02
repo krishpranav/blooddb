@@ -5,7 +5,7 @@ Package {
     src: "src"
     entry: "blooddb.main"
     toolchain: "0.0.28"
-    ffi: Ffi { symbols: ["open", "lseek", "close", "mmap", "madvise", "getpagesize", "memset", "statvfs", "sysconf", "malloc_zone_statistics"] }
+    ffi: Ffi { symbols: ["open", "lseek", "close", "mmap", "madvise", "mincore", "getpagesize", "memset", "statvfs", "sysconf", "malloc_zone_statistics"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "yaml", source: .Blood }

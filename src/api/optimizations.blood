@@ -39,16 +39,12 @@ pub struct ProgressTree {
 }
 
 @derive(blooddb.json.Write, Eq, Show)
-@blooddb.json.Read(rename_all: "lowercase")
-pub enum OptimizationStatus { Optimizing, Done }
-
-@derive(blooddb.json.Write, Eq, Show)
 pub struct Optimization {
     /// The segment that comes out of it will have the same one.
     pub uuid: str,
     /// Name of the optimizer that performed this optimization.
     pub optimizer: str,
-    pub status: OptimizationStatus,
+    pub status: TrackerStatus,
     pub segments: Vec<OptimizationSegmentInfo>,
     pub progress: ProgressTree,
 }

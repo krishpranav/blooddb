@@ -347,12 +347,12 @@ More about it is in [docs/DESIGN.md](docs/DESIGN.md).
 
 | Test | What it shows |
 |---|---|
-| **Against a real Qdrant** | 5,709 requests, from ordinary ones to nonsense, were sent to Qdrant 1.21.0, and its answers recorded. 5,675 of BloodDB's answers are the same, 13 differ on purpose, and 21 are about parts that are still missing. |
-| **Qdrant's own tests** | Its API tests run against BloodDB unchanged, by `tests/conformance.py`. 1,258 of the 1,319 tests that pass on Qdrant itself pass. Nearly all others need snapshots, which are still missing. |
+| **Against a real Qdrant** | 5,709 requests, from ordinary ones to nonsense, were sent to Qdrant 1.21.0, and its answers recorded. 5,677 of BloodDB's answers are the same, 13 differ on purpose, and 19 are about parts that are still missing. |
+| **Qdrant's own tests** | Its API tests run against BloodDB unchanged, by `tests/conformance.py`. 1,261 of the 1,319 tests that pass on Qdrant itself pass. Nearly all others need snapshots, which are still missing. |
 | **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
 | **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
 | **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
-| **Unit tests** | 377 of them run with `blood test`, many with random data. |
+| **Unit tests** | 397 of them run with `blood test`, many with random data. |
 
 ## Phases
 
@@ -385,6 +385,7 @@ Each phase builds on the one before it, and each has a pull request. What comes 
 | [22](https://github.com/krishpranav/blooddb/pull/22) | **Searches by examples:** recommendations, discoveries, contexts and feedback along the links |
 | [23](https://github.com/krishpranav/blooddb/pull/23) | **Several vectors per point:** an index for MaxSim, also with filters and examples |
 | [24](https://github.com/krishpranav/blooddb/pull/24) | **Telemetry and metrics** with Qdrant's names, for dashboards and alerts |
+| [25](https://github.com/krishpranav/blooddb/pull/25) | **Looking inside:** what the optimizers do, where the memory goes, and how segments are searched |
 
 ## Where it differs from Qdrant
 

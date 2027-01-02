@@ -88,6 +88,25 @@ pub fn Segment.with_version(move s: Segment, version: u64) -> Segment { s.versio
 
 pub fn Segment.parts(s: Segment) -> view blooddb.disk.Parts from { s } { s.parts }
 
+/// What the parts of a segment take.
+pub struct SegmentUsage {
+    /// The ids, the versions, and which rows are gone.
+    pub ids: blooddb.disk.Usage,
+    pub payloads: blooddb.disk.Usage,
+    /// For each number of vectors.
+    pub vectors: Vec<(u32, blooddb.disk.Usage)>,
+}
+
+/// `is_saved`: whether the segment comes from a file.
+pub fn Segment.usage(s: Segment, is_saved: bool) -> SegmentUsage needs { blooddb.disk.Files } {
+    let marks = blooddb.disk.Usage { own: (s.gone.len() + s.gone_bits.len()) * 8 }
+    SegmentUsage {
+        ids: s.parts.usage([HEAD, NUMBERS, UUIDS, VERSIONS], .None, is_saved).with(marks),
+        payloads: s.parts.usage([PAYLOAD_ENDS, PAYLOADS], .None, is_saved),
+        vectors: [(v.number, s.parts.usage([VALUES, ROW_OF_SLOT, SLOT_OF_ROW, ENDS, DIMS], .Some(v.number), is_saved)) for v in s.vectors],
+    }
+}
+
 /// How many rows are gone, whoever looks.
 pub fn Segment.gone_count(s: Segment) -> u64 { s.gone_count.load(.Relaxed) }
 

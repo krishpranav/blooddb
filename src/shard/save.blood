@@ -139,7 +139,7 @@ priv fn Home.write_fresh(h: Home, o: Opened, cut: Cut, stop: blooddb.graph.Stopp
     match h.write_rows(o, cut.memory, cut.piece)? {
         .None => Fresh { segment: .None, indexed: none },
         // A shard that nobody needs any more is saved without indexes.
-        .Some(rows) => { let indexed = h.make_indexes(rows, cut.wishes, stop)? ?? none; Fresh { segment: .Some(move rows), indexed } }
+        .Some(rows) => { let indexed = h.make_indexes(rows, cut.wishes, stop, |_c: Chore, _name: str, _is_over: bool| -> () { })? ?? none; Fresh { segment: .Some(move rows), indexed } }
     }
 }
 

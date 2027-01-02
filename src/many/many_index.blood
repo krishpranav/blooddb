@@ -32,6 +32,13 @@ pub struct ManyIndex {
     places: Places,
 }
 
+/// How much room the index takes. `is_saved`: whether it comes from a file. The centres are always in the
+/// program's own memory.
+pub fn ManyIndex.usage(x: ManyIndex, is_saved: bool) -> blooddb.disk.Usage needs { blooddb.disk.Files } {
+    let centres = (x.middle.len() + x.centres.values.len() + x.halves.len()) * 4 + x.lists.len() * 8
+    x.parts.whole_usage(is_saved).with(blooddb.disk.Usage { own: centres })
+}
+
 @derive(Copy)
 struct Places { ends: blooddb.disk.Place, groups: blooddb.disk.Place, own: blooddb.disk.Place }
 

@@ -5,6 +5,8 @@ namespace blooddb.query
 struct How {
     /// Every vector is compared, because somebody wants that or there are only a few.
     is_exact: bool,
+    /// Whether somebody wants that.
+    is_asked: bool,
     /// Large parts without links are left out.
     only_linked: bool,
     /// With more bytes than this, a part is a large one.
@@ -22,8 +24,8 @@ priv const USUAL_EF: u64 = 128
 fn How.of(c: blooddb.store.Config, using: str, bytes: u64, params: Option<blooddb.api.SearchParams>) -> How {
     let small = c.full_scan_bytes(using)
     let (is_small, large) = (bytes < small, std.num.max<u64>(small, c.indexing_bytes() ?? u64.MAX))
-    let p = params ?? { return How { is_exact: is_small, only_linked: false, large, ef: USUAL_EF } }
-    How { is_exact: p.exact || is_small, only_linked: p.indexed_only, large, ef: p.hnsw_ef ?? USUAL_EF }
+    let p = params ?? { return How { is_exact: is_small, is_asked: false, only_linked: false, large, ef: USUAL_EF } }
+    How { is_exact: p.exact || is_small, is_asked: p.exact, only_linked: p.indexed_only, large, ef: p.hnsw_ef ?? USUAL_EF }
 }
 
 /// The vectors whose points can be seen and pass all of some quick checks.
@@ -90,7 +92,8 @@ test "rare points are looked at, and common ones found along the links" {
     assert patience_for(20_000, 1_000_000, 42_000, true) == Option<u64>.None && patience_for(40_000, 1_000_000, 42_000, true) == Option<u64>.Some(u64.MAX)
 }
 
-fn Linked.find(l: Linked, o: blooddb.shard.Opened, part: u64, rule: blooddb.filter.Rule) -> Came {
+/// `kind` is changed if all points that the rule lets through had to be looked at.
+fn Linked.find(l: Linked, o: blooddb.shard.Opened, part: u64, rule: blooddb.filter.Rule, mut kind: blooddb.watch.SearchKind) -> Came {
     let (t, v) = (l.t, l.v)
     if rule.is_all() && t.is_whole() { return .Near(l.x.near(v.rows, l.query, l.limit, l.ef)) }
     let m = blooddb.filter.Matcher.new(rule, t, o.schema, o.parts[part].piece.fields)
@@ -102,17 +105,18 @@ fn Linked.find(l: Linked, o: blooddb.shard.Opened, part: u64, rule: blooddb.filt
         if hits is .Some(found) { return .Near(found) }
     }
     let rows = m.rows()
+    if !rule.is_all() { kind = .FilteredFew }
     if l.near_rows(rows) is .Some(found) { .Near(found) } else { .Left(rows) }
 }
 
 /// The best rows of a part, packed like those of [[Ready.best_of]]. None if it has no index, or if that's
 /// of no use.
-priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
+priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How, mut kind: blooddb.watch.SearchKind) -> Option<Vec<u64>> {
     if how.is_exact || v.is_multi || !(r.way is .Nearest) { return .None }
     if limit >= v.rows.len() / 4 { return .None }
     let p = s.o.parts[i]
     let at = p.piece.index_of(r.spec.number) ?? { return .None }
-    match (Linked { t: p.table, v, x: p.piece.indexes[at], query: r.probes[0].values, limit, ef: how.ef }).find(s.o, i, rule) {
+    match (Linked { t: p.table, v, x: p.piece.indexes[at], query: r.probes[0].values, limit, ef: how.ef }).find(s.o, i, rule, mut kind) {
         .Left(rows) => .Some(r.best_of(v, rows, limit)),
         .Near(hits) => {
             let (best, flip) = (blooddb.math.Best.new(limit), r.flip())
@@ -122,15 +126,32 @@ priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.V
     }
 }
 
-/// The best rows of a part, packed.
-fn OneShard.best_in(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, scope: Scope, limit: u64, how: How) -> Vec<u64> {
+/// What a search is called that looks at everything in question. `is_asked`: whether somebody wanted that.
+/// `is_bare`: whether there's no index that could help.
+priv fn plain_kind(is_all: bool, is_bare: bool, is_asked: bool) -> blooddb.watch.SearchKind {
+    if is_bare { return if is_all { .Plain } else { .FilteredPlain } }
+    if is_asked { return if is_all { .Exact } else { .FilteredExact } }
+    if is_all { .Plain } else { .FilteredFew }
+}
+
+test "searches without the help of an index have the names that Qdrant has for them" {
+    assert plain_kind(true, true, true) == .Plain && plain_kind(false, true, true) == .FilteredPlain && plain_kind(true, true, false) == .Plain
+    assert plain_kind(true, false, true) == .Exact && plain_kind(false, false, true) == .FilteredExact
+    assert plain_kind(true, false, false) == .Plain && plain_kind(false, false, false) == .FilteredFew
+}
+
+/// The best rows of a part, packed. `kind`: how they were found.
+fn OneShard.best_in(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, scope: Scope, limit: u64, how: How, mut kind: blooddb.watch.SearchKind) -> Vec<u64> {
+    let is_all = scope.is_all()
     if scope is .Passing(rule) {
-        if s.along_links(r, i, v, rule, limit, how) is .Some(found) { return found }
-        if s.by_matches(r, i, v, rule, limit, how) is .Some(found) { return found }
-        if s.by_examples(r, i, v, rule, limit, how) is .Some(found) { return found }
+        kind = if is_all { .Indexed } else { .FilteredMany }
+        if s.along_links(r, i, v, rule, limit, how, mut kind) is .Some(found) { return found }
+        if s.by_matches(r, i, v, rule, limit, how, mut kind) is .Some(found) { return found }
+        if s.by_examples(r, i, v, rule, limit, how, mut kind) is .Some(found) { return found }
     }
     let rows = scope.rows(s.o, i)
     let is_bare = s.o.parts[i].piece.index_of(r.spec.number) is .None && s.o.parts[i].piece.many_at(r.spec.number) is .None
+    kind = plain_kind(is_all, is_bare, how.is_asked)
     if how.only_linked && is_bare && rows.len() * v.rows.stride() > how.large { return [] }
     r.best_of(v, rows, limit)
 }

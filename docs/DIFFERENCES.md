@@ -65,7 +65,7 @@ keep working. `app` is called `qdrant` there as well. Some numbers mean somethin
 in different ways:
 
 - **Segments** are the pieces that BloodDB really has. Nothing is ever added to a piece, so `is_appendable` is always
-  `false`. An index of a field is listed once the piece has a file for it, which small pieces don't get, and has no
+  `false`. Only a shard without points shows an empty one that is appendable. An index of a field is listed once the piece has a file for it, which small pieces don't get, and has no
   `histogram_bucket_size`.
 - **`collection_hardware_metric_cpu`** is the time that requests took, in microseconds, whoever did the work. What was
   written counts as the bytes of the vectors and payloads that came in. Reading isn't counted.
@@ -75,6 +75,18 @@ in different ways:
   option.
 - **With `anonymize=true`**, the numbers that stand for names are made with a key that's drawn at each start. Qdrant
   always makes the same ones, so whoever guesses a name can check it.
+- **Searches of segments** have the names of what was really done. New sparse vectors have no index yet and are
+  counted as `plain`, where Qdrant always has one. Every query counts, also those that came together in a batch.
+
+`/collections/NAME/optimizations` and `/collections/NAME/memory` are about those pieces as well:
+
+- A collection without points has no idle segments. Qdrant always keeps a few.
+- The steps `wait_cpu_permit`, `populate_vector_storages` and `quantization` don't exist. Work never waits for a
+  processor, and vectors and sketches are written together with the rest. There's no `done` or `total`.
+- New points are only in the log and in memory until they are saved, and count as `ram_bytes`. The log itself isn't in
+  the report, just like Qdrant's.
+- `quantized` is the part of the index file that has the sketches. It's only shown if the settings ask for quantization,
+  although there are always some for larger vectors.
 
 ## Strict mode
 

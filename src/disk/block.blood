@@ -9,6 +9,8 @@ shareable extern service Pages {
     fn map(@ptr mut room: [u8], len: u64, access: i32, flags: i32, file: i32, from: i64) -> i64 fails { std.os.Errno } = "mmap"
     fn advise(@ptr room: [u8], len: u64, advice: i32) -> i32 = "madvise"
     fn page_size() -> i32 = "getpagesize"
+    /// Writes a byte for every page, whose lowest bit tells whether it's in memory.
+    fn present(@ptr room: [u8], len: u64, @ptr mut out: [u8]) -> i32 = "mincore"
     /// With a `count` of 0 this changes nothing and tells where `room` is.
     fn fill(@ptr mut room: [u8], value: i32, count: u64) -> u64 = "memset"
 }
@@ -34,13 +36,16 @@ priv fn given_back_at_once() -> u64 { if std.os.target() is .MacOs { 4294967296 
 ///
 /// A file is mapped over part of an ordinary, untouched buffer. The system then reads the file's
 /// pages when they are needed and may forget them again, and the rest of the program can't tell.
-pub struct Block { priv room: Vec<u8>, priv from: u64, priv len: u64 }
+pub struct Block { priv room: Vec<u8>, priv from: u64, priv len: u64, priv is_mapped: bool }
 
-pub fn Block.kept(move bytes: Vec<u8>) -> Block { let len = bytes.len(); Block { room: bytes, from: 0, len } }
+pub fn Block.kept(move bytes: Vec<u8>) -> Block { let len = bytes.len(); Block { room: bytes, from: 0, len, is_mapped: false } }
 
 @inline
 pub fn Block.view_of(b: Block) -> [u8] { b.room[b.from..b.from + b.len] }
 pub fn Block.len(b: Block) -> u64 { b.len }
+
+/// Whether the bytes stay in their file.
+pub fn Block.is_mapped(b: Block) -> bool { b.is_mapped }
 
 /// How the bytes of a file are going to be used.
 @derive(Eq, Show, Copy)
@@ -52,7 +57,11 @@ pub enum Use {
 }
 
 /// Opens files for reading. They must not change while they are in use.
-pub shareable service Files { fn open(path: str, r#use: Use) -> Block fails { std.sys.IoError } }
+pub shareable service Files {
+    fn open(path: str, r#use: Use) -> Block fails { std.sys.IoError }
+    /// How many of `len` bytes from `from` on the system has in memory, for a block whose bytes stay in their file.
+    fn cached(b: Block, from: u64, len: u64) -> u64
+}
 
 /// Leaves the bytes in their files, as long as the system doesn't need them.
 pub layer Mapped: Files needs { Pages } {
@@ -62,11 +71,34 @@ pub layer Mapped: Files needs { Pages } {
             .Err(e) => fail std.sys.IoError { path: path.clone(), kind: match e.code { 2 => .NotFound, 13 => .Denied, code => .Other { code } } }
         }
     }
+    fn cached(b: Block, from: u64, len: u64) -> u64 { if b.is_mapped && len > 0 { cached_in(b, from, len) } else { 0 } }
 }
 
 /// Reads files at once, from any kind of file system.
 pub layer Copied: Files needs { std.sys.Fs } {
     fn open(path: str, _use: Use) -> Block fails { std.sys.IoError } { Block.kept(std.sys.Fs.read(path)?) }
+    fn cached(_b: Block, _from: u64, _len: u64) -> u64 { 0 }
+}
+
+/// A block that's mapped starts where a page starts.
+priv fn cached_in(b: Block, from: u64, len: u64) -> u64 needs { Pages } {
+    let page = Pages.page_size().to_u64()
+    let (first, end) = (from / page * page, std.num.min<u64>(from + len, b.len))
+    let pages = Vec.zeroed_u8(blooddb.math.steps(end - first, page))
+    if Pages.present(b.room[b.from + first..b.from + end], end - first, mut pages.view_of_mut()) != 0 { return 0 }
+    bytes_there(pages, page, from, end)
+}
+
+/// How many bytes from `from` to `end` are in memory. `pages`: what the system says about each page, from
+/// the one with `from` on.
+priv fn bytes_there(pages: [u8], page: u64, from: u64, end: u64) -> u64 {
+    let (first, n) = (from / page * page, 0u64)
+    for i in 0..pages.len() {
+        if pages[i] & 1 == 0 { continue }
+        let at = first + i * page
+        n = n + std.num.min<u64>(at + page, end) - std.num.max<u64>(at, from)
+    }
+    n
 }
 
 priv fn map_file(path: str, r#use: Use) -> Block needs { Pages } fails { std.os.Errno } {
@@ -90,5 +122,5 @@ priv fn map_file(path: str, r#use: Use) -> Block needs { Pages } fails { std.os.
     // Writing has to be allowed in the end: the allocator may do so once it has the room back.
     let _ = Pages.map(mut room[from..from + whole], whole, READ_WRITE, PRIVATE_FIXED, file, 0)?
     if r#use == .Seldom { let _ = Pages.advise(room[from..from + whole], whole, RANDOM) }
-    Block { room, from, len }
+    Block { room, from, len, is_mapped: true }
 }

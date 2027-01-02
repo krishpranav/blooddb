@@ -9,6 +9,28 @@ pub struct Birth {
     workers: u64,
     /// What the names of all metrics start with.
     prefix: str,
+    /// What has to be added to the microseconds of [[std.perf.now_ns]] to get the date, see [[Server.dates]].
+    ahead: std.sync.Atomic<u64>,
+}
+
+/// How far the date may be from what it should be, in microseconds, before somebody must have changed it. Or
+/// the computer has slept.
+priv const SAME_TIME: u64 = 10_000
+
+/// What `ahead` should be. It stays as it is as long as it's nearly right.
+priv fn kept_ahead(before: i64, now: i64) -> i64 { if (now - before).unsigned_abs() <= SAME_TIME { before } else { now } }
+
+/// For exact dates of what has happened. The same thing has the same date whenever somebody asks.
+fn Server.dates(s: Server) -> blooddb.watch.Dates needs { std.sys.Clock } {
+    let micros = std.perf.now_ns() / 1000
+    let ahead = kept_ahead(s.birth.ahead.load(.Relaxed).to_i64(), wall_micros() - micros.to_i64())
+    std.sync.Atomic.store<u64>(s.birth.ahead, ahead.to_u64(), .Relaxed)
+    blooddb.watch.Dates.new(blooddb.watch.Mask.none(), micros * 1000, ahead + micros.to_i64())
+}
+
+test "a date that was given stays the same until the clock is set to another time" {
+    assert kept_ahead(1000, 1000) == 1000 && kept_ahead(1000, 11_000) == 1000 && kept_ahead(11_000, 1000) == 11_000
+    assert kept_ahead(1000, 11_001) == 11_001 && kept_ahead(50_000, 2) == 2 && kept_ahead(0, -20_000) == -20_000
 }
 
 priv const MICRO: i64 = 1000
@@ -17,7 +39,7 @@ fn wall_micros() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / MICR
 
 fn Birth.now(setup: Setup) -> Birth needs { std.sys.Clock, std.sys.Random } {
     let id = std.Uuid.v4() ?? std.Uuid.nil()
-    Birth { id, at: blooddb.watch.rounded(wall_micros()), system: setup.system.clone(), workers: setup.workers, prefix: setup.metrics_prefix.clone() }
+    Birth { id, at: blooddb.watch.rounded(wall_micros()), system: setup.system.clone(), workers: setup.workers, prefix: setup.metrics_prefix.clone(), ahead: std.sync.Atomic.new<u64>(0) }
 }
 
 /// What somebody wants to know.

@@ -101,3 +101,46 @@ test "a shard that's only in memory isn't worked on" {
         assert !s.tend(tiny_aims(), SEC, u64.MAX) && !s.outlook(tiny_aims()).is_behind
     }
 }
+
+/// The points of some pieces, if none of them comes twice.
+priv fn points_in(all: [Source]) -> Option<u64> {
+    let (seen, n): (Vec<u64>, u64) = ([], 0)
+    for x in all {
+        if seen.contains(x.number) { return .None }
+        seen.push(x.number)
+        n = n + x.points
+    }
+    .Some(n)
+}
+
+/// Every piece of a shard, whether it's worked on, queued or idle.
+priv fn all_sources(s: Shard, a: Aims) -> Vec<Source> {
+    let (plans, out): (Plans, Vec<Source>) = (s.plans(a), [])
+    for x in plans.idle { out.push(x) }
+    for p in plans.queued { for x in p.sources { out.push(x) } }
+    for j in s.jobs().log { if j.stage == .Running { for x in j.sources { out.push(x) } } }
+    out
+}
+
+test "every piece is worked on, queued or idle, and only one of these" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    provide { std.sim.SimDisk, std.sys.SimFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let _ = std.sim.Disk.run(.Reset)?
+        let s = Shard.create("/shard", test_schema())?
+        let (m, a, looks, several) = (Model { points: [] }, tiny_aims(), 0u64, 0u64)
+        for _ in 0u64..20 {
+            for _ in 0..random.below(12) { assert is_done(s, mut m, mut random) }
+            if random.below(2) == 0 { assert save_it(s) }
+            let all_right = points_in(all_sources(s, a)) == .Some(m.points.len())
+            let p = s.plans(a)
+            if p.queued.len() > 0 && p.queued.len() + p.idle.len() > 1 { several = several + 1 }
+            let _: Option<bool> = try s.improve_while(a, some_pace(mut random), u64.MAX, || -> () {
+                looks = looks + 1
+                all_right = all_right && points_in(all_sources(s, a)) == .Some(m.points.len())
+            })
+            assert all_right
+        }
+        assert looks > 3 && several > 0
+        s.close()
+    }
+}

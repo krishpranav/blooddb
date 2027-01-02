@@ -72,21 +72,24 @@ pub fn statistics(x: blooddb.watch.Summary, is_full: bool, mask: blooddb.watch.M
 }
 
 /// The names that Qdrant has for the reasons of work in the background.
-priv fn optimizer_name(w: blooddb.shard.Why) -> str { match w { .Links => "indexing", .Gone => "vacuum", .Many => "merge", .Fields => "config mismatch" } }
+fn optimizer_name(w: blooddb.shard.Why) -> str { match w { .Links => "indexing", .Gone => "vacuum", .Many => "merge", .Fields => "config mismatch" } }
 
-priv fn job_shown(j: blooddb.shard.Job, base: std.Uuid, shard: u32, w: Wanted) -> blooddb.api.TrackerTelemetry {
-    let status: blooddb.api.TrackerStatus = match j.stage {
+fn status_of(s: blooddb.shard.Stage, mask: blooddb.watch.Mask) -> blooddb.api.TrackerStatus {
+    match s {
         .Running => .Optimizing,
         .Done => .Done,
         .Stopped => .Cancelled("something else came first"),
-        .Failed(why) => .Error(w.mask.name(why)),
+        .Failed(why) => .Error(mask.name(why)),
     }
+}
+
+priv fn job_shown(j: blooddb.shard.Job, base: std.Uuid, shard: u32, w: Wanted) -> blooddb.api.TrackerTelemetry {
     blooddb.api.TrackerTelemetry {
         name: optimizer_name(j.why),
         uuid: w.mask.uuid(derived_uuid(base, shard, j.number)),
         segment_ids: [x.number for x in j.sources],
         segment_uuids: [w.mask.uuid(derived_uuid(base, shard, x.number)) for x in j.sources],
-        status,
+        status: status_of(j.stage, w.mask),
         start_at: w.dates.of(j.start),
         end_at: if j.stage == .Running { .None } else { .Some(w.dates.of(j.end)) },
     }
@@ -141,7 +144,7 @@ priv fn State.shard_shown(s: State, at: u64, w: Wanted) -> blooddb.api.ReplicaSe
         points = o.count()
         left = s.left_out(o, w.mask)
         for p in o.parts { let x = p.piece.segment.sizes(); sizes = blooddb.segment.Sizes { points, vectors: sizes.vectors + x.vectors, payload_blocks: sizes.payload_blocks + x.payload_blocks } }
-        if w.level >= SEGMENTS_TOO { segments = s.segments(shard, o, w.mask) }
+        if w.level >= SEGMENTS_TOO { segments = s.segments(shard, o, w.mask, w.dates) }
     })
     let num_vectors_by_name: blooddb.json.Named<u64> = blooddb.json.Named.none()
     for (name, n) in names { num_vectors_by_name.set(w.mask.name(name), w.mask.number(n)) }

@@ -7,31 +7,117 @@ pub struct OptimizationsWanted {
     /// So many finished ones, if any.
     pub completed: Option<u64>,
     pub idle: bool,
+    /// For times as [[std.perf.now_ns]] has them.
+    pub dates: blooddb.watch.Dates,
 }
 
-/// An identifier for a segment: the same one every time.
-priv fn segment_uuid(shard: u32, i: u64) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36)
-    let high = std.crypto.siphash24(1, i, std.bytes.of_str("$shard"))
-    let low = std.crypto.siphash24(2, i, std.bytes.of_str("$shard"))
-    let id = blooddb.api.PointId { is_uuid: true, high, low }
-    out.push_str(id.text())
-    out.into_str_lossy()
-}
+/// The names that Qdrant has for the steps of such work.
+priv fn step_name(c: blooddb.shard.Chore) -> str { match c { .Rows => "copy_data", .Field => "payload_index", .Sparse => "sparse_vector_index", .Vectors => "vector_index" } }
 
-pub fn State.optimizations(s: State, wanted: OptimizationsWanted, processors: u64) -> blooddb.api.OptimizationsResponse {
-    let each = segments_wanted(s.config.optimizer_config, processors)
-    let idle: Vec<blooddb.api.OptimizationSegmentInfo> = []
-    for at in 0..s.slots.len() {
-        let n = 0u64
-        s.read([at], |o: blooddb.shard.Opened| -> () { n = o.count() })
-        for i in 0..each { idle.push(blooddb.api.OptimizationSegmentInfo { uuid: segment_uuid(s.slots[at].number, i), points_count: if i == 0 { n } else { 0 } }) }
+priv const NANOS: f64 = 1_000_000_000.0
+
+/// How far something is that started and ended at these times.
+priv fn tree(name: str, start: Option<u64>, end: Option<u64>, children: Vec<blooddb.api.ProgressTree>, dates: blooddb.watch.Dates) -> blooddb.api.ProgressTree {
+    let (started_at, finished_at, duration_sec): (Option<blooddb.api.Moment>, Option<blooddb.api.Moment>, Option<f64>) = (.None, .None, .None)
+    if start is .Some(from) {
+        started_at = .Some(dates.exactly(from))
+        if end is .Some(to) {
+            finished_at = .Some(dates.exactly(to))
+            duration_sec = .Some(to.saturating_sub(from).to_f64() / NANOS)
+        }
     }
+    blooddb.api.ProgressTree { name: name.clone(), started_at, finished_at, duration_sec, done: .None, total: .None, children: if children.len() > 0 { .Some(children.clone()) } else { .None } }
+}
+
+/// The steps of one kind. They start with the first one, and are over when all of them are.
+priv fn steps_shown(all: [blooddb.shard.Step], c: blooddb.shard.Chore, dates: blooddb.watch.Dates) -> Option<blooddb.api.ProgressTree> {
+    let same: Vec<blooddb.shard.Step> = [s.clone() for s in all if s.chore == c]
+    if same.len() == 0 { return .None }
+    let (start, end, is_over): (Option<u64>, Option<u64>, bool) = (.None, .None, true)
+    for s in same {
+        if s.start is .Some(at) { start = .Some(std.num.min<u64>(at, start ?? at)) }
+        if s.end is .Some(at) { end = .Some(std.num.max<u64>(at, end ?? at)) } else { is_over = false }
+    }
+    let children: Vec<blooddb.api.ProgressTree> = if c == .Rows { [] } else { [tree(s.name, s.start, s.end, [], dates) for s in same] }
+    .Some(tree(step_name(c), start, if is_over { end } else { .None }, children, dates))
+}
+
+priv fn optimization(j: blooddb.shard.Job, base: std.Uuid, shard: u32, dates: blooddb.watch.Dates) -> blooddb.api.Optimization {
+    let children: Vec<blooddb.api.ProgressTree> = []
+    for c in [blooddb.shard.Chore.Rows, .Field, .Vectors, .Sparse] { if steps_shown(j.steps, c, dates) is .Some(x) { children.push(x) } }
+    let end: Option<u64> = if j.stage == .Running { .None } else { .Some(j.end) }
+    blooddb.api.Optimization {
+        uuid: derived_uuid(base, shard, j.number).text(),
+        optimizer: optimizer_name(j.why),
+        status: status_of(j.stage, blooddb.watch.Mask.none()),
+        segments: segments_shown(j.sources, base, shard),
+        progress: tree("Segment Optimizing", .Some(j.start), end, children, dates),
+    }
+}
+
+priv fn segments_shown(all: [blooddb.shard.Source], base: std.Uuid, shard: u32) -> Vec<blooddb.api.OptimizationSegmentInfo> {
+    [blooddb.api.OptimizationSegmentInfo { uuid: derived_uuid(base, shard, s.number).text(), points_count: s.points } for s in all]
+}
+
+/// The latest one comes first.
+priv fn sort_by_start(mut all: Vec<(u64, blooddb.api.Optimization)>) { all.sort_by(|a: (u64, blooddb.api.Optimization), b: (u64, blooddb.api.Optimization)| -> std.Ordering { b.0.cmp(a.0) }) }
+
+priv fn points_in(all: [blooddb.api.OptimizationSegmentInfo]) -> u64 { let n = 0u64; for s in all { n = n + s.points_count }; n }
+
+pub fn State.optimizations(s: State, wanted: OptimizationsWanted) -> blooddb.api.OptimizationsResponse {
+    let base = s.config.uuid ?? std.Uuid.nil()
+    let (running, completed): (Vec<(u64, blooddb.api.Optimization)>, Vec<(u64, blooddb.api.Optimization)>) = ([], [])
+    let (queued, idle): (Vec<blooddb.api.PendingOptimization>, Vec<blooddb.api.OptimizationSegmentInfo>) = ([], [])
+    for x in s.slots {
+        let (jobs, plans) = std.sync.Shared.with<blooddb.shard.Shard, (blooddb.shard.Jobs, blooddb.shard.Plans)>(x.shard, |one: blooddb.shard.Shard| -> (blooddb.shard.Jobs, blooddb.shard.Plans) { (one.jobs(), one.plans(s.aims)) })
+        for j in jobs.log {
+            let shown = (j.start, optimization(j, base, x.number, wanted.dates))
+            if j.stage == .Running { running.push(shown) } else { completed.push(shown) }
+        }
+        for p in plans.queued { queued.push(blooddb.api.PendingOptimization { optimizer: optimizer_name(p.why), segments: segments_shown(p.sources, base, x.number) }) }
+        idle.append_move(segments_shown(plans.idle, base, x.number))
+    }
+    sort_by_start(mut running)
+    sort_by_start(mut completed)
+    if wanted.completed is .Some(most) { completed.truncate(std.num.min<u64>(most, completed.len())) }
+    let (segments, points) = (0u64, 0u64)
+    for q in queued { segments = segments + q.segments.len(); points = points + points_in(q.segments) }
     blooddb.api.OptimizationsResponse {
-        summary: blooddb.api.OptimizationsSummary { queued_optimizations: 0, queued_segments: 0, queued_points: 0, idle_segments: idle.len() },
-        running: [],
-        queued: if wanted.queued { .Some([]) } else { .None },
-        completed: if wanted.completed is .Some(_) { .Some([]) } else { .None },
+        summary: blooddb.api.OptimizationsSummary { queued_optimizations: queued.len(), queued_segments: segments, queued_points: points, idle_segments: idle.len() },
+        running: [x.1.clone() for x in running],
+        queued: if wanted.queued { .Some(move queued) } else { .None },
+        completed: if wanted.completed is .Some(_) { .Some([x.1.clone() for x in completed]) } else { .None },
         idle_segments: if wanted.idle { .Some(move idle) } else { .None },
     }
+}
+
+/// What a tree says, in short: names, and times in microseconds.
+priv fn outline(t: blooddb.api.ProgressTree) -> str {
+    let (from, to) = (t.started_at ?? blooddb.api.Moment { micros: -1 }, t.finished_at ?? blooddb.api.Moment { micros: -1 })
+    let children: Vec<str> = [outline(c) for c in t.children ?? []]
+    let rest = if children.len() == 0 { "" } else { " (${std.text.join(children, ", ")})" }
+    "${t.name} ${from.micros}-${to.micros}$rest"
+}
+
+test "steps of one kind are shown together, from the start of the first to the end of the last" {
+    let dates = blooddb.watch.Dates.new(blooddb.watch.Mask.none(), 1_000_000, 1000)
+    let all: Vec<blooddb.shard.Step> = [
+        blooddb.shard.Step { chore: .Rows, start: .Some(10_000), end: .Some(20_000) },
+        blooddb.shard.Step { chore: .Field, name: "keyword:a", start: .Some(40_000), end: .Some(50_000) },
+        blooddb.shard.Step { chore: .Field, name: "integer:b", start: .Some(30_000), end: .Some(35_000) },
+        blooddb.shard.Step { chore: .Vectors, name: "x", start: .Some(60_000), end: .Some(70_000) },
+        blooddb.shard.Step { chore: .Vectors, name: "y", start: .Some(70_000) },
+        blooddb.shard.Step { chore: .Sparse, name: "s" },
+    ]
+    let shown: Vec<str> = []
+    for c in [blooddb.shard.Chore.Rows, .Field, .Vectors, .Sparse] { if steps_shown(all, c, dates) is .Some(x) { shown.push(outline(x)) } }
+    assert shown == ["copy_data 10-20", "payload_index 30-50 (keyword:a 40-50, integer:b 30-35)", "vector_index 60--1 (x 60-70, y 70--1)", "sparse_vector_index -1--1 (s -1--1)"]
+    assert steps_shown([], .Rows, dates) is .None
+}
+
+test "a tree knows how long something took" {
+    let dates = blooddb.watch.Dates.new(blooddb.watch.Mask.none(), 9_000_000_000, 9_000_000)
+    assert tree("a", .Some(1_000_000_000), .Some(2_500_000_000), [], dates).duration_sec == .Some(1.5f64)
+    assert tree("a", .Some(1_000_000_000), .None, [], dates).duration_sec is .None
+    assert tree("a", .None, .None, [], dates).children is .None
 }

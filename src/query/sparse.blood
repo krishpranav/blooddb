@@ -25,19 +25,24 @@ fn OneShard.best_sparse(s: OneShard, r: Ready, scope: Scope, limit: u64, thresho
     let h = Hunt { r, p: blooddb.sparse.Probe.new(r.probes[0].dims, r.probes[0].values), limit, top: blooddb.sparse.Leaders.new(limit, threshold), rows: std.Vec.filled<Option<Vec<u32>>>(s.to - s.from, .None), has_zeros: .None }
     for i in s.largest_first(r.spec) {
         let v = s.o.parts[i].table.vectors(r.spec) ?? { continue }
-        s.add_hits(r, i, h.best_in(s, i, v, scope), mut out)
+        let (start, kind) = (std.perf.now_ns(), blooddb.watch.SearchKind.Plain)
+        s.add_hits(r, i, h.best_in(s, i, v, scope, mut kind), mut out)
+        s.o.parts[i].piece.searched(r.spec.number, kind, start)
     }
     out
 }
 
 /// The best rows of a part, packed like those of [[Ready.best_of]]. Those that aren't as good as the best
 /// ones of the parts before may be missing.
-priv fn Hunt.best_in(mut h: Hunt, s: OneShard, i: u64, v: blooddb.segment.Vectors, scope: Scope) -> Vec<u64> {
+priv fn Hunt.best_in(mut h: Hunt, s: OneShard, i: u64, v: blooddb.segment.Vectors, scope: Scope, mut kind: blooddb.watch.SearchKind) -> Vec<u64> {
+    let is_all = scope.is_all()
     if scope is .Passing(rule) {
+        kind = if is_all { .Sparse } else { .FilteredSparse }
         let before = h.top.clone()
         if h.by_bounds(s, i, v, scope, rule) is .Some(found) { return h.packed(v, found) }
         h.top = before
     }
+    kind = plain_kind(is_all, s.o.parts[i].piece.sparse_at(h.r.spec.number) is .None, false)
     h.list(s, i, scope)
     let rows = std.mem.replace<Option<Vec<u32>>>(mut h.rows[i - s.from], .None) ?? []
     let best = blooddb.math.Best.new(h.limit)

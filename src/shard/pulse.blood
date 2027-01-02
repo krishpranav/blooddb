@@ -77,6 +77,42 @@ pub fn Shard.outlook(s: Shard, a: Aims) -> Outlook {
     out
 }
 
+/// Some work that should be done sooner or later.
+@derive(Eq, Show)
+pub struct Plan { pub why: Why, pub sources: Vec<Source> }
+
+/// What has to be done, and the pieces that are fine as they are.
+@derive(Eq, Show)
+pub struct Plans { pub queued: Vec<Plan>, pub idle: Vec<Source> }
+
+/// What the piece with a number has, or all those that are only in memory.
+priv fn sources_of(o: Opened, number: Option<u64>) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for p in o.parts {
+        let is_one = match number { .Some(n) => p.piece.is_saved && p.piece.number == n, .None => !p.piece.is_saved }
+        if is_one { out.push(Source { number: p.piece.number, points: p.table.visible_count() }) }
+    }
+    out
+}
+
+/// Everything that would be done if nobody changed anything any more, without what's being done already.
+pub fn Shard.plans(s: Shard, a: Aims) -> Plans {
+    let out = Plans { queued: [], idle: [] }
+    let busy = std.sync.Mutex.with<Writer, Vec<u64>>(s.writer, |mut w: Writer| -> Vec<u64> { w.busy.clone() })
+    s.read(|o: Opened| -> () {
+        let left = known(o, a, busy)
+        loop {
+            let c = choose([k.facts for k in left], a.rules, Pace { is_calm: true, is_late: true }) ?? { break }
+            let sources: Vec<Source> = []
+            for i in c.places { sources.append_move(sources_of(o, left[i].number)) }
+            out.queued.push(Plan { why: c.why, sources })
+            left = [left[i] for i in 0..left.len() if !has_number(c.places, i)]
+        }
+        for k in left { out.idle.append_move(sources_of(o, k.number)) }
+    })
+    out
+}
+
 /// Looks whether there's something to do, and does one piece of work that's about at most `most` bytes.
 /// `now`: the time in nanoseconds. Tells whether there was something. What goes wrong shows in
 /// [[Shard.trouble]].
