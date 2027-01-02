@@ -262,3 +262,9 @@ up the tables.
 Everything else is looked up when somebody asks, and not before: sizes and numbers of points come from the pieces, memory from the
 allocator and the operating system. The names of both answers are the ones that Qdrant uses, so that dashboards made for it
 work here as well. What means something else is in [DIFFERENCES.md](DIFFERENCES.md#telemetry-and-metrics).
+
+Background work notes each of its steps with the time at which it began and ended: writing the rows, each index of a field, each
+index of vectors. `/collections/NAME/optimizations` shows them, together with the work that the same rules would choose next.
+
+Every part of a file knows how many of its bytes are in the system's cache, as the system can tell that for mapped pages
+(`mincore`). `/collections/NAME/memory` adds them up for vectors, indexes, payloads and ids.
