@@ -43,9 +43,11 @@ priv fn push_harmless(mut out: std.bytes.Bytes, text: str) {
     let bytes: [u8] = text
     let from = 0u64
     for i in 0..bytes.len() {
+        // Some terminals also obey the characters from U+0080 to U+009F. Their second byte is the character's number.
+        let is_second = i > from && bytes[i - 1] == 0xC2 && bytes[i] < 0xA0
         let b = bytes[i]
-        if b >= 32 && b != 127 { continue }
-        out.push_bytes(bytes[from..i])
+        if b >= 32 && b != 127 && !is_second { continue }
+        out.push_bytes(bytes[from..(if is_second { i - 1 } else { i })])
         match b { '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), _ => { out.push_str("\\x"); out.push_hex(b.to_u64(), 2, .Lower) } }
         from = i + 1
     }
@@ -113,4 +115,5 @@ test "lines look like those of Qdrant" {
 
 test "nothing that a client sends can break a line or reach the terminal" {
     assert written(.Plain, 0, "a\nb\r\tc\u{1b}[31m\u{7f}é") == "2027-01-02T05:18:34.000168Z  INFO blooddb::access: a\\nb\\r\\tc\\x1b[31m\\x7fé\n"
+    assert written(.Plain, 0, "\u{9b}31m\u{a2}\u{85}") == "2027-01-02T05:18:34.000168Z  INFO blooddb::access: \\x9b31m\u{a2}\\x85\n"
 }
