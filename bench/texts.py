@@ -2,7 +2,7 @@
 # requires-python = ">=3.12,<3.14"
 # dependencies = ["huggingface-hub>=0.30", "numpy>=2.1,<3", "pyarrow>=18", "safetensors>=0.5", "torch>=2.6", "transformers>=4.50,<6"]
 # ///
-"""Turn passages of MS MARCO into ColBERT vectors: one for each token, so about 75 per passage.
+"""Turn passages of MS MARCO into ColBERT vectors: one for each token, so about 85 per passage.
 
     uv run bench/texts.py [PASSAGES] [QUERIES]
 
