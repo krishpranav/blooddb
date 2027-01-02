@@ -30,7 +30,15 @@ priv fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.os.Libc, 
     let logger = blooddb.api.LoggerConfig { log_level: s.log_level.clone() }
     let wanted = s.service.max_workers ?? 0
     let workers = if wanted > 0 { wanted } else { processors * 2 }
-    let setup = blooddb.rest.Setup { storage: s.storage, logger, processors, workers, metrics_prefix: s.service.metrics_prefix.clone() ?? "", system: blooddb.machine.System.look() }
+    let setup = blooddb.rest.Setup {
+        storage: s.storage,
+        logger,
+        processors,
+        workers,
+        metrics_prefix: s.service.metrics_prefix.clone() ?? "",
+        slow_search: s.service.slow_search() ?? blooddb.rest.VERY_SLOW,
+        system: blooddb.machine.System.look(),
+    }
     let server = match try blooddb.rest.Server.open(setup) {
         .Ok(x) => move x,
         .Err(e) => fail CantStart { why: e.text() },

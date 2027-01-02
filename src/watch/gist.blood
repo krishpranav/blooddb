@@ -1,0 +1,169 @@
+/// What a request is about, without the vectors and payloads in it.
+namespace blooddb.watch
+
+/// Lists in a gist have at most so many items, and a note about how many were left out.
+priv const MOST_ITEMS: u64 = 64
+
+/// What a value is for its request. That decides what's left of it.
+@derive(Copy, Eq)
+priv enum Part {
+    /// Anything. A list of numbers is a vector.
+    Any,
+    /// A list of numbers is just that, or the numbers are points.
+    Plain,
+    /// A list of vectors or of points, or such lists with names.
+    Vectors,
+    /// Points column by column.
+    Batch,
+    /// The dimensions and the values of a sparse vector.
+    Dimensions, Values,
+    /// The number of a point, or of all points of a batch.
+    Id, Ids,
+    Payload, Payloads,
+}
+
+/// What the value of `key` is for an object that is a `parent` itself.
+priv fn part_of(key: str, parent: Part) -> Part {
+    if parent == .Vectors { return .Vectors }
+    match key {
+        "payload" => .Payload,
+        "payloads" => .Payloads,
+        "batch" => .Batch,
+        "id" => .Id,
+        "ids" => if parent == .Batch { .Ids } else { .Plain },
+        "vectors" => if parent == .Batch { .Vectors } else { .Any },
+        "positive" | "negative" => .Vectors,
+        "indices" => .Dimensions,
+        "values" => .Values,
+        "has_id" | "points" | "any" | "except" | "shard_key" | "sum" | "mult" | "max" | "min" => .Plain,
+        _ => .Any,
+    }
+}
+
+/// How many vectors there are in the list that comes next, and how long the first one is, if there's nothing else
+/// in it. Then it has been read.
+priv fn vectors_in(mut r: blooddb.json.Reader, src: [u8]) -> Option<(u64, u64)> fails { blooddb.json.Bad } {
+    let (at, depth, n, length) = (r.at, r.level(), 0u64, 0u64)
+    r.go_deeper(src)?
+    while r.has_next(src)? {
+        let one = r.hop_numbers(src) ?? { r.go_back(at, depth); return .None }
+        if n == 0 { length = one }
+        n = n + 1
+    }
+    if n == 0 { r.go_back(at, depth); return .None }
+    .Some((n, length))
+}
+
+/// The names of all fields of an object, sorted.
+priv fn add_keys(mut r: blooddb.json.Reader, src: [u8], mut out: std.bytes.Bytes) fails { blooddb.json.Bad } {
+    let keys: Vec<str> = []
+    r.go_deeper(src)?
+    while r.next_key(src)? is .Some(raw) {
+        keys.push(blooddb.json.unquote(raw) ?? "")
+        r.hop(src)?
+    }
+    r.close_object(src)?
+    keys.sort()
+    keys.dedup()
+    out.push_str("{\"keys\":[")
+    for i in 0..keys.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, keys[i])
+    }
+    out.push_str("]}")
+}
+
+priv fn add_object(mut r: blooddb.json.Reader, src: [u8], part: Part, mut out: std.bytes.Bytes) fails { blooddb.json.Bad } {
+    r.go_deeper(src)?
+    out.push_byte('{')
+    let is_first = true
+    while r.next_key(src)? is .Some(raw) {
+        if !is_first { out.push_byte(',') }
+        is_first = false
+        let key = blooddb.json.unquote(raw) ?? ""
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        add_value(mut r, src, part_of(key, part), mut out)?
+    }
+    r.close_object(src)?
+    out.push_byte('}')
+}
+
+/// Adds the items of a list up to [[MOST_ITEMS]]. `part`: what each of them is.
+priv fn add_items(mut r: blooddb.json.Reader, src: [u8], part: Part, mut out: std.bytes.Bytes) fails { blooddb.json.Bad } {
+    let n = 0u64
+    r.go_deeper(src)?
+    out.push_byte('[')
+    while r.has_next(src)? {
+        n = n + 1
+        if n > MOST_ITEMS { r.hop(src)?; continue }
+        if n > 1 { out.push_byte(',') }
+        add_value(mut r, src, part, mut out)?
+    }
+    if n > MOST_ITEMS { out.push_str(",\"... (${n - MOST_ITEMS} more items)\"") }
+    out.push_byte(']')
+}
+
+priv fn add_list(mut r: blooddb.json.Reader, src: [u8], part: Part, mut out: std.bytes.Bytes) fails { blooddb.json.Bad } {
+    match part {
+        .Any => {
+            if r.hop_numbers(src) is .Some(n) { out.push_str("[$n.0]"); return }
+            if vectors_in(mut r, src)? is .Some((n, length)) { out.push_str("[[$n.0,$length.0]]"); return }
+            add_items(mut r, src, .Any, mut out)?
+        }
+        .Dimensions => { let n = r.hop_numbers(src) ?? { r.hop(src)?; 0 }; out.push_str("[$n]") }
+        .Values => { r.hop(src)?; out.push_str("[0.0]") }
+        .Ids => { r.hop(src)?; out.push_str("[]") }
+        .Payloads => add_items(mut r, src, .Payload, mut out)?,
+        // Each item is a vector, or several of them, or a point.
+        .Vectors => add_items(mut r, src, .Any, mut out)?,
+        .Plain | .Batch | .Id | .Payload => add_items(mut r, src, .Any, mut out)?,
+    }
+}
+
+priv fn add_value(mut r: blooddb.json.Reader, src: [u8], part: Part, mut out: std.bytes.Bytes) fails { blooddb.json.Bad } {
+    match r.kind(src)? {
+        .Object => if part == .Payload { add_keys(mut r, src, mut out)? } else { add_object(mut r, src, part, mut out)? },
+        .List => add_list(mut r, src, part, mut out)?,
+        _ => if part == .Id { r.hop(src)?; out.push_byte('0') } else { r.copy_to(src, mut out)? },
+    }
+}
+
+/// The body of a request without what makes it long: vectors are replaced by their lengths, payloads by the names
+/// of their fields, the numbers of new points by 0, and lists are cut. So requests that only differ in
+/// these things have the same gist. The body was read before: what isn't copied is hardly checked.
+pub fn gist_of(body: [u8]) -> Option<str> {
+    let (r, out) = (blooddb.json.Reader.new(), std.bytes.Bytes.with_capacity(256))
+    match try { add_value(mut r, body, .Any, mut out)?; r.end(body)? } { .Ok(_) => (), .Err(_) => { return .None } }
+    try out.into_str()
+}
+
+priv fn gist(body: str) -> str { gist_of(body) ?? "?" }
+
+test "vectors are replaced by their lengths" {
+    assert gist(r#"{"query": [0.5, 1, 2e3], "limit": 10, "using": "a"}"#) == r#"{"query":[3.0],"limit":10,"using":"a"}"#
+    assert gist(r#"{"query":{"nearest":[[1,2],[3,4],[5,6]]}}"#) == r#"{"query":{"nearest":[[3.0,2.0]]}}"#
+    assert gist(r#"{"query":{"indices":[7,9],"values":[1.5,2.5]},"using":"s"}"#) == r#"{"query":{"indices":[2],"values":[0.0]},"using":"s"}"#
+    assert gist(r#"{"points":[{"id":7,"vector":{"a":[1,2],"m":[[1,2,3]]},"payload":{"z":{"deep":[1]},"b":2}},{"id":"x","vector":[1]}]}"#)
+        == r#"{"points":[{"id":0,"vector":{"a":[2.0],"m":[[1.0,3.0]]},"payload":{"keys":["b","z"]}},{"id":0,"vector":[1.0]}]}"#
+    assert gist(r#"{"batch":{"ids":[1,2],"vectors":[[1,2],[3,4]],"payloads":[{"a":1},null]}}"#) == r#"{"batch":{"ids":[],"vectors":[[2.0],[2.0]],"payloads":[{"keys":["a"]},null]}}"#
+    assert gist(r#"{"batch":{"ids":[1],"vectors":{"a":[[1,2]],"m":[[[1,2],[3,4]]]}}}"#) == r#"{"batch":{"ids":[],"vectors":{"a":[[2.0]],"m":[[[2.0,2.0]]]}}}"#
+}
+
+test "points that are chosen and what filters ask for stay" {
+    assert gist(r#"{"points":[1,2,3],"filter":{"must":[{"has_id":[4,5]},{"key":"n","match":{"any":[6,7]}},{"key":"n","range":{"gte":1}}]}}"#)
+        == r#"{"points":[1,2,3],"filter":{"must":[{"has_id":[4,5]},{"key":"n","match":{"any":[6,7]}},{"key":"n","range":{"gte":1}}]}}"#
+    assert gist(r#"{"query":{"recommend":{"positive":[1,[0.5,0.5]],"negative":[2,3],"strategy":"best_score"}}}"#) == r#"{"query":{"recommend":{"positive":[1,[2.0]],"negative":[2,3],"strategy":"best_score"}}}"#
+    assert gist(r#"{"query":{"formula":{"mult":[2,3]}}}"#) == r#"{"query":{"formula":{"mult":[2,3]}}}"#
+    assert gist(r#"{"field_name":"a b\"c","field_schema":"integer"}"#) == r#"{"field_name":"a b\"c","field_schema":"integer"}"#
+}
+
+test "long lists are cut, and what isn't JSON has no gist" {
+    let ids = std.text.join(["$i" for i in 0u64..100], ",")
+    let first = std.text.join(["$i" for i in 0u64..64], ",")
+    assert gist("{\"points\":[$ids]}") == "{\"points\":[$first,\"... (36 more items)\"]}"
+    let exactly = "{\"has_id\":[$first]}"
+    assert gist(exactly) == exactly
+    for bad in ["", "{", "[1,", "{}x", "nul"] { assert gist_of(bad) is .None }
+    assert gist("[]") == "[]" && gist("{\"query\":[]}") == "{\"query\":[]}" && gist("5") == "5"
+}

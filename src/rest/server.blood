@@ -12,6 +12,7 @@ pub struct Server {
     priv quotas: blooddb.machine.Quotas,
     priv tallies: blooddb.watch.Tallies,
     priv birth: Birth,
+    priv watch: SlowWatch,
 }
 
 /// The largest number that a server can have: JavaScript can't count further.
@@ -26,6 +27,10 @@ pub struct Setup {
     pub workers: u64 = 1,
     /// What the names of all metrics start with.
     pub metrics_prefix: str = "",
+    /// From how many microseconds on a request is slow enough to be noted, and a search so slow that there are
+    /// hints about how to make it faster.
+    pub slow_request: u64 = blooddb.watch.SLOW,
+    pub slow_search: u64 = VERY_SLOW,
     /// What the server runs on.
     pub system: blooddb.machine.System = blooddb.machine.System { },
 }
@@ -49,6 +54,7 @@ priv fn Server.with_store(setup: Setup, move store: blooddb.store.Store, m: bloo
         quotas: blooddb.machine.Quotas.new(setup.storage.storage_path, m.quotas.clone() ?? setup.storage.quotas),
         tallies: blooddb.watch.Tallies.new(setup.workers),
         birth: Birth.now(setup),
+        watch: SlowWatch.new(setup),
     }
 }
 
@@ -81,11 +87,12 @@ pub fn Server.tend(s: Server, round: u64) needs { std.sys.Fs, blooddb.disk.Files
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs } {
-    let Server { store, logger, quotas, tallies, .. } = move s
+    let Server { store, logger, quotas, tallies, watch, .. } = move s
     store.close()
     let _ = std.sync.Mutex.into_inner<blooddb.api.LoggerConfig>(move logger)
     quotas.close()
     tallies.close()
+    watch.close()
 }
 
 /// An answer in the making.
@@ -168,6 +175,7 @@ pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], dat
     let now = std.sys.Clock.now()
     let (kind, micros) = (blooddb.watch.Kind { label: found.label, status }, (now - from) / MICROSECOND)
     if s.routes.has_collection(found.label) { s.tallies.add(worker, r.path[1], kind, micros, now) } else { s.tallies.add(worker, "", kind, micros, now) }
+    if micros >= s.watch.least() && status < 300 { s.note_slow(found, r, micros) }
 }
 
 /// Appends the answer to a request that could be carried out. Returns its status.

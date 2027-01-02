@@ -88,6 +88,15 @@ in different ways:
 - `quantized` is the part of the index file that has the sketches. It's only shown if the settings ask for quantization,
   although there are always some for larger vectors.
 
+`/profiler/slow_requests` and `/issues` are about whole requests, not about the work of a single shard:
+
+- `duration` is the time of the whole request, from its last byte to the answer. A batch is one request.
+- `request_body` is the body that the client sent, in the client's own words. As in Qdrant, vectors are replaced by
+  their lengths, payloads by the names of their fields, and lists are cut after 64 items. Requests without a body
+  have `null`.
+- The hints in `/issues` come in the order in which they were found, and at most 1,000 are kept. If several indexes
+  would help, they always come in the same order.
+
 ## Strict mode
 
 - Limits on the size of a collection count at once. Qdrant looks at the size again after every 32 checks.

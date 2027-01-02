@@ -41,6 +41,11 @@ pub struct Service {
     pub enable_consensus_state_patch: bool = false,
 }
 
+/// From how many microseconds on a search is slow, if the settings say so.
+pub fn Service.slow_search(s: Service) -> Option<u64> {
+    if s.slow_query_secs is .Some(x) { .Some((x.to_f64() * 1_000_000.0).to_u64()) } else { .None }
+}
+
 @derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
 pub struct Tls {
     pub cert: str,

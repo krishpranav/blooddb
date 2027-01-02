@@ -2,7 +2,7 @@
 namespace blooddb.json
 
 /// Goes past a value without checking much, which is a lot faster than [[Reader.skip]]. See [[attempt]].
-fn Reader.hop(mut r: Reader, src: [u8]) fails { Bad } {
+pub fn Reader.hop(mut r: Reader, src: [u8]) fails { Bad } {
     let kind = r.kind(src)?
     if !(kind is .Object || kind is .List) { return r.skip(src)? }
     r.has_hopped = true
@@ -30,6 +30,30 @@ priv fn Reader.hop_brackets(mut r: Reader, src: [u8]) fails { Bad } {
     }
 }
 
+priv fn commas_in(text: [u8]) -> u64 {
+    let (at, n, comma) = (0u64, 0u64, std.simd.u8x16.splat(','))
+    while at + 16 <= text.len() {
+        n = n + std.simd.boolx16.bitmask(std.simd.u8x16.load_slice(text, at) == comma).popcount().to_u64()
+        at = at + 16
+    }
+    for i in at..text.len() { if text[i] == ',' { n = n + 1 } }
+    n
+}
+
+/// Goes past a list of numbers and tells how many there are, without checking them. None for everything else, also
+/// for an empty list: then the reader stays where it is.
+pub fn Reader.hop_numbers(mut r: Reader, src: [u8]) -> Option<u64> {
+    if r.peek(src) != '[' { return .None }
+    let (from, end) = (r.at, next_mark(src, r.at + 1))
+    if end >= src.len() || src[end] != ']' { return .None }
+    r.at = r.at + 1
+    let first = r.peek(src)
+    if first != '-' && !is_digit(first) { r.at = from; return .None }
+    r.at = end + 1
+    r.is_fresh = false
+    .Some(commas_in(src[from..end]) + 1)
+}
+
 /// The only bit that's different in `[` and `{`, and in `]` and `}`.
 priv const BIT_OF_BRACES: u8 = 0x20
 
@@ -48,4 +72,18 @@ priv fn next_mark(src: [u8], from: u64) -> u64 {
     }
     while at < src.len() && !is_mark(src[at]) { at = at + 1 }
     at
+}
+
+test "lists of numbers are counted" {
+    for (text, n) in [("[1]", 1u64), (" [ -1.5 , 2e3,3 ] ", 3), ("[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]", 20)] {
+        let r = Reader.new()
+        assert r.hop_numbers(text) is .Some(got) && got == n
+        r.end(text)?
+    }
+    for text in ["[]", "[ ]", "[[1]]", "[\"1\"]", "[1, \"2\"]", "{\"a\": 1}", "5", "[1, 2", "[null]", ""] {
+        let r = Reader.new()
+        assert r.hop_numbers(text) is .None
+        // The reader is where it was.
+        assert r.at == 0
+    }
 }

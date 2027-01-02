@@ -1,0 +1,184 @@
+/// Notes which requests are slow, and what would make searches faster.
+namespace blooddb.rest
+
+/// Searches that take longer than this get hints, in microseconds.
+pub const VERY_SLOW: u64 = 1_200_000
+
+/// More hints aren't kept.
+priv const MOST_HINTS: u64 = 1000
+
+struct SlowWatch {
+    priv slow_request: u64,
+    priv slow_search: u64,
+    priv log: std.sync.Mutex<blooddb.watch.SlowLog>,
+    /// What could be better, the oldest hint first.
+    priv hints: std.sync.Mutex<Vec<blooddb.api.IssueRecord>>,
+}
+
+fn SlowWatch.new(setup: Setup) -> SlowWatch {
+    SlowWatch {
+        slow_request: setup.slow_request,
+        slow_search: setup.slow_search,
+        log: std.sync.Mutex.new<blooddb.watch.SlowLog>(blooddb.watch.SlowLog.new()),
+        hints: std.sync.Mutex.new<Vec<blooddb.api.IssueRecord>>([]),
+    }
+}
+
+fn SlowWatch.close(move w: SlowWatch) {
+    let SlowWatch { log, hints, .. } = move w
+    let _ = std.sync.Mutex.into_inner<blooddb.watch.SlowLog>(move log)
+    let _ = std.sync.Mutex.into_inner<Vec<blooddb.api.IssueRecord>>(move hints)
+}
+
+/// Requests that take less time aren't worth a look.
+fn SlowWatch.least(w: SlowWatch) -> u64 { std.num.min<u64>(w.slow_request, w.slow_search) }
+
+priv fn shown_slow(x: blooddb.watch.SlowOnes) -> blooddb.api.SlowRequest {
+    blooddb.api.SlowRequest {
+        collection_name: x.collection.clone(),
+        duration: (x.micros / 1000).to_f64() / 1000.0,
+        datetime: blooddb.api.Moment { micros: x.at },
+        datetime_first: blooddb.api.Moment { micros: x.first },
+        datetime_last: blooddb.api.Moment { micros: x.latest },
+        request_name: x.name.clone(),
+        approx_count: x.count,
+        request_body: blooddb.api.Json { text: std.bytes.of_str(x.gist) },
+    }
+}
+
+/// The slowest requests of the kinds with `part` in their name.
+fn SlowWatch.slowest(w: SlowWatch, limit: u64, part: str) -> blooddb.api.SlowRequestsResponse {
+    let all = std.sync.Mutex.with<blooddb.watch.SlowLog, Vec<blooddb.watch.SlowOnes>>(w.log, |mut l: blooddb.watch.SlowLog| -> Vec<blooddb.watch.SlowOnes> { l.slowest(limit, part) })
+    blooddb.api.SlowRequestsResponse { requests: [shown_slow(x) for x in all] }
+}
+
+fn SlowWatch.hints(w: SlowWatch) -> blooddb.api.IssuesReport {
+    blooddb.api.IssuesReport { issues: std.sync.Mutex.with<Vec<blooddb.api.IssueRecord>, Vec<blooddb.api.IssueRecord>>(w.hints, |mut all: Vec<blooddb.api.IssueRecord>| -> Vec<blooddb.api.IssueRecord> { all.clone() }) }
+}
+
+/// Drops the hints that `is_over` says yes to.
+fn SlowWatch.forget_hints(w: SlowWatch, is_over: |blooddb.api.IssueRecord| -> bool) {
+    std.sync.Mutex.with<Vec<blooddb.api.IssueRecord>, ()>(w.hints, |mut all: Vec<blooddb.api.IssueRecord>| -> () { all.retain(|x: blooddb.api.IssueRecord| -> bool { !is_over(x) }) })
+}
+
+/// Adds a hint unless it's there already.
+priv fn SlowWatch.add_hint(w: SlowWatch, hint: blooddb.api.IssueRecord) {
+    std.sync.Mutex.with<Vec<blooddb.api.IssueRecord>, ()>(w.hints, |mut all: Vec<blooddb.api.IssueRecord>| -> () {
+        if all.len() < MOST_HINTS && !all.any(|x: blooddb.api.IssueRecord| -> bool { x.id == hint.id }) { all.push(hint.clone()) }
+    })
+}
+
+/// What a request is called in the list of slow ones. None for those that aren't about points.
+priv fn slow_name(t: Task) -> Option<str> {
+    match t {
+        .Search(.Facet) => .Some("facet"),
+        .Search(_) => .Some("query"),
+        .Point(.Get) | .Point(.GetMany) | .Shard(.Points) => .Some("retrieve"),
+        .Point(.Scroll) | .Shard(.Scroll) => .Some("scroll"),
+        .Point(.Count) | .Shard(.Count) => .Some("count"),
+        .Point(_) | .Collection(.CreateIndex) | .Collection(.DropIndex) | .Collection(.CreateVector) | .Collection(.DropVector) => .Some("points-update"),
+        _ => .None,
+    }
+}
+
+/// Notes a request that took `micros`. It was carried out, so its collection is there, or was until now.
+fn Server.note_slow(s: Server, f: Target, r: Request, micros: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let task = f.task ?? { return }
+    let name = slow_name(task) ?? { return }
+    let now = wall_micros()
+    let is_hint_wanted = micros >= s.watch.slow_search && name == "query"
+    let _ = try s.read(r.path[1], |now_there: blooddb.store.State, collection: str| -> Result<(), blooddb.store.Failure> {
+        if micros >= s.watch.slow_request { s.watch.note(collection, name, r.body, micros, now) }
+        if is_hint_wanted { for hint in hints_for(collection, now_there.schema.fields, r.body, now) { s.watch.add_hint(hint) } }
+        .Ok(())
+    })
+}
+
+priv fn SlowWatch.note(w: SlowWatch, collection: str, name: str, body: [u8], micros: u64, now: i64) {
+    let gist = blooddb.watch.gist_of(body) ?? "null"
+    std.sync.Mutex.with<blooddb.watch.SlowLog, ()>(w.log, |mut l: blooddb.watch.SlowLog| -> () { l.add(collection, name, gist, micros, now) })
+}
+
+/// Adds every filter in the body of a search. There's one for the whole search, and each of its parts may have another.
+priv fn add_filters(mut r: blooddb.json.Reader, src: [u8], mut out: Vec<blooddb.api.Filter>) fails { blooddb.json.Bad } {
+    if r.hop_numbers(src) is .Some(_) { return }
+    match r.kind(src)? {
+        .Object => {
+            r.go_deeper(src)?
+            while r.next_key(src)? is .Some(raw) {
+                let filter: Option<blooddb.api.Filter> = if blooddb.json.is_key(raw, "filter") { blooddb.json.attempt<blooddb.api.Filter>(mut r, src) } else { .None }
+                match move filter { .Some(x) => out.push(x), .None => add_filters(mut r, src, mut out)? }
+            }
+            r.close_object(src)?
+        }
+        .List => { r.go_deeper(src)?; while r.has_next(src)? { add_filters(mut r, src, mut out)? } }
+        _ => r.hop(src)?,
+    }
+}
+
+priv fn filters_in(body: [u8]) -> Vec<blooddb.api.Filter> {
+    let (r, out): (blooddb.json.Reader, Vec<blooddb.api.Filter>) = (blooddb.json.Reader.new(), [])
+    let _ = try add_filters(mut r, body, mut out)
+    out
+}
+
+priv const HINT: str = "UNINDEXED_FIELD"
+priv const MORE_ABOUT_INDEXES: str = "https://qdrant.tech/documentation/concepts/indexing/#payload-index"
+
+priv fn hint_id(collection: str, field: str) -> str { "$HINT/$collection/$field" }
+
+/// How to make an index of one kind.
+priv fn index_solution(collection: str, field: str, kind: str) -> blooddb.api.ImmediateSolution {
+    let headers = blooddb.json.Named.none<str>()
+    headers.set("content-type", "application/json")
+    let uri = "/collections/"
+    std.enc.push_percent(mut uri, collection, .Component)
+    blooddb.api.ImmediateSolution {
+        message: "Create an index on field '$field' of schema \"$kind\" in collection '$collection'. Check the documentation for more details: $MORE_ABOUT_INDEXES",
+        action: blooddb.api.Action {
+            method: "PUT",
+            uri: "$uri/index",
+            headers,
+            body: blooddb.api.Json { text: std.bytes.of_str("{\"field_name\":${blooddb.json.in_quotes(field)},\"field_schema\":\"$kind\"}") },
+        },
+    }
+}
+
+priv fn hint_for(collection: str, gap: blooddb.strict.Gap, now: i64) -> blooddb.api.IssueRecord {
+    let field = gap.path.text()
+    let all = [index_solution(collection, field, kind) for kind in gap.kinds()]
+    blooddb.api.IssueRecord {
+        id: hint_id(collection, field),
+        description: "Unindexed field '$field' might be slowing queries down in collection '$collection'",
+        solution: if all.len() == 1 { .Immediate(all[0].clone()) } else { .ImmediateChoice(all) },
+        timestamp: blooddb.api.Moment { micros: now },
+        related_collection: .Some(collection.clone()),
+    }
+}
+
+/// Which indexes would help a search, if it has filters that lack some.
+priv fn hints_for(collection: str, fields: [blooddb.field.FieldSpec], body: [u8], now: i64) -> Vec<blooddb.api.IssueRecord> {
+    let out: Vec<blooddb.api.IssueRecord> = []
+    for f in filters_in(body) { for gap in blooddb.strict.gaps_of_filter(fields, f) { out.push(hint_for(collection, gap, now)) } }
+    out
+}
+
+/// A field has an index now, whatever it's good for.
+fn SlowWatch.field_is_indexed(w: SlowWatch, collection: str, field: blooddb.api.Path) {
+    let id = hint_id(collection, field.text())
+    w.forget_hints(|x: blooddb.api.IssueRecord| -> bool { x.id == id })
+}
+
+fn SlowWatch.collection_is_gone(w: SlowWatch, collection: str) {
+    w.forget_hints(|x: blooddb.api.IssueRecord| -> bool { (x.related_collection ?? "") == collection })
+}
+
+test "filters are found in all parts of a search" {
+    let texts = ["{'must':[{'key':'a','match':{'value':1}}]}", "{'should':[{'nested':{'key':'b','filter':{'must':[{'key':'c','match':{'value':2}}]}}}]}", "{'must_not':[{'is_empty':{'key':'d'}}]}"]
+    let body = "{'searches':[{'query':[1,2],'filter':${texts[0]},'prefetch':[{'prefetch':{'filter':${texts[1]}},'filter':null}]},{'query':{'filter':'x'},'filter':${texts[2]}}]}"
+    let found = filters_in(body.replace("'", "\""))
+    assert [blooddb.json.to_text<blooddb.api.Filter>(f) for f in found].len() == 3
+    for f in found { assert blooddb.strict.gaps_of_filter([], f).len() == 1 }
+    assert std.text.join([std.text.join([g.path.text() for g in blooddb.strict.gaps_of_filter([], f)], ",") for f in found], " ") == "a b[].c d"
+    assert filters_in("{").len() == 0 && filters_in("[1,2]").len() == 0
+}
