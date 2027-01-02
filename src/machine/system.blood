@@ -1,0 +1,115 @@
+/// What kind of computer the server runs on.
+namespace blooddb.machine
+
+/// What a container is made with.
+@derive(Copy, Eq, Show)
+pub enum Runtime { None, Docker, Kubernetes, Other }
+
+pub fn Runtime.text(r: Runtime) -> str { match r { .None => "none", .Docker => "docker", .Kubernetes => "kubernetes", .Other => "other" } }
+
+/// This doesn't change while the server runs.
+@derive(Eq, Show)
+pub struct System {
+    /// The name of the operating system, like `ubuntu` or `macos`.
+    pub name: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub runtime: Runtime = .None,
+    /// What the processor can do that makes comparing vectors quicker.
+    pub abilities: Vec<str> = [],
+}
+
+/// Abilities of processors: what Linux calls them, and what reports call them.
+priv fn known_abilities() -> Vec<(str, str)> {
+    [
+        ("sse", "sse"), ("sse2", "sse2"), ("avx", "avx"), ("avx2", "avx2"), ("fma", "fma"), ("f16c", "f16c"), ("avx_vnni", "avxvnni"),
+        ("avx512f", "avx512f"), ("avx512bw", "avx512bw"), ("avx512vl", "avx512vl"), ("avx512_vpopcntdq", "avx512vpopcntdq"), ("avx512_vnni", "avx512vnni"),
+        ("asimd", "neon"), ("asimdhp", "fp16"), ("asimddp", "dotprod"),
+    ]
+}
+
+/// Abilities from what `/proc/cpuinfo` says about the first processor.
+priv fn abilities_in(info: str) -> Vec<str> {
+    for line in std.text.lines(info) {
+        if !std.text.starts_with(line, "flags") && !std.text.starts_with(line, "Features") { continue }
+        let words = std.text.split_whitespace(line)
+        return [shown.clone() for (own, shown) in known_abilities() if words.contains(own)]
+    }
+    []
+}
+
+/// The value of a line like `ID=ubuntu` or `VERSION_ID="24.04"`.
+priv fn value_of(text: str, name: str) -> Option<str> {
+    for line in std.text.lines(text) {
+        if std.text.starts_with(line, "$name=") { return .Some(std.text.trim(line[name.len() + 1..line.len()]).replace("\"", "").clone()) }
+    }
+    .None
+}
+
+/// The text that follows a key in one of Apple's property lists.
+priv fn property(text: str, key: str) -> Option<str> {
+    let at = std.text.find(text, "<key>$key</key>") ?? { return .None }
+    let from = (std.text.find_from(text, "<string>", at) ?? { return .None }) + "<string>".len()
+    let to = std.text.find_from(text, "</string>", from) ?? { return .None }
+    .Some(text[from..to].clone())
+}
+
+/// Whether the outermost file system is one of those that containers have.
+priv fn has_container_root(mounts: str) -> bool {
+    std.text.lines(mounts).any(|line: str| -> bool { let words = std.text.split_whitespace(line); words.len() > 2 && words[1] == "/" && words[2] == "overlay" })
+}
+
+/// What's in a file, or nothing if nobody can read it.
+priv fn text_in(path: str) -> str needs { std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if bytes is .Some(b) { std.text.from_utf8_lossy(b) } else { "" }
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn runtime_now() -> Runtime needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("KUBERNETES_SERVICE_HOST") is .Some(_) || is_there("/var/run/secrets/kubernetes.io") { return .Kubernetes }
+    if is_there("/.dockerenv") { return .Docker }
+    if is_there("/run/.containerenv") || is_there("/run/systemd/container") || has_container_root(text_in("/proc/mounts")) { .Other } else { .None }
+}
+
+/// Every processor of a Mac with Apple's own chips can do this.
+priv fn apple_abilities() -> Vec<str> needs { std.sys.Env } { if std.os.host_arch() is .Some(.Aarch64) { ["neon", "fp16", "dotprod"] } else { [] } }
+
+pub fn System.look() -> System needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        return System { name: .Some("macos"), version: property(text_in("/System/Library/CoreServices/SystemVersion.plist"), "ProductVersion"), runtime: runtime_now(), abilities: apple_abilities() }
+    }
+    let about = text_in("/etc/os-release")
+    System { name: value_of(about, "ID"), version: value_of(about, "VERSION_ID"), runtime: runtime_now(), abilities: abilities_in(text_in("/proc/cpuinfo")) }
+}
+
+test "Linux tells its name and its processor's abilities" {
+    let about = "PRETTY_NAME=\"Ubuntu 24.04 LTS\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n"
+    assert value_of(about, "ID") == .Some("ubuntu")
+    assert value_of(about, "VERSION_ID") == .Some("24.04")
+    assert value_of(about, "NAME") is .None
+    assert abilities_in("processor\t: 0\nflags\t\t: fpu sse sse2 avx avx2 fma avx512f\n\nprocessor\t: 1\nflags\t\t: fpu\n") == ["sse", "sse2", "avx", "avx2", "fma", "avx512f"].to_vec()
+    assert abilities_in("processor\t: 0\nFeatures\t: fp asimd asimdhp asimddp\n") == ["neon", "fp16", "dotprod"].to_vec()
+    assert abilities_in("").len() == 0
+}
+
+test "the root of a container is an overlay" {
+    assert has_container_root("proc /proc proc rw 0 0\noverlay / overlay rw,relatime 0 0\n")
+    assert !has_container_root("/dev/sda1 / ext4 rw 0 0\noverlay /var/lib/docker overlay rw 0 0\n")
+    assert !has_container_root("")
+}
+
+test "a property list tells the version of macOS" {
+    let list = "<dict>\n\t<key>ProductName</key>\n\t<string>macOS</string>\n\t<key>ProductVersion</key>\n\t<string>26.4</string>\n</dict>"
+    assert property(list, "ProductVersion") == .Some("26.4")
+    assert property(list, "ProductBuild") is .None
+}
+
+test "the system of this computer is known" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = System.look()
+        assert s.name is .Some(_)
+        assert s.version is .Some(_)
+        assert s.abilities.len() > 0
+    }
+}

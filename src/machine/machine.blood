@@ -5,6 +5,8 @@ shareable extern service Computer {
     fn disk(@ptr path: [u8], @ptr mut room: [u8]) -> i32 fails { std.os.Errno } = "statvfs"
     fn setting(what: i32) -> i64 fails { std.os.Errno } = "sysconf"
     fn page_size() -> i32 = "getpagesize"
+    @target(os: "macos")
+    fn heap_statistics(zone: u64, @ptr mut room: [u8]) = "malloc_zone_statistics"
 }
 
 /// What `sysconf` calls the number of memory pages.

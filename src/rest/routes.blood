@@ -13,11 +13,19 @@ pub enum Task {
     Shard(ShardTask),
 }
 
-/// A kind of request. Parts of the address that are `*` can be anything.
-priv struct Route { method: http.Method, parts: Vec<str>, task: Task }
+/// A kind of request. Parts of the address that are open can be anything.
+priv struct Route { method: http.Method, parts: Vec<str>, is_open: Vec<bool>, task: Task, address: u32 }
 
 /// All kinds of requests, by the number of parts in their address.
-pub struct Routes { priv by_length: Vec<Vec<Route>> }
+pub struct Routes {
+    priv by_length: Vec<Vec<Route>>,
+    /// Every address once, as Qdrant writes it: with names in braces for the parts that are open. The
+    /// first one stands for all addresses that don't exist.
+    priv addresses: Vec<str>,
+}
+
+/// What addresses that don't exist are called where answers are counted.
+priv const UNKNOWN: str = "unknown"
 
 /// The longest address has so many parts.
 priv const MOST_PARTS: u64 = 7
@@ -25,11 +33,13 @@ priv const MOST_PARTS: u64 = 7
 priv fn Routes.add(mut r: Routes, method: http.Method, address: str, task: Task) {
     let parts = parts_of(address)
     let place = parts.len()
-    r.by_length[place].push(Route { method, parts, task })
+    let number = r.addresses.find_index(|x: str| -> bool { x == address }) ?? r.addresses.len()
+    if number == r.addresses.len() { r.addresses.push(address.clone()) }
+    r.by_length[place].push(Route { method, is_open: [std.text.starts_with(x, "{") for x in parts], parts, task, address: number.to_u32() })
 }
 
 pub fn Routes.new() -> Routes {
-    let r = Routes { by_length: [[] for _ in 0..MOST_PARTS + 1] }
+    let r = Routes { by_length: [[] for _ in 0..MOST_PARTS + 1], addresses: [UNKNOWN] }
     r.add(.Get, "/", .Service(.Version))
     r.add_collections()
     r.add_snapshots()
@@ -42,88 +52,121 @@ pub fn Routes.new() -> Routes {
 }
 
 priv fn Route.is_at(r: Route, path: [str]) -> bool {
-    for i in 0..path.len() { if r.parts[i] != "*" && r.parts[i] != path[i] { return false } }
+    for i in 0..path.len() { if !r.is_open[i] && r.parts[i] != path[i] { return false } }
     true
 }
 
+/// What a request wants, if it wants something that exists.
+pub struct Target {
+    pub task: Option<Task>,
+    /// A number for the method and the address, see [[Routes.label]].
+    pub label: u32,
+    /// The methods that the address has, if it doesn't have this one.
+    pub allowed: str = "",
+}
+
+pub fn Target.task(f: Target) -> Task fails { Refusal } {
+    if f.task is .Some(t) { return t }
+    if f.allowed == "" { fail .NoPath }
+    fail .WrongMethod { allowed: f.allowed.clone() }
+}
+
+/// All methods. Their places are part of labels.
+priv const METHODS: [http.Method; 10] = [.Get, .Post, .Put, .Delete, .Patch, .Head, .Options, .Connect, .Trace, .Query]
+
+priv fn label_of(method: http.Method, address: u32) -> u32 {
+    let place = match method { .Get => 0u32, .Post => 1, .Put => 2, .Delete => 3, .Patch => 4, .Head => 5, .Options => 6, .Connect => 7, .Trace => 8, .Query => 9 }
+    address * METHODS.len().to_u32() + place
+}
+
+/// The address of a label.
+priv fn Routes.address(r: Routes, label: u32) -> view str from { r } { r.addresses[label.to_u64() / METHODS.len()] }
+
+/// The method and the address of a label, like `GET /collections/{collection_name}`.
+pub fn Routes.label(r: Routes, label: u32) -> (str, str) { (http.method_name(METHODS[label.to_u64() % METHODS.len()]), "${r.address(label)}") }
+
+/// Whether requests with a label are about one collection. Then it's the second part of their path.
+pub fn Routes.has_collection(r: Routes, label: u32) -> bool { std.text.starts_with(r.address(label), "/collections/{collection_name}") }
+
 /// Finds out what a request wants. The first entry with its address and its method counts.
-pub fn Routes.find(r: Routes, method: http.Method, path: [str]) -> Task fails { Refusal } {
-    if path.len() > MOST_PARTS { fail .NoPath }
-    for x in r.by_length[path.len()] { if x.method == method && x.is_at(path) { return x.task } }
-    let allowed: Vec<str> = []
+pub fn Routes.find(r: Routes, method: http.Method, path: [str]) -> Target {
+    if path.len() > MOST_PARTS { return Target { task: .None, label: label_of(method, 0) } }
+    for x in r.by_length[path.len()] { if x.method == method && x.is_at(path) { return Target { task: .Some(x.task), label: label_of(method, x.address) } } }
+    let (allowed, address): (Vec<str>, u32) = ([], 0)
     for x in r.by_length[path.len()] {
+        if !x.is_at(path) { continue }
+        if allowed.len() == 0 { address = x.address }
         let name = http.method_name(x.method)
-        if x.is_at(path) && !allowed.contains(name) { allowed.push(name) }
+        if !allowed.contains(name) { allowed.push(name) }
     }
-    if allowed.len() == 0 { fail .NoPath }
-    fail .WrongMethod { allowed: std.text.join(allowed, ", ") }
+    Target { task: .None, label: label_of(method, address), allowed: std.text.join(allowed, ", ") }
 }
 
 priv fn Routes.add_collections(mut r: Routes) {
     r.add(.Post, "/collections/aliases", .Collection(.ChangeAliases))
     r.add(.Get, "/collections", .Collection(.List))
-    r.add(.Get, "/collections/*", .Collection(.Info))
-    r.add(.Get, "/collections/*/exists", .Collection(.Exists))
-    r.add(.Put, "/collections/*", .Collection(.Create))
-    r.add(.Patch, "/collections/*", .Collection(.Update))
-    r.add(.Delete, "/collections/*", .Collection(.Drop))
+    r.add(.Get, "/collections/{collection_name}", .Collection(.Info))
+    r.add(.Get, "/collections/{collection_name}/exists", .Collection(.Exists))
+    r.add(.Put, "/collections/{collection_name}", .Collection(.Create))
+    r.add(.Patch, "/collections/{collection_name}", .Collection(.Update))
+    r.add(.Delete, "/collections/{collection_name}", .Collection(.Drop))
     r.add(.Get, "/aliases", .Collection(.AllAliases))
-    r.add(.Get, "/collections/*/aliases", .Collection(.Aliases))
-    r.add(.Get, "/collections/*/cluster", .Cluster(.OfCollection))
-    r.add(.Get, "/collections/*/optimizations", .Collection(.Optimizations))
-    r.add(.Get, "/collections/*/memory", .Collection(.Memory))
-    r.add(.Post, "/collections/*/cluster", .Cluster(.ChangeCollection))
-    r.add(.Put, "/collections/*/vectors/*", .Collection(.CreateVector))
-    r.add(.Delete, "/collections/*/vectors/*", .Collection(.DropVector))
+    r.add(.Get, "/collections/{collection_name}/aliases", .Collection(.Aliases))
+    r.add(.Get, "/collections/{collection_name}/cluster", .Cluster(.OfCollection))
+    r.add(.Get, "/collections/{collection_name}/optimizations", .Collection(.Optimizations))
+    r.add(.Get, "/collections/{collection_name}/memory", .Collection(.Memory))
+    r.add(.Post, "/collections/{collection_name}/cluster", .Cluster(.ChangeCollection))
+    r.add(.Put, "/collections/{collection_name}/vectors/{vector_name}", .Collection(.CreateVector))
+    r.add(.Delete, "/collections/{collection_name}/vectors/{vector_name}", .Collection(.DropVector))
 }
 
 priv fn Routes.add_snapshots(mut r: Routes) {
-    r.add(.Get, "/collections/*/snapshots", .Snapshot(.List))
-    r.add(.Post, "/collections/*/snapshots", .Snapshot(.Create))
-    r.add(.Post, "/collections/*/snapshots/upload", .Snapshot(.Upload))
-    r.add(.Put, "/collections/*/snapshots/recover", .Snapshot(.Recover))
-    r.add(.Get, "/collections/*/snapshots/*", .Snapshot(.Load))
+    r.add(.Get, "/collections/{collection_name}/snapshots", .Snapshot(.List))
+    r.add(.Post, "/collections/{collection_name}/snapshots", .Snapshot(.Create))
+    r.add(.Post, "/collections/{collection_name}/snapshots/upload", .Snapshot(.Upload))
+    r.add(.Put, "/collections/{collection_name}/snapshots/recover", .Snapshot(.Recover))
+    r.add(.Get, "/collections/{collection_name}/snapshots/{snapshot_name}", .Snapshot(.Load))
     r.add(.Get, "/snapshots", .Snapshot(.ListFull))
     r.add(.Post, "/snapshots", .Snapshot(.CreateFull))
-    r.add(.Get, "/snapshots/*", .Snapshot(.LoadFull))
-    r.add(.Delete, "/snapshots/*", .Snapshot(.DropFull))
-    r.add(.Delete, "/collections/*/snapshots/*", .Snapshot(.Drop))
-    r.add(.Get, "/collections/*/shards/*/snapshots", .Snapshot(.ListOfShard))
-    r.add(.Post, "/collections/*/shards/*/snapshots", .Snapshot(.CreateOfShard))
-    r.add(.Get, "/collections/*/shards/*/snapshot", .Snapshot(.StreamShard))
-    r.add(.Put, "/collections/*/shards/*/snapshots/recover", .Snapshot(.RecoverShard))
-    r.add(.Post, "/collections/*/shards/*/snapshots/upload", .Snapshot(.UploadShard))
-    r.add(.Get, "/collections/*/shards/*/snapshots/*", .Snapshot(.LoadOfShard))
-    r.add(.Delete, "/collections/*/shards/*/snapshots/*", .Snapshot(.DropOfShard))
-    r.add(.Post, "/collections/*/shards/*/snapshot/partial/create", .Snapshot(.CreatePartial))
-    r.add(.Post, "/collections/*/shards/*/snapshot/partial/recover", .Snapshot(.RecoverPartial))
-    r.add(.Post, "/collections/*/shards/*/snapshot/partial/recover_from", .Snapshot(.RecoverPartialFrom))
-    r.add(.Get, "/collections/*/shards/*/snapshot/partial/manifest", .Snapshot(.Manifest))
+    r.add(.Get, "/snapshots/{snapshot_name}", .Snapshot(.LoadFull))
+    r.add(.Delete, "/snapshots/{snapshot_name}", .Snapshot(.DropFull))
+    r.add(.Delete, "/collections/{collection_name}/snapshots/{snapshot_name}", .Snapshot(.Drop))
+    r.add(.Get, "/collections/{collection_name}/shards/{shard}/snapshots", .Snapshot(.ListOfShard))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/snapshots", .Snapshot(.CreateOfShard))
+    r.add(.Get, "/collections/{collection_name}/shards/{shard}/snapshot", .Snapshot(.StreamShard))
+    r.add(.Put, "/collections/{collection_name}/shards/{shard}/snapshots/recover", .Snapshot(.RecoverShard))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/snapshots/upload", .Snapshot(.UploadShard))
+    r.add(.Get, "/collections/{collection_name}/shards/{shard}/snapshots/{snapshot}", .Snapshot(.LoadOfShard))
+    r.add(.Delete, "/collections/{collection_name}/shards/{shard}/snapshots/{snapshot}", .Snapshot(.DropOfShard))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/snapshot/partial/create", .Snapshot(.CreatePartial))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/snapshot/partial/recover", .Snapshot(.RecoverPartial))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/snapshot/partial/recover_from", .Snapshot(.RecoverPartialFrom))
+    r.add(.Get, "/collections/{collection_name}/shards/{shard}/snapshot/partial/manifest", .Snapshot(.Manifest))
 }
 
 priv fn Routes.add_changes(mut r: Routes) {
-    r.add(.Put, "/collections/*/points", .Point(.Upsert))
-    r.add(.Post, "/collections/*/points/delete", .Point(.Delete))
-    r.add(.Put, "/collections/*/points/vectors", .Point(.UpdateVectors))
-    r.add(.Post, "/collections/*/points/vectors/delete", .Point(.DeleteVectors))
-    r.add(.Post, "/collections/*/points/payload", .Point(.SetPayload))
-    r.add(.Put, "/collections/*/points/payload", .Point(.OverwritePayload))
-    r.add(.Post, "/collections/*/points/payload/delete", .Point(.DeletePayload))
-    r.add(.Post, "/collections/*/points/payload/clear", .Point(.ClearPayload))
-    r.add(.Put, "/collections/*/index", .Collection(.CreateIndex))
-    r.add(.Delete, "/collections/*/index/*", .Collection(.DropIndex))
-    r.add(.Post, "/collections/*/points/batch", .Point(.Batch))
+    r.add(.Put, "/collections/{collection_name}/points", .Point(.Upsert))
+    r.add(.Post, "/collections/{collection_name}/points/delete", .Point(.Delete))
+    r.add(.Put, "/collections/{collection_name}/points/vectors", .Point(.UpdateVectors))
+    r.add(.Post, "/collections/{collection_name}/points/vectors/delete", .Point(.DeleteVectors))
+    r.add(.Post, "/collections/{collection_name}/points/payload", .Point(.SetPayload))
+    r.add(.Put, "/collections/{collection_name}/points/payload", .Point(.OverwritePayload))
+    r.add(.Post, "/collections/{collection_name}/points/payload/delete", .Point(.DeletePayload))
+    r.add(.Post, "/collections/{collection_name}/points/payload/clear", .Point(.ClearPayload))
+    r.add(.Put, "/collections/{collection_name}/index", .Collection(.CreateIndex))
+    r.add(.Delete, "/collections/{collection_name}/index/{field_name}", .Collection(.DropIndex))
+    r.add(.Post, "/collections/{collection_name}/points/batch", .Point(.Batch))
 }
 
 priv fn Routes.add_service(mut r: Routes) {
     r.add(.Get, "/cluster", .Cluster(.Status))
-    r.add(.Delete, "/cluster/peer/*", .Cluster(.RemovePeer))
+    r.add(.Delete, "/cluster/peer/{peer_id}", .Cluster(.RemovePeer))
     r.add(.Post, "/cluster/recover", .Cluster(.Recover))
     r.add(.Get, "/cluster/telemetry", .Cluster(.Telemetry))
     r.add(.Get, "/cluster/metadata/keys", .Cluster(.Keys))
-    r.add(.Get, "/cluster/metadata/keys/*", .Cluster(.Key))
-    r.add(.Put, "/cluster/metadata/keys/*", .Cluster(.SetKey))
-    r.add(.Delete, "/cluster/metadata/keys/*", .Cluster(.DropKey))
+    r.add(.Get, "/cluster/metadata/keys/{key}", .Cluster(.Key))
+    r.add(.Put, "/cluster/metadata/keys/{key}", .Cluster(.SetKey))
+    r.add(.Delete, "/cluster/metadata/keys/{key}", .Cluster(.DropKey))
     r.add(.Get, "/telemetry", .Service(.Telemetry))
     r.add(.Get, "/metrics", .Service(.Metrics))
     r.add(.Get, "/stacktrace", .Service(.Stacktrace))
@@ -132,30 +175,30 @@ priv fn Routes.add_service(mut r: Routes) {
     r.add(.Get, "/readyz", .Service(.Ready))
     r.add(.Get, "/logger", .Service(.Logger))
     r.add(.Post, "/logger", .Service(.SetLogger))
-    r.add(.Post, "/collections/*/truncate_unapplied_wal", .Collection(.DropUnappliedLog))
+    r.add(.Post, "/collections/{collection_name}/truncate_unapplied_wal", .Collection(.DropUnappliedLog))
 }
 
 priv fn Routes.add_searches(mut r: Routes) {
-    r.add(.Post, "/collections/*/points/search", .Search(.Search))
-    r.add(.Post, "/collections/*/points/search/batch", .Search(.SearchBatch))
-    r.add(.Post, "/collections/*/points/search/groups", .Search(.SearchGroups))
-    r.add(.Post, "/collections/*/points/search/matrix/pairs", .Search(.MatrixPairs))
-    r.add(.Post, "/collections/*/points/search/matrix/offsets", .Search(.MatrixOffsets))
-    r.add(.Post, "/collections/*/points/recommend", .Search(.Recommend))
-    r.add(.Post, "/collections/*/points/recommend/batch", .Search(.RecommendBatch))
-    r.add(.Post, "/collections/*/points/recommend/groups", .Search(.RecommendGroups))
-    r.add(.Post, "/collections/*/points/discover", .Search(.Discover))
-    r.add(.Post, "/collections/*/points/discover/batch", .Search(.DiscoverBatch))
-    r.add(.Post, "/collections/*/points/query", .Search(.Query))
-    r.add(.Post, "/collections/*/points/query/batch", .Search(.QueryBatch))
-    r.add(.Post, "/collections/*/points/query/groups", .Search(.QueryGroups))
-    r.add(.Post, "/collections/*/facet", .Search(.Facet))
+    r.add(.Post, "/collections/{collection_name}/points/search", .Search(.Search))
+    r.add(.Post, "/collections/{collection_name}/points/search/batch", .Search(.SearchBatch))
+    r.add(.Post, "/collections/{collection_name}/points/search/groups", .Search(.SearchGroups))
+    r.add(.Post, "/collections/{collection_name}/points/search/matrix/pairs", .Search(.MatrixPairs))
+    r.add(.Post, "/collections/{collection_name}/points/search/matrix/offsets", .Search(.MatrixOffsets))
+    r.add(.Post, "/collections/{collection_name}/points/recommend", .Search(.Recommend))
+    r.add(.Post, "/collections/{collection_name}/points/recommend/batch", .Search(.RecommendBatch))
+    r.add(.Post, "/collections/{collection_name}/points/recommend/groups", .Search(.RecommendGroups))
+    r.add(.Post, "/collections/{collection_name}/points/discover", .Search(.Discover))
+    r.add(.Post, "/collections/{collection_name}/points/discover/batch", .Search(.DiscoverBatch))
+    r.add(.Post, "/collections/{collection_name}/points/query", .Search(.Query))
+    r.add(.Post, "/collections/{collection_name}/points/query/batch", .Search(.QueryBatch))
+    r.add(.Post, "/collections/{collection_name}/points/query/groups", .Search(.QueryGroups))
+    r.add(.Post, "/collections/{collection_name}/facet", .Search(.Facet))
 }
 
 priv fn Routes.add_settings(mut r: Routes) {
-    r.add(.Get, "/collections/*/shards", .Cluster(.ShardKeys))
-    r.add(.Put, "/collections/*/shards", .Cluster(.CreateShardKey))
-    r.add(.Post, "/collections/*/shards/delete", .Cluster(.DropShardKey))
+    r.add(.Get, "/collections/{collection_name}/shards", .Cluster(.ShardKeys))
+    r.add(.Put, "/collections/{collection_name}/shards", .Cluster(.CreateShardKey))
+    r.add(.Post, "/collections/{collection_name}/shards/delete", .Cluster(.DropShardKey))
     r.add(.Get, "/issues", .Service(.Issues))
     r.add(.Delete, "/issues", .Service(.ClearIssues))
     r.add(.Get, "/debugger", .Service(.Debugger))
@@ -164,10 +207,10 @@ priv fn Routes.add_settings(mut r: Routes) {
     r.add(.Patch, "/cluster/consensus_state", .Cluster(.PatchConsensus))
     r.add(.Get, "/profiler/slow_requests", .Service(.SlowRequests))
     r.add(.Get, "/profiler/consensus_lag", .Cluster(.Lag))
-    r.add(.Post, "/collections/*/shards/*/points", .Shard(.Points))
-    r.add(.Post, "/collections/*/shards/*/points/scroll", .Shard(.Scroll))
-    r.add(.Post, "/collections/*/shards/*/points/count", .Shard(.Count))
-    r.add(.Post, "/collections/*/shards/*/cleanup", .Shard(.CleanUp))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/points", .Shard(.Points))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/points/scroll", .Shard(.Scroll))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/points/count", .Shard(.Count))
+    r.add(.Post, "/collections/{collection_name}/shards/{shard}/cleanup", .Shard(.CleanUp))
     r.add(.Post, "/audit/logs", .Service(.AuditLogs))
     r.add(.Get, "/quotas", .Service(.Quotas))
     r.add(.Put, "/quotas", .Service(.SetQuotas))
@@ -176,8 +219,8 @@ priv fn Routes.add_settings(mut r: Routes) {
 }
 
 priv fn Routes.add_points(mut r: Routes) {
-    r.add(.Post, "/collections/*/points/scroll", .Point(.Scroll))
-    r.add(.Post, "/collections/*/points/count", .Point(.Count))
-    r.add(.Get, "/collections/*/points/*", .Point(.Get))
-    r.add(.Post, "/collections/*/points", .Point(.GetMany))
+    r.add(.Post, "/collections/{collection_name}/points/scroll", .Point(.Scroll))
+    r.add(.Post, "/collections/{collection_name}/points/count", .Point(.Count))
+    r.add(.Get, "/collections/{collection_name}/points/{id}", .Point(.Get))
+    r.add(.Post, "/collections/{collection_name}/points", .Point(.GetMany))
 }

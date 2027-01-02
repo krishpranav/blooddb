@@ -13,7 +13,7 @@ pub fn Config.indexing_bytes(c: Config) -> Option<u64> {
 }
 
 /// The settings for the links of one vector name only, if there are any.
-priv fn Config.own_hnsw(c: Config, name: str) -> Option<blooddb.api.HnswConfigDiff> {
+fn Config.own_hnsw(c: Config, name: str) -> Option<blooddb.api.HnswConfigDiff> {
     match c.params.vectors {
         .Single(v) => if name == "" { v.hnsw_config.clone() } else { .None },
         .Multi(all) => if all.get(name) is .Some(v) { v.hnsw_config.clone() } else { .None },

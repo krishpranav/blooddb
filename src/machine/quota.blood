@@ -93,6 +93,17 @@ priv fn refusal(r: Resource, percent: u64, limit: u64, bound: u64) -> str {
     "$trouble. Help: $remedy (e.g. delete points or drop collections), or raise `$name` in the global quota config."
 }
 
+/// Whether a use is over its limit, or nothing if there's none.
+priv fn Gauges.verdict(g: Gauges, limit: Option<u8>, x: Gauge) -> Option<bool> { if g.config.enabled && limit is .Some(_) { .Some(x.is_over) } else { .None } }
+
+/// The limits, and whether what's taken is over them.
+pub fn Quotas.exceeded(q: Quotas) -> blooddb.api.QuotaTelemetry needs { Computer, std.sys.Fs, std.sys.Clock } {
+    let _ = q.trouble()
+    std.sync.Mutex.with<Gauges, blooddb.api.QuotaTelemetry>(q.now, |mut g: Gauges| -> blooddb.api.QuotaTelemetry {
+        blooddb.api.QuotaTelemetry { config: g.config, exceeded: blooddb.api.QuotaExceeded { resident_memory: g.verdict(g.config.max_resident_memory_percent, g.memory), disk_usage: g.verdict(g.config.max_disk_usage_percent, g.disk) } }
+    })
+}
+
 /// Why nothing more can be stored now, if that's so.
 pub fn Quotas.trouble(q: Quotas) -> Option<str> needs { Computer, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -114,8 +125,9 @@ test "quotas only count while they are on" {
         let q = Quotas.new("/", limits)
         defer q.close()
         q.look()
-        assert q.trouble() is .None
+        assert q.trouble() is .None && q.exceeded().exceeded == blooddb.api.QuotaExceeded { resident_memory: .None, disk_usage: .None }
         q.set(blooddb.api.QuotaConfig { enabled: true, ..limits })
+        assert q.exceeded().exceeded == blooddb.api.QuotaExceeded { resident_memory: .None, disk_usage: .Some(true) }
         assert q.trouble() is .Some(why) && std.text.ends_with(why, "or raise `max_disk_usage_percent` in the global quota config.")
         q.set(blooddb.api.QuotaConfig { enabled: true, max_disk_usage_percent: .Some(100), max_resident_memory_percent: .Some(100) })
         assert q.trouble() is .None || (q.status().usage.disk_usage_percent ?? 0) == 100

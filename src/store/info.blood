@@ -24,9 +24,16 @@ pub struct Counted {
 /// How many rows that are gone have a value that an index keeps.
 priv fn count_gone(p: blooddb.shard.Part, at: u64) -> u64 { p.table.gone_rows().count(|row: u32| -> bool { p.piece.fields[at].keeps(row) }) }
 
+/// How many points of a part have a value for an index.
+fn values_in(p: blooddb.shard.Part, f: blooddb.field.FieldSpec) -> u64 {
+    if p.piece.field_at(f.mark) is .Some(at) { return p.piece.fields[at].kept_rows - count_gone(p, at) }
+    let (n, way) = (0u64, blooddb.payload.Route.of(f.path))
+    for row in 0..p.table.count().to_u32() { if p.table.is_visible(row) && f.kind.is_in(p.table.payload(row), way.stops) { n = n + 1 } }
+    n
+}
+
 priv fn count(o: blooddb.shard.Opened) -> Counted {
     let values: Vec<u64> = [0u64 for _ in o.schema.fields]
-    let ways: Vec<blooddb.payload.Route> = [blooddb.payload.Route.of(f.path) for f in o.schema.fields]
     let indexed = 0u64
     for p in o.parts {
         let t = p.table
@@ -38,11 +45,7 @@ priv fn count(o: blooddb.shard.Opened) -> Counted {
             }
             if t.vectors(spec) is .Some(v) { for row in 0..t.count().to_u32() { if t.is_visible(row) && v.slot(row) != blooddb.segment.NOWHERE { indexed = indexed + 1 } } }
         }
-        for i in 0..values.len() {
-            let f = o.schema.fields[i]
-            if p.piece.field_at(f.mark) is .Some(at) { values[i] = values[i] + p.piece.fields[at].kept_rows - count_gone(p, at); continue }
-            for row in 0..t.count().to_u32() { if t.is_visible(row) && f.kind.is_in(t.payload(row), ways[i].stops) { values[i] = values[i] + 1 } }
-        }
+        for i in 0..values.len() { values[i] = values[i] + values_in(p, o.schema.fields[i]) }
     }
     Counted { points: o.count(), indexed, values }
 }
@@ -55,17 +58,24 @@ pub fn State.counted(s: State, places: [u64]) -> Counted {
 }
 
 /// How the work on the shards stands.
-priv struct Progress { status: blooddb.api.CollectionStatus, optimizer: blooddb.api.OptimizersStatus, segments: u64 }
+struct Progress { status: blooddb.api.CollectionStatus, optimizer: blooddb.api.OptimizersStatus, segments: u64 }
+
+/// How the work on one shard stands.
+fn State.slot_progress(s: State, at: u64) -> Progress {
+    let (o, trouble) = std.sync.Shared.with<blooddb.shard.Shard, (blooddb.shard.Outlook, Option<blooddb.shard.Trouble>)>(s.slots[at].shard, |x: blooddb.shard.Shard| -> (blooddb.shard.Outlook, Option<blooddb.shard.Trouble>) { (x.outlook(s.aims), x.trouble()) })
+    if trouble is .Some(t) { return Progress { status: .Red, optimizer: .Error(t.why.clone()), segments: o.pieces } }
+    Progress { status: if o.is_behind { .Yellow } else { .Green }, optimizer: .Ok, segments: o.pieces }
+}
 
 /// `wanted`: how many segments the settings want in each shard. That many are shown at least, since
 /// clients expect it, although there may be fewer pieces.
 priv fn State.progress(s: State, wanted: u64) -> Progress {
     let out = Progress { status: .Green, optimizer: .Ok, segments: 0 }
     for i in 0..s.slots.len() {
-        let (o, trouble) = std.sync.Shared.with<blooddb.shard.Shard, (blooddb.shard.Outlook, Option<blooddb.shard.Trouble>)>(s.slots[i].shard, |x: blooddb.shard.Shard| -> (blooddb.shard.Outlook, Option<blooddb.shard.Trouble>) { (x.outlook(s.aims), x.trouble()) })
-        out.segments = out.segments + std.num.max<u64>(wanted, o.pieces)
-        if o.is_behind && out.status == .Green { out.status = .Yellow }
-        if trouble is .Some(t) && out.status != .Red { out.status = .Red; out.optimizer = .Error(t.why.clone()) }
+        let one = s.slot_progress(i)
+        out.segments = out.segments + std.num.max<u64>(wanted, one.segments)
+        if one.status == .Yellow && out.status == .Green { out.status = .Yellow }
+        if one.status == .Red && out.status != .Red { out.status = .Red; out.optimizer = one.optimizer.clone() }
     }
     out
 }

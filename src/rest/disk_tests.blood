@@ -115,7 +115,7 @@ test "a server on the disk answers like one in memory, also after a new start" (
 }
 
 test "a folder belongs to one server at a time" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped } {
         let place = std.test.TempDir.new()?
         defer place.close_quiet()
         let s = Server.open(setup_in(place.path()))?
@@ -168,7 +168,7 @@ priv fn live(orders: [Order], from: u64, to: u64, way: Way) needs { std.sys.Cloc
     if trouble is .Some(why) { fail std.sys.IoError { kind: .Other { code: 1 }, path: why.clone() } }
 }
 
-priv fn opened(folder: str) -> Server needs { std.sys.Fs, blooddb.disk.Files, std.sys.Random } fails { std.sys.IoError } {
+priv fn opened(folder: str) -> Server needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random } fails { std.sys.IoError } {
     try { Server.open(setup_in(folder))? } catch { e => fail std.sys.IoError { kind: .Other { code: 1 }, path: e.text() } }
 }
 

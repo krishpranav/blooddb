@@ -1,0 +1,140 @@
+/// What clients ask for, how often, and how long the answers take.
+namespace blooddb.watch
+
+/// A kind of answer.
+@derive(Copy, Eq, Ord, Show)
+pub struct Kind {
+    /// A number for the method and the address, which whoever counts can turn into words.
+    pub label: u32,
+    pub status: u16,
+}
+
+priv struct Counter { kind: Kind, timing: Timing }
+
+/// The answers about one collection. The ones that are about none have an empty name.
+priv struct Name { name: str, counters: Vec<Counter> }
+
+/// What one thread has counted.
+pub struct Tally {
+    /// Sorted by name.
+    names: Vec<Name> = [],
+    /// How many kinds of answers there are for all names together.
+    kinds: u64 = 0,
+}
+
+/// Clients choose the names, and nobody forgets them. So answers about further collections are
+/// counted without a name once there are so many kinds.
+priv const MOST_KINDS: u64 = 4096
+
+/// No collection has a longer name.
+priv const LONGEST_NAME: u64 = 255
+
+/// Where `name` is, or where it would have to be.
+priv fn Tally.place(t: Tally, name: str) -> (u64, bool) {
+    let at = t.names.view_of().partition_point(|x: Name| -> bool { x.name < name })
+    (at, at < t.names.len() && t.names[at].name == name)
+}
+
+/// Where a kind of answer is counted, or nothing if there's no more room for new ones.
+priv fn Tally.counter(mut t: Tally, name: str, kind: Kind) -> Option<(u64, u64)> {
+    let (at, is_there) = t.place(name)
+    if is_there { if t.names[at].counters.find_index(|c: Counter| -> bool { c.kind == kind }) is .Some(i) { return .Some((at, i)) } }
+    if name != "" && (t.kinds >= MOST_KINDS || name.len() > LONGEST_NAME) { return .None }
+    if !is_there { t.names.insert(at, Name { name: name.clone(), counters: [] }) ?? () }
+    t.names[at].counters.push(Counter { kind, timing: Timing.new() })
+    t.kinds = t.kinds + 1
+    .Some((at, t.names[at].counters.len() - 1))
+}
+
+/// Counts an answer that took `micros` and was done at `now`. `name`: the collection that it's about.
+pub fn Tally.add(mut t: Tally, name: str, kind: Kind, micros: u64, now: u64) {
+    let (at, i) = t.counter(name, kind) ?? t.counter("", kind) ?? { return }
+    t.names[at].counters[i].timing.add(micros, now)
+}
+
+/// All answers of one kind about one collection.
+@derive(Eq, Show)
+pub struct Entry { pub name: str, pub kind: Kind, pub summary: Summary }
+
+priv fn Tally.entries(t: Tally) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for x in t.names { for c in x.counters { if c.timing.summary() is .Some(summary) { out.push(Entry { name: x.name.clone(), kind: c.kind, summary }) } } }
+    out
+}
+
+/// Puts entries with the same name and kind together. Sorted by name, then by kind.
+priv fn joined(all: Vec<Entry>) -> Vec<Entry> {
+    let sorted = all.clone()
+    sorted.sort_by(|a: Entry, b: Entry| -> std.Ordering { a.name.cmp(b.name).then(a.kind.cmp(b.kind)) })
+    let out: Vec<Entry> = []
+    for e in sorted {
+        let n = out.len()
+        if n > 0 && out[n - 1].name == e.name && out[n - 1].kind == e.kind { out[n - 1].summary = out[n - 1].summary.with(e.summary) } else { out.push(e.clone()) }
+    }
+    out
+}
+
+/// The same answers, no matter which collection they're about.
+pub fn without_names(all: Vec<Entry>) -> Vec<Entry> { joined([Entry { name: "", ..e.clone() } for e in all]) }
+
+/// What all threads have counted. Each has its own tally, so that they never wait for each other.
+pub struct Tallies { all: Vec<std.sync.Mutex<Tally>> }
+
+pub fn Tallies.new(threads: u64) -> Tallies {
+    let all: Vec<std.sync.Mutex<Tally>> = Vec.new_linear<std.sync.Mutex<Tally>>()
+    for _ in 0..std.num.max<u64>(threads, 1) { all.push_linear(std.sync.Mutex.new<Tally>(Tally { })) }
+    Tallies { all }
+}
+
+pub fn Tallies.close(move t: Tallies) {
+    let Tallies { all } = move t
+    std.Vec.drain_with(move all) { move m => let _ = std.sync.Mutex.into_inner<Tally>(move m) }
+}
+
+/// Counts an answer of the thread with the number `thread`, see [[Tally.add]].
+pub fn Tallies.add(t: Tallies, thread: u64, name: str, kind: Kind, micros: u64, now: u64) {
+    std.sync.Mutex.with<Tally, ()>(t.all[thread % t.all.len()], |mut x: Tally| -> () { x.add(name, kind, micros, now) })
+}
+
+/// Everything that was counted so far. Sorted by the names of the collections, then by kind.
+pub fn Tallies.entries(t: Tallies) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0..t.all.len() { out.append_move(std.sync.Mutex.with<Tally, Vec<Entry>>(t.all[i], |mut x: Tally| -> Vec<Entry> { x.entries() })) }
+    joined(out)
+}
+
+priv const FINE: Kind = Kind { label: 3, status: 200 }
+priv const MISSING: Kind = Kind { label: 3, status: 404 }
+
+/// Names, kinds and counts of some entries.
+priv fn told(all: Vec<Entry>) -> str { std.text.join(["${e.name}/${e.kind.label}/${e.kind.status}: ${e.summary.count}" for e in all], ", ") }
+
+test "answers are counted by collection, address and status" {
+    let t = Tallies.new(2)
+    defer t.close()
+    t.add(0, "b", FINE, 10, 1)
+    t.add(1, "b", FINE, 30, 2)
+    t.add(0, "a", MISSING, 5, 3)
+    t.add(1, "", Kind { label: 0, status: 404 }, 1, 4)
+    t.add(0, "b", Kind { label: 1, status: 200 }, 1, 5)
+    let all = t.entries()
+    assert told(all) == "/0/404: 1, a/3/404: 1, b/1/200: 1, b/3/200: 2"
+    assert all[3].summary.total == 40
+    assert all[3].summary.last == 2
+    assert told(without_names(all)) == "/0/404: 1, /1/200: 1, /3/200: 2, /3/404: 1"
+}
+
+test "clients can't fill the memory with names" {
+    let t = Tally { }
+    for i in 0u64..MOST_KINDS + 100 { t.add("c$i", FINE, 1, i) }
+    assert t.kinds <= MOST_KINDS + 1
+    // What has no name of its own is still counted, and known names stay known.
+    t.add("c7", FINE, 1, 0)
+    t.add("x".repeat(LONGEST_NAME + 1), MISSING, 1, 0)
+    let all = without_names(t.entries())
+    assert told(all) == "/3/200: ${MOST_KINDS + 101}, /3/404: 1"
+    assert t.entries().find(|e: Entry| -> bool { e.name == "c7" }) is .Some(e) && e.summary.count == 2
+    let other = Tally { }
+    for length in [LONGEST_NAME, LONGEST_NAME + 1] { other.add("x".repeat(length), FINE, 1, 0) }
+    assert [e.name.len() for e in other.entries()] == [0u64, LONGEST_NAME].to_vec()
+}

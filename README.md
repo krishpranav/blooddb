@@ -309,7 +309,7 @@ Every single result is in `bench/results`.
 | **Vectors** | Dense, sparse, several per point (MaxSim) and named ones, as 32-bit and 16-bit floats or bytes; cosine, dot product, Euclid, Manhattan. All have an index | Vectors that stay on the disk, to save memory |
 | **Queries** | Nearest, recommend, discover, context, hybrid (RRF, DBSF), BM25, formulas, order by, random, MMR, relevance feedback, groups, facets, distance matrices, nested prefetch | Models that turn texts and pictures into vectors |
 | **Filters** | Every condition that Qdrant has, also on nested objects. All eight types of payload index, used by vector searches, counts, orders, facets and BM25 | Accents and word endings in full-text search (`ascii_folding`, `stemmer`) |
-| **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas | Snapshots, metrics, clusters of several servers |
+| **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas, telemetry and metrics for Prometheus | Snapshots, clusters of several servers |
 | **Languages** | Qdrant's Python client, over REST | Own client libraries |
 
 ## How it works
@@ -347,12 +347,12 @@ More about it is in [docs/DESIGN.md](docs/DESIGN.md).
 
 | Test | What it shows |
 |---|---|
-| **Against a real Qdrant** | 5,709 requests, from ordinary ones to nonsense, were sent to Qdrant 1.21.0, and its answers recorded. 5,673 of BloodDB's answers are the same, 13 differ on purpose, and 23 are about parts that are still missing. |
-| **Qdrant's own tests** | Its API tests run against BloodDB unchanged, by `tests/conformance.py`. 1,241 of the 1,319 tests that pass on Qdrant itself pass. Nearly all others need snapshots, metrics or telemetry, which are still missing. |
+| **Against a real Qdrant** | 5,709 requests, from ordinary ones to nonsense, were sent to Qdrant 1.21.0, and its answers recorded. 5,675 of BloodDB's answers are the same, 13 differ on purpose, and 21 are about parts that are still missing. |
+| **Qdrant's own tests** | Its API tests run against BloodDB unchanged, by `tests/conformance.py`. 1,258 of the 1,319 tests that pass on Qdrant itself pass. Nearly all others need snapshots, which are still missing. |
 | **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
 | **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
 | **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
-| **Unit tests** | 344 of them run with `blood test`, many with random data. |
+| **Unit tests** | 377 of them run with `blood test`, many with random data. |
 
 ## Phases
 
@@ -384,6 +384,7 @@ Each phase builds on the one before it, and each has a pull request. What comes 
 | [21](https://github.com/krishpranav/blooddb/pull/21) | **Sparse vectors:** an index that finds exactly the best ones, and compares few |
 | [22](https://github.com/krishpranav/blooddb/pull/22) | **Searches by examples:** recommendations, discoveries, contexts and feedback along the links |
 | [23](https://github.com/krishpranav/blooddb/pull/23) | **Several vectors per point:** an index for MaxSim, also with filters and examples |
+| [24](https://github.com/krishpranav/blooddb/pull/24) | **Telemetry and metrics** with Qdrant's names, for dashboards and alerts |
 
 ## Where it differs from Qdrant
 

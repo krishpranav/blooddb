@@ -1,0 +1,110 @@
+/// What was done in the background for a shard lately, and what is being done.
+namespace blooddb.shard
+
+/// How far a piece of work is.
+@derive(Eq, Show)
+pub enum Stage {
+    Running,
+    Done,
+    /// Something else was more important.
+    Stopped,
+    /// With the reason.
+    Failed(str),
+}
+
+/// One of the pieces that some work is about.
+@derive(Copy, Eq, Show)
+pub struct Source { pub number: u64, pub points: u64 }
+
+/// A piece of work.
+@derive(Eq, Show)
+pub struct Job {
+    /// Tells it from others of the same shard.
+    pub id: u64,
+    pub why: Why,
+    pub sources: Vec<Source>,
+    /// The number of the piece that it makes.
+    pub number: u64,
+    /// When it started and when it ended, as [[std.perf.now_ns]] has it.
+    pub start: u64,
+    pub end: u64 = 0,
+    pub stage: Stage = .Running,
+}
+
+/// So many of the last ones are remembered, besides those that are running or failed.
+priv const KEPT: u64 = 16
+
+/// A shard that fails again and again forgets the oldest failures.
+priv const KEPT_FAILURES: u64 = 64
+
+/// All work on a shard since it was opened.
+pub struct Jobs {
+    /// The oldest one comes first.
+    pub log: Vec<Job> = [],
+    /// How often some work was done, and how long it took.
+    pub timing: blooddb.watch.Timing = blooddb.watch.Timing.new(),
+    /// How many points the finished work was about.
+    pub points: u64 = 0,
+    /// When the shard was opened.
+    pub start: u64 = 0,
+    priv next: u64 = 0,
+}
+
+priv fn Jobs.forget(mut j: Jobs) {
+    let i = 0u64
+    while j.log.len() > KEPT && i < j.log.len() - KEPT {
+        let is_over = match j.log[i].stage { .Done | .Stopped => true, .Failed(_) => j.log.len() > KEPT_FAILURES, .Running => false }
+        if is_over { let _ = j.log.try_remove(i) } else { i = i + 1 }
+    }
+}
+
+/// Notes that some work starts. Returns its id.
+fn Jobs.begin(mut j: Jobs, why: Why, sources: Vec<Source>, number: u64, now: u64) -> u64 {
+    j.next = j.next + 1
+    j.log.push(Job { id: j.next, why, sources: sources.clone(), number, start: now })
+    j.forget()
+    j.next
+}
+
+/// Notes how some work ended.
+fn Jobs.end(mut j: Jobs, id: u64, stage: Stage, now: u64) {
+    let i = j.log.find_index(|x: Job| -> bool { x.id == id }) ?? { return }
+    j.log[i].end = now
+    j.log[i].stage = stage.clone()
+    if stage != .Done { return }
+    j.timing.add((now - j.log[i].start) / 1000, now)
+    for x in j.log[i].sources { j.points = j.points + x.points }
+}
+
+/// What the shard's helpers are doing and did.
+pub fn Shard.jobs(s: Shard) -> Jobs { std.sync.Mutex.with<Jobs, Jobs>(s.jobs, |mut j: Jobs| -> Jobs { j.clone() }) }
+
+priv fn ids(j: Jobs) -> Vec<u64> { [x.id for x in j.log] }
+
+test "finished work is counted and the oldest is forgotten" {
+    let j = Jobs { }
+    let first = j.begin(.Links, [Source { number: 1, points: 10 }], 1, 1000)
+    assert j.log[0].stage == .Running
+    for i in 0u64..20 { let id = j.begin(.Many, [Source { number: i, points: 1 }, Source { number: i + 1, points: 2 }], 50 + i, 2000); j.end(id, .Done, 7000) }
+    // What is still running stays, however old it is.
+    assert ids(j) == [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    j.end(first, .Done, 4_001_000)
+    assert j.points == 10 + 20 * 3
+    let s = j.timing.summary() ?? { assert false; return }
+    assert s.count == 21
+    assert s.most == 4000
+    assert s.least == 5
+}
+
+test "work that fails or stops isn't counted as done" {
+    let j = Jobs { }
+    let (a, b) = (j.begin(.Gone, [Source { number: 1, points: 10 }], 2, 0), j.begin(.Fields, [], 3, 0))
+    j.end(a, .Failed("no space"), 5)
+    j.end(b, .Stopped, 6)
+    j.end(99, .Done, 7)
+    assert j.timing.summary() is .None
+    assert j.points == 0
+    assert [x.stage.clone() for x in j.log] == [.Failed("no space"), .Stopped]
+    for _ in 0u64..200 { j.end(j.begin(.Links, [], 4, 0), .Failed("again"), 1) }
+    assert j.log.len() == KEPT_FAILURES
+}

@@ -65,6 +65,8 @@ priv struct Work {
     view: std.sync.Shared<View>,
     op: u64,
     pieces: Vec<u64>,
+    /// The same pieces, with how many points each has.
+    sources: Vec<Source>,
     /// The number of the new piece. If it keeps the rows of an old one, it's the same.
     number: u64,
     keeps_rows: bool,
@@ -115,7 +117,9 @@ priv fn Writer.plan_work(mut w: Writer, move view: std.sync.Shared<View>, pieces
     let keeps_rows = pieces.len() == 1 && (c.why == .Links || c.why == .Fields)
     let number = if keeps_rows { pieces[0] } else { w.new_number() }
     let (wishes, indexes, old_files): (Vec<Wish>, Vec<IndexWish>, Vec<u64>) = ([], [], [])
+    let sources: Vec<Source> = []
     open(view, |o: Opened| -> () {
+        for p in o.parts { if has_number(pieces, p.piece.number) { sources.push(Source { number: p.piece.number, points: p.table.count().saturating_sub(p.piece.segment.gone_count()) }) } }
         let old: Option<view Piece> = .None
         for p in o.parts { if has_number(pieces, p.piece.number) { old_files.append_cloned(p.piece.files()); if keeps_rows { old = .Some(p.piece) } } }
         indexes = w.wish_indexes(o.schema, old)
@@ -130,7 +134,7 @@ priv fn Writer.plan_work(mut w: Writer, move view: std.sync.Shared<View>, pieces
     let kept: Vec<u64> = [x.file for x in wishes if x.is_there]
     for x in indexes { if x.is_there { kept.push(x.file) } }
     if keeps_rows { kept.push(number) }
-    Work { view, op: w.op, pieces: pieces.to_vec(), number, keeps_rows, wishes, indexes, old_files: [f for f in old_files if !has_number(kept, f)], why: c.why }
+    Work { view, op: w.op, pieces: pieces.to_vec(), sources, number, keeps_rows, wishes, indexes, old_files: [f for f in old_files if !has_number(kept, f)], why: c.why }
 }
 
 /// All links of a piece, as they are.
@@ -207,6 +211,14 @@ fn Shard.improve_while(s: Shard, a: Aims, pace: Pace, most: u64, meanwhile: () -
 
 /// Makes one piece of some others. Tells whether it came to the end.
 priv fn Shard.carry_through(s: Shard, move w: Work, meanwhile: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
+    let id = std.sync.Mutex.with<Jobs, u64>(s.jobs, |mut j: Jobs| -> u64 { j.begin(w.why, w.sources, w.number, std.perf.now_ns()) })
+    let done = try s.do_work(move w, meanwhile)
+    let stage: Stage = match done { .Ok(true) => .Done, .Ok(false) => .Stopped, .Err(t) => .Failed(t.why.clone()) }
+    std.sync.Mutex.with<Jobs, ()>(s.jobs, |mut j: Jobs| -> () { j.end(id, stage, std.perf.now_ns()) })
+    done?
+}
+
+priv fn Shard.do_work(s: Shard, move w: Work, meanwhile: () -> ()) -> bool needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { Trouble } {
     let h = s.home ?? { let Work { view, .. } = move w; let_go(move view); return false }
     meanwhile()
     let indexes: Vec<blooddb.index.VectorIndex> = Vec.new_linear<blooddb.index.VectorIndex>()

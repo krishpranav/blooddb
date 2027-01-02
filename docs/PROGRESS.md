@@ -18,7 +18,8 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | Several vectors per point | works: an index of all their vectors around centres, in files, also with filters and by examples |
 | Full text: word, space, prefix and code splitters, stop words, BM25 | works. Missing: folding accents, stemming, the multilingual splitter |
 | Strict mode, rate limits, quotas | works |
-| Service, cluster and shard addresses | works for a single server. Missing: `/telemetry`, `/metrics`, `/collections/NAME/memory` |
+| Service, cluster and shard addresses | works for a single server. Missing: `/collections/NAME/memory` |
+| Telemetry and metrics | works, with Qdrant's names and levels of detail |
 | Snapshots | only the lists |
 | Quantization settings | accepted and shown. Searches use sketches instead, and scores are always exact |
 | gRPC, API keys, JWT, TLS, CORS, compressed answers, inference | not started |
@@ -42,13 +43,13 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | `uv run --project bench bench/fields.py` | Measures requests about payload fields on both in turns, and compares the answers |
 | `uv run --project bench bench/kinds.py PORT` | How much searches find on 26 kinds of made-up data, on a running server. With `--examples`, searches by examples |
 
-On 2027-01-02, with the code of phase 23:
+On 2027-01-02, with the code of phase 24:
 
-- 344 unit tests pass.
-- Recorded answers: 5,673 of 5,709 are the same, 13 differ on purpose. The other 23 are about `/telemetry`, `/metrics`,
-  `/memory` and snapshots.
-- Qdrant's own API tests: 1,241 of the 1,319 that pass on Qdrant itself. The others need snapshots, metrics, telemetry,
-  inference, `prevent_unoptimized` or real entries in `/optimizations`. One insists on Qdrant's name.
+- 377 unit tests pass.
+- Recorded answers: 5,675 of 5,709 are the same, 13 differ on purpose. The other 21 are about
+  `/collections/NAME/memory` and snapshots.
+- Qdrant's own API tests: 1,258 of the 1,319 that pass on Qdrant itself. The others need snapshots, inference,
+  `prevent_unoptimized` or real entries in `/optimizations`. One insists on Qdrant's name.
 - Killing the server twelve times in the middle of uploads loses nothing. It's ready again after about 0.2 s.
 - 200,173 random texts give the same values and the same errors as `serde_json`.
 
@@ -226,6 +227,6 @@ Without the server, one thread (`blooddb.tools.main`, `hnsw_ef` 128): 99.8% in 0
 2. Less memory with several vectors per point. Today it's 29% more than Qdrant's default setup takes.
 3. With a million sparse vectors, 80% of the time goes into adding up the bounds of all blocks. Bounds for larger groups of
    blocks, with similar vectors next to each other, could spare most of that.
-4. `/metrics`, `/telemetry`, `/memory`, snapshots, and then all of Qdrant's own tests.
+4. `/collections/NAME/memory`, snapshots, and then all of Qdrant's own tests.
 5. gRPC, API keys, TLS and inference.
 6. Clustering, client libraries, the dashboard, Linux, and the comparison with other databases.

@@ -1,0 +1,119 @@
+/// What the operating system knows about the server.
+namespace blooddb.machine
+
+/// How much memory the server has asked the system for, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Heap {
+    /// What's in use.
+    pub used: u64,
+    /// What's set aside, with what's free again.
+    pub reserved: u64,
+}
+
+/// Room for what `malloc_zone_statistics` tells: how many blocks, the bytes in them, the most there ever were,
+/// and the bytes set aside.
+priv const HEAP_ROOM: u64 = 32
+
+/// The number after a name in one of Linux's lists, like `VmData:  1234 kB`.
+priv fn number_after(text: str, name: str) -> Option<u64> {
+    for line in std.text.lines(text) {
+        if !std.text.starts_with(line, name) { continue }
+        let words = std.text.split_whitespace(line[name.len()..line.len()])
+        if words.len() > 0 { let n: Option<u64> = try std.num.parse_u64(words[0]); return n }
+    }
+    .None
+}
+
+priv const KILO: u64 = 1024
+
+priv fn heap_in(status: str) -> Heap { Heap { used: (number_after(status, "RssAnon:") ?? 0) * KILO, reserved: (number_after(status, "VmData:") ?? 0) * KILO } }
+
+pub fn heap() -> Heap needs { Computer, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        let room = [0u8 for _ in 0..HEAP_ROOM]
+        // Zone 0 means all of them.
+        Computer.heap_statistics(0, mut room)
+        return Heap { used: std.bytes.load_u64_le(room, 8), reserved: std.bytes.load_u64_le(room, 24) }
+    }
+    heap_in(text_in("/proc/self/status"))
+}
+
+/// What Linux tells about the process. Other systems don't have it in files.
+@derive(Copy, Eq, Show)
+pub struct Process {
+    pub threads: u64,
+    pub maps: u64,
+    /// How many maps a process may have.
+    pub most_maps: u64,
+    pub files: u64,
+    /// How many files it may have open. 0 if there's no limit.
+    pub most_files: u64,
+    /// Pages that had to be looked for, in memory and on the disk.
+    pub light_faults: u64,
+    pub heavy_faults: u64,
+}
+
+/// The lower one of the two limits in a line of `/proc/self/limits`.
+priv fn limit_in(text: str, name: str) -> u64 {
+    for line in std.text.lines(text) {
+        if !std.text.starts_with(line, name) { continue }
+        let low = u64.MAX
+        for word in std.text.split_whitespace(line[name.len()..line.len()]) { let n: Option<u64> = try std.num.parse_u64(word); low = std.num.min<u64>(low, n ?? u64.MAX) }
+        return if low == u64.MAX { 0 } else { low }
+    }
+    0
+}
+
+/// The numbers that follow the name of the program in `/proc/self/stat`.
+priv fn numbers_in(stat: str) -> Vec<u64> {
+    let rest = std.text.split(stat, ") ")
+    let words = std.text.split_whitespace(rest[rest.len() - 1])
+    [(std.num.parse_u64(w) ?? 0) for w in words]
+}
+
+/// Where the faults are among them: the process's own ones, and those of programs that it started.
+priv const LIGHT: [u64; 2] = [7, 8]
+priv const HEAVY: [u64; 2] = [9, 10]
+
+priv fn sum_at(all: [u64], places: [u64]) -> u64 { let sum = 0u64; for i in places { if i < all.len() { sum = sum + all[i] } }; sum }
+
+/// Nothing on other systems than Linux.
+pub fn process_now() -> Option<Process> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    let numbers = numbers_in(text_in("/proc/self/stat"))
+    let files: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/proc/self/fd")
+    .Some(Process {
+        threads: number_after(text_in("/proc/self/status"), "Threads:") ?? 0,
+        maps: std.text.lines(text_in("/proc/self/maps")).len(),
+        most_maps: std.num.parse_u64(std.text.trim(text_in("/proc/sys/vm/max_map_count"))) ?? 0,
+        files: if files is .Some(x) { x.len() } else { 0 },
+        most_files: limit_in(text_in("/proc/self/limits"), "Max open files"),
+        light_faults: sum_at(numbers, LIGHT),
+        heavy_faults: sum_at(numbers, HEAVY),
+    })
+}
+
+test "Linux tells about the process in lists" {
+    let status = "Name:\tblooddb\nVmData:\t    2048 kB\nRssAnon:\t     100 kB\nThreads:\t12\n"
+    assert heap_in(status) == Heap { used: 102_400, reserved: 2_097_152 }
+    assert number_after(status, "Threads:") == .Some(12)
+    assert number_after(status, "VmSwap:") is .None
+    let limits = "Limit                     Soft Limit           Hard Limit           Units     \nMax open files            1024                 524288               files     \nMax locked memory         unlimited            unlimited            bytes     \n"
+    assert limit_in(limits, "Max open files") == 1024
+    assert limit_in(limits, "Max locked memory") == 0
+    assert limit_in(limits, "Max processes") == 0
+    // The name can have anything in it, and then follow: state, parent, group, session, terminal, its group, flags, and the faults.
+    let numbers = numbers_in("77 (blood) db) S 1 77 77 0 -1 4194560 1500 20 3 1 10 5 0 0\n")
+    assert sum_at(numbers, LIGHT) == 1520
+    assert sum_at(numbers, HEAVY) == 4
+}
+
+test "the server knows how much memory it has asked for" {
+    provide { Computer, std.sys.SystemFs } {
+        let before = heap()
+        assert before.used > 0
+        assert before.reserved >= before.used || std.os.target() is .Linux
+        let big = [1u8 for _ in 0..50_000_000u64]
+        assert heap().used >= before.used + big.len() / 2
+    }
+}

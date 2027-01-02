@@ -1,0 +1,107 @@
+/// Numbers about the server in the form that Prometheus reads.
+namespace blooddb.watch
+
+/// One number, and what it's about.
+@derive(Eq, Show)
+pub struct Sample { pub labels: Vec<(str, str)>, pub value: f64 }
+
+/// How often something took how long, and what it's about.
+@derive(Eq, Show)
+pub struct Spread {
+    pub labels: Vec<(str, str)>,
+    pub count: u64,
+    /// All times together, in microseconds.
+    pub total: u64,
+    /// See [[Summary.within]].
+    pub within: Vec<u64>,
+}
+
+/// A number that can go up and down, or one that only grows.
+@derive(Copy, Eq, Show)
+pub enum Growth { Gauge, Counter }
+
+pub struct Metrics { priv out: std.bytes.Bytes, priv prefix: str }
+
+/// `prefix`: what all names start with.
+pub fn Metrics.new(prefix: str) -> Metrics { Metrics { out: std.bytes.Bytes.new(), prefix: prefix.clone() } }
+
+pub fn Metrics.text(m: Metrics) -> view std.bytes.Bytes from { m } { m.out }
+
+priv const MICROS: f64 = 1_000_000.0
+
+/// Seconds of so many microseconds.
+pub fn in_seconds(micros: f64) -> f64 { micros / MICROS }
+
+priv fn Metrics.start(mut m: Metrics, name: str, help: str, kind: str) {
+    m.out.push_str("# HELP ${m.prefix}$name $help\n# TYPE ${m.prefix}$name $kind\n")
+}
+
+/// The value of a label. Whoever reads it takes some characters for its end.
+priv fn escaped(text: str) -> str { text.replace("\\", "\\\\").replace("\n", "\\n").replace("\"", "\\\"") }
+
+priv fn Metrics.line(mut m: Metrics, name: str, ending: str, labels: [(str, str)], limit: Option<str>, value: str) {
+    let words: Vec<str> = ["$key=\"${escaped(text)}\"" for (key, text) in labels]
+    if limit is .Some(le) { words.push("le=\"$le\"") }
+    let about = if words.len() > 0 { "{${std.text.join(words, ",")}}" } else { "" }
+    m.out.push_str("${m.prefix}$name$ending$about $value\n")
+}
+
+/// Adds all numbers of one kind. Without any, the kind isn't mentioned.
+pub fn Metrics.add(mut m: Metrics, name: str, help: str, growth: Growth, samples: [Sample]) {
+    if samples.len() == 0 { return }
+    m.start(name, help, match growth { .Gauge => "gauge", .Counter => "counter" })
+    for s in samples { m.line(name, "", s.labels, .None, blooddb.api.plain_number(s.value)) }
+}
+
+/// Adds a number that's about everything.
+pub fn Metrics.add_one(mut m: Metrics, name: str, help: str, value: f64) { m.add(name, help, .Gauge, [Sample { labels: [], value }]) }
+
+/// Adds how times are spread, in seconds.
+pub fn Metrics.add_spread(mut m: Metrics, name: str, help: str, all: [Spread]) {
+    if all.len() == 0 { return }
+    m.start(name, help, "histogram")
+    for s in all {
+        for i in 0..s.within.len() { m.line(name, "_bucket", s.labels, .Some(blooddb.api.plain_number(in_seconds(LIMITS[i].to_f64()))), "${s.within[i]}") }
+        m.line(name, "_bucket", s.labels, .Some("+Inf"), "${s.count}")
+        m.line(name, "_sum", s.labels, .None, blooddb.api.plain_number(in_seconds(s.total.to_f64())))
+        m.line(name, "_count", s.labels, .None, "${s.count}")
+    }
+}
+
+priv fn written(m: Metrics) -> str { std.text.from_utf8_lossy(m.text().view_of()) }
+
+test "numbers have a description, a type and labels" {
+    let m = Metrics.new("db_")
+    m.add_one("collections_total", "number of collections", 2.0)
+    m.add("points", "points by name", .Counter, [Sample { labels: [("id", "a\"b\\c\nd"), ("x", "é")], value: 0.5 }, Sample { labels: [], value: 1.0e21 }])
+    m.add("nothing", "never there", .Gauge, [])
+    assert written(m) == """
+# HELP db_collections_total number of collections
+# TYPE db_collections_total gauge
+db_collections_total 2
+# HELP db_points points by name
+# TYPE db_points counter
+db_points{id="a\\"b\\\\c\\nd",x="é"} 0.5
+db_points 1000000000000000000000
+
+"""
+}
+
+test "times are counted up to each limit" {
+    let t = Timing.new()
+    for micros in [500u64, 1000, 1001, 40_000, 90_000_000] { t.add(micros, 1) }
+    let s = t.summary() ?? { assert false; return }
+    let m = Metrics.new("")
+    m.add_spread("took", "how long", [Spread { labels: [("status", "200")], count: s.count, total: s.total, within: s.within.clone() }])
+    m.add_spread("nothing", "never there", [])
+    let lines = std.text.lines(written(m))
+    assert lines.len() == 2 + 11 + 3
+    assert lines[1] == "# TYPE took histogram"
+    assert lines[2] == "took_bucket{status=\"200\",le=\"0.001\"} 2"
+    assert lines[3] == "took_bucket{status=\"200\",le=\"0.005\"} 3"
+    assert lines[6] == "took_bucket{status=\"200\",le=\"0.05\"} 4"
+    assert lines[12] == "took_bucket{status=\"200\",le=\"50\"} 4"
+    assert lines[13] == "took_bucket{status=\"200\",le=\"+Inf\"} 5"
+    assert lines[14] == "took_sum{status=\"200\"} 90.042501"
+    assert lines[15] == "took_count{status=\"200\"} 5"
+}

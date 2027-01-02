@@ -1,0 +1,427 @@
+/// What a server tells about itself, for those who look after it.
+namespace blooddb.api
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct Telemetry {
+    /// Another one after every start.
+    pub id: std.Uuid,
+    pub app: AppTelemetry,
+    pub collections: CollectionsTelemetry,
+    pub cluster: ClusterTelemetry,
+    pub requests: RequestsTelemetry,
+    @blooddb.json.Read(omit: true)
+    pub memory: Option<MemoryTelemetry>,
+    @blooddb.json.Read(omit: true)
+    pub hardware: Option<HardwareTelemetry>,
+    @blooddb.json.Read(omit: true)
+    pub search_pool: Option<SearchPoolTelemetry>,
+    pub quota: QuotaTelemetry,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct AppTelemetry {
+    pub name: str,
+    pub version: str,
+    @blooddb.json.Read(omit: true)
+    pub features: Option<AppFeatures>,
+    @blooddb.json.Read(omit: true)
+    pub runtime_features: Option<RuntimeFeatures>,
+    @blooddb.json.Read(omit: true)
+    pub low_memory_mode: Option<str>,
+    @blooddb.json.Read(omit: true)
+    pub hnsw_global_config: Option<HnswGlobalConfig>,
+    @blooddb.json.Read(omit: true)
+    pub system: Option<SystemTelemetry>,
+    pub startup: Moment,
+}
+
+/// What the program was built with. None of these parts of Qdrant are in BloodDB.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct AppFeatures {
+    pub debug: bool = false,
+    pub service_debug_feature: bool = false,
+    pub recovery_mode: bool = false,
+    pub gpu: bool = false,
+    pub rocksdb: bool = false,
+    pub staging: bool = false,
+}
+
+/// Parts of Qdrant that can be switched on. BloodDB works in its own way and has no such switches, so
+/// all of them are off.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct RuntimeFeatures {
+    pub all: bool = false,
+    pub incremental_hnsw_building: bool = false,
+    pub appendable_quantization: bool = false,
+    pub single_file_mmap_vector_storage: bool = false,
+    pub async_payload_storage: bool = false,
+    pub async_hnsw_graph: bool = false,
+    pub write_segment_manifest: bool = false,
+    pub append_only_mutations: bool = false,
+    pub compact_bitmask: bool = false,
+    pub append_only_storages: bool = false,
+    pub compact_logstore_tracker: bool = false,
+    pub transfer_raw_points: bool = false,
+    pub transfer_raw_payloads: bool = false,
+    pub combined_vector_storage: bool = false,
+    pub versioned_deletes: bool = false,
+    pub pipnn_graph_building: bool = false,
+    pub serverless_compatible: bool = false,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct HnswGlobalConfig { pub healing_threshold: f64 = 0.3 }
+
+/// The computer that the server runs on.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SystemTelemetry {
+    pub distribution: Option<str>,
+    pub distribution_version: Option<str>,
+    pub is_docker: bool,
+    pub container_runtime: str,
+    pub cores: Option<u64>,
+    /// In kilobytes.
+    pub ram_size: Option<u64>,
+    pub disk_size: Option<u64>,
+    pub cpu_flags: str,
+    pub cpu_endian: str = "little",
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionsTelemetry {
+    pub number_of_collections: u64,
+    @blooddb.json.Read(omit: true)
+    pub max_collections: Option<u64>,
+    @blooddb.json.Read(omit: true)
+    pub collections: Option<Vec<CollectionTelemetryEnum>>,
+    @blooddb.json.Read(omit: true)
+    pub snapshots: Option<Vec<CollectionSnapshotTelemetry>>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum CollectionTelemetryEnum { Full(CollectionTelemetry), Aggregated(CollectionAggregatedTelemetry) }
+
+/// The short form.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionAggregatedTelemetry { pub vectors: u64, pub optimizers_status: OptimizersStatus, pub params: CollectionParams }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionTelemetry {
+    pub id: str,
+    /// How long it took to open or to make the collection.
+    pub init_time_ms: u64,
+    pub config: CollectionConfigTelemetry,
+    @blooddb.json.Read(omit: true)
+    pub shards: Option<Vec<ReplicaSetTelemetry>>,
+    @blooddb.json.Read(omit: true)
+    pub transfers: Option<Vec<Json>>,
+    @blooddb.json.Read(omit: true)
+    pub resharding: Option<Vec<Json>>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionConfigTelemetry {
+    pub params: CollectionParams,
+    pub hnsw_config: HnswConfig,
+    pub optimizer_config: OptimizersConfig,
+    pub wal_config: WalConfig,
+    pub quantization_config: Option<QuantizationConfig>,
+    @blooddb.json.Read(omit: true)
+    pub strict_mode_config: Option<StrictModeConfig>,
+    pub uuid: Option<std.Uuid>,
+    @blooddb.json.Read(omit: true)
+    pub metadata: Option<Payload>,
+    pub rescoring_strategy: RescoringStrategy,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionSnapshotTelemetry { pub id: str, pub running_snapshots: u64 = 0, pub running_snapshot_recovery: u64 = 0, pub total_snapshot_creations: u64 = 0 }
+
+/// A shard with all its copies.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ReplicaSetTelemetry {
+    pub id: u32,
+    pub key: Option<ShardKey>,
+    pub local: Option<LocalShardTelemetry>,
+    pub remote: Vec<Json> = [],
+    /// The state of each copy, by the number of the server that has it.
+    pub replicate_states: blooddb.json.Named<ReplicaState>,
+    pub partial_snapshot: PartialSnapshotTelemetry = PartialSnapshotTelemetry { },
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct PartialSnapshotTelemetry { pub ongoing_create_snapshot_requests: u64 = 0, pub is_recovering: bool = false, pub recovery_timestamp: u64 = 0 }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct LocalShardTelemetry {
+    pub variant_name: str = "local shard",
+    pub status: CollectionStatus,
+    pub total_optimized_points: u64,
+    pub vectors_size_bytes: u64,
+    pub payloads_size_bytes: u64,
+    pub num_points: u64,
+    pub num_vectors: u64,
+    pub num_vectors_by_name: blooddb.json.Named<u64>,
+    @blooddb.json.Read(omit: true)
+    pub segments: Option<Vec<SegmentTelemetry>>,
+    pub optimizations: OptimizerTelemetry,
+    pub async_scorer: bool = false,
+    @blooddb.json.Read(omit: true)
+    pub indexed_only_excluded_vectors: Option<blooddb.json.Named<u64>>,
+    pub update_queue: ShardUpdateQueueInfo,
+    pub history: ShardHistory,
+}
+
+/// `op_num`: how many changes the shard has carried out.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ShardUpdateQueueInfo {
+    pub length: u64 = 0,
+    pub op_num: u64,
+    @blooddb.json.Read(omit: true)
+    pub deferred_points: Option<u64>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ShardHistory { pub version: u64, pub generations: Vec<ShardGeneration> }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ShardGeneration { pub id: std.Uuid, pub start: u64 = 0 }
+
+/// The work in the background.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct OptimizerTelemetry {
+    pub status: OptimizersStatus,
+    pub optimizations: DurationStatistics,
+    @blooddb.json.Read(omit: true)
+    pub log: Option<Vec<TrackerTelemetry>>,
+}
+
+/// One piece of that work.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct TrackerTelemetry {
+    /// Name of the optimizer
+    pub name: str,
+    /// UUID of the upcoming segment being created by the optimizer
+    pub uuid: std.Uuid,
+    /// Internal segment IDs being optimized. These are local and in-memory, meaning that they can refer to different segments after a service restart.
+    pub segment_ids: Vec<u64>,
+    /// Segment UUIDs being optimized.
+    pub segment_uuids: Vec<std.Uuid>,
+    /// Latest status of the optimizer
+    pub status: TrackerStatus,
+    /// Start time of the optimizer
+    pub start_at: Moment,
+    /// End time of the optimizer
+    pub end_at: Option<Moment>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "lowercase")
+pub enum TrackerStatus { Optimizing, Done, Cancelled(str), Error(str) }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SegmentTelemetry {
+    pub info: SegmentInfo,
+    pub config: SegmentConfig,
+    pub vector_index_searches: Vec<IndexSearchesTelemetry>,
+    pub payload_field_indices: Vec<PayloadIndexTelemetry>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum SegmentType { Plain, Indexed, Special }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SegmentInfo {
+    pub uuid: std.Uuid,
+    pub segment_type: SegmentType,
+    pub num_vectors: u64,
+    pub num_points: u64,
+    pub num_deferred_points: u64 = 0,
+    pub num_deleted_deferred_points: u64 = 0,
+    pub num_indexed_vectors: u64,
+    pub num_deleted_vectors: u64,
+    pub vectors_size_bytes: u64,
+    pub payloads_size_bytes: u64,
+    pub ram_usage_bytes: u64 = 0,
+    pub disk_usage_bytes: u64 = 0,
+    pub is_appendable: bool = false,
+    pub index_schema: blooddb.json.Named<PayloadIndexInfo>,
+    pub vector_data: blooddb.json.Named<VectorDataInfo>,
+    pub payload_storage_io_backend: str = "mmap",
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct VectorDataInfo { pub num_vectors: u64, pub num_indexed_vectors: u64, pub num_deleted_vectors: u64 }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SegmentConfig {
+    pub vector_data: blooddb.json.Named<VectorDataConfig>,
+    @blooddb.json.Read(omit: true)
+    pub sparse_vector_data: Option<blooddb.json.Named<SparseVectorDataConfig>>,
+    pub payload_storage_type: StorageType = StorageType { },
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct StorageType {
+    @blooddb.json.Read(rename: "type")
+    pub kind: str = "mmap",
+}
+
+/// How the vectors with one name are kept in a segment.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct VectorDataConfig {
+    pub size: u64,
+    pub distance: Distance,
+    pub storage_type: str,
+    pub index: Indexes,
+    pub quantization_config: Option<QuantizationConfig>,
+    @blooddb.json.Read(omit: true)
+    pub multivector_config: Option<MultiVectorConfig>,
+    @blooddb.json.Read(omit: true)
+    pub datatype: Option<Datatype>,
+}
+
+/// How they are found: by looking at all of them, or along links.
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(tag: "type", content: "options", rename_all: "snake_case")
+pub enum Indexes { Plain(NoOptions), Hnsw(HnswConfig) }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct NoOptions { }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SparseVectorDataConfig {
+    pub index: SparseIndexConfig,
+    pub storage_type: str = "mmap",
+    @blooddb.json.Read(omit: true)
+    pub modifier: Option<Modifier>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SparseIndexConfig {
+    pub full_scan_threshold: Option<u64>,
+    pub index_type: str,
+    @blooddb.json.Read(omit: true)
+    pub datatype: Option<Datatype>,
+}
+
+/// BloodDB doesn't count searches by segment, so there's only the name.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct IndexSearchesTelemetry {
+    @blooddb.json.Read(omit: true)
+    pub index_name: Option<str>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct PayloadIndexTelemetry {
+    pub field_name: Option<str>,
+    pub index_type: str,
+    /// Number of values this points have
+    pub points_values_count: u64,
+    /// Number of points having at least one value indexed
+    pub points_count: u64,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ClusterTelemetry {
+    pub enabled: bool = false,
+    @blooddb.json.Read(omit: true)
+    pub config: Option<ClusterConfigTelemetry>,
+    pub resharding_enabled: bool = false,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ClusterConfigTelemetry {
+    pub grpc_timeout_ms: u64 = 60000,
+    pub p2p: P2pConfigTelemetry = P2pConfigTelemetry { },
+    pub consensus: ConsensusConfigTelemetry = ConsensusConfigTelemetry { },
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct P2pConfigTelemetry { pub connection_pool_size: u64 = 2 }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ConsensusConfigTelemetry { pub max_message_queue_size: u64 = 100, pub tick_period_ms: u64 = 100, pub bootstrap_timeout_sec: u64 = 15 }
+
+/// How often something was done, and how long it took.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct DurationStatistics {
+    pub count: u64,
+    /// The average time taken by 128 latest operations, calculated as a weighted mean.
+    @blooddb.json.Read(omit: true)
+    pub avg_duration_micros: Option<f32> = .None,
+    /// The minimum duration of the operations across all the measurements.
+    @blooddb.json.Read(omit: true)
+    pub min_duration_micros: Option<f32> = .None,
+    /// The maximum duration of the operations across all the measurements.
+    @blooddb.json.Read(omit: true)
+    pub max_duration_micros: Option<f32> = .None,
+    /// The total duration of all operations in microseconds.
+    @blooddb.json.Read(omit: true)
+    pub total_duration_micros: Option<u64> = .None,
+    @blooddb.json.Read(omit: true)
+    pub last_responded: Option<Moment> = .None,
+    /// How many took no longer than each of some limits. Only metrics tell that.
+    @blooddb.json.Read(skip: true)
+    pub within: Vec<u64> = [],
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct RequestsTelemetry { pub rest: ApiTelemetry, pub grpc: ApiTelemetry }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ApiTelemetry {
+    /// Answers by what was asked for, and then by their status.
+    pub responses: blooddb.json.Named<blooddb.json.Named<DurationStatistics>>,
+    /// The same for each collection.
+    @blooddb.json.Read(omit: true)
+    pub per_collection_responses: Option<blooddb.json.Named<blooddb.json.Named<blooddb.json.Named<DurationStatistics>>>>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct MemoryTelemetry {
+    /// Total number of bytes in active pages allocated by the application
+    pub active_bytes: u64,
+    /// Total number of bytes allocated by the application
+    pub allocated_bytes: u64,
+    /// Total number of bytes dedicated to metadata
+    pub metadata_bytes: u64,
+    /// Maximum number of bytes in physically resident data pages mapped
+    pub resident_bytes: u64,
+    /// Total number of bytes in virtual memory mappings
+    pub retained_bytes: u64,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct HardwareTelemetry { pub collection_data: blooddb.json.Named<HardwareUsage> }
+
+/// What the requests about a collection have cost.
+@derive(blooddb.json.Write, Copy, Eq, Show)
+pub struct HardwareUsage {
+    pub cpu: u64 = 0,
+    pub payload_io_read: u64 = 0,
+    pub payload_io_write: u64 = 0,
+    pub payload_index_io_read: u64 = 0,
+    pub payload_index_io_write: u64 = 0,
+    pub vector_io_read: u64 = 0,
+    pub vector_io_write: u64 = 0,
+    pub remote_io_cached_read: u64 = 0,
+    pub remote_io_non_cached_read: u64 = 0,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SearchPoolTelemetry {
+    /// Currently active mode (`high_cpu` or `high_io`).
+    pub mode: str,
+    pub high_cpu_threads: u64,
+    pub high_io_threads: u64,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct QuotaTelemetry { pub config: QuotaConfig, pub exceeded: QuotaExceeded }
+
+/// Whether there's more than the limits allow. Nothing if there's no limit.
+@derive(blooddb.json.Write, Copy, Eq, Show)
+pub struct QuotaExceeded { pub resident_memory: Option<bool>, pub disk_usage: Option<bool> }
