@@ -24,7 +24,8 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | What the optimizers do, where memory goes, how segments are searched | works, for the real pieces |
 | Snapshots | only the lists |
 | Quantization settings | accepted and shown. Searches use sketches instead, and scores are always exact |
-| gRPC, API keys, JWT, TLS, CORS, compressed answers, inference | not started |
+| CORS, compressed answers and requests, limits for slow and silent clients | works: gzip, deflate, brotli and zstd |
+| gRPC, API keys, JWT, TLS, inference | not started |
 | Dashboard, clustering, client libraries, comparison with other databases | not started |
 | Linux | not tried |
 
@@ -34,6 +35,7 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 |---|---|
 | `blood check`, `blood test` | Compiles everything and runs the unit tests. A few of them take minutes, because they cut the power at every write |
 | `python3 tests/twin.py check NAME` | Asks BloodDB the questions in `tests/twin/NAME.py` and compares the answers with Qdrant's. Needs `build/blooddb` |
+| `python3 tests/wire.py check` | Sends 128 unusual requests, like broken headers or compressed bodies, byte for byte, and compares the answers with Qdrant's |
 | `python3 tests/conformance.py blooddb` | Runs Qdrant's own API tests against BloodDB. Needs Qdrant's sources in `../reference/qdrant` |
 | `python3 tests/crash.py 12` | Kills the server twelve times while it's being written to, and checks what is left |
 | `python3 tests/serde/compare.py 200000 1` | Reads random broken texts with BloodDB and with Rust's `serde_json`. Needs `build/json_echo` and Rust |
@@ -45,9 +47,9 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | `uv run --project bench bench/fields.py` | Measures requests about payload fields on both in turns, and compares the answers |
 | `uv run --project bench bench/kinds.py PORT` | How much searches find on 26 kinds of made-up data, on a running server. With `--examples`, searches by examples |
 
-On 2027-01-02, with the code of phase 26:
+On 2027-01-02, with the code of phase 27:
 
-- 408 unit tests pass.
+- 422 unit tests pass.
 - Recorded answers: 5,677 of 5,709 are the same, 13 differ on purpose. The other 19 are about snapshots.
 - Qdrant's own API tests: 1,261 of the 1,319 that pass on Qdrant itself. The others need snapshots, inference
   or `prevent_unoptimized`. One insists on Qdrant's name.
