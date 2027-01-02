@@ -21,6 +21,7 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | Service, cluster and shard addresses | works for a single server |
 | Telemetry and metrics | works, with Qdrant's names and levels of detail |
 | Slow requests, and hints at missing indexes | works |
+| Log on the terminal and in a file, with a line for each request | works, and can be changed while the server runs |
 | What the optimizers do, where memory goes, how segments are searched | works, for the real pieces |
 | Snapshots | only the lists |
 | Quantization settings | accepted and shown. Searches use sketches instead, and scores are always exact |
@@ -47,9 +48,9 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | `uv run --project bench bench/fields.py` | Measures requests about payload fields on both in turns, and compares the answers |
 | `uv run --project bench bench/kinds.py PORT` | How much searches find on 26 kinds of made-up data, on a running server. With `--examples`, searches by examples |
 
-On 2027-01-02, with the code of phase 27:
+On 2027-01-02, with the code of phase 28:
 
-- 422 unit tests pass.
+- 439 unit tests pass.
 - Recorded answers: 5,677 of 5,709 are the same, 13 differ on purpose. The other 19 are about snapshots.
 - Qdrant's own API tests: 1,261 of the 1,319 that pass on Qdrant itself. The others need snapshots, inference
   or `prevent_unoptimized`. One insists on Qdrant's name.
