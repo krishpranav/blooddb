@@ -125,8 +125,9 @@ test "quotas only count while they are on" {
         let q = Quotas.new("/", limits)
         defer q.close()
         q.look()
-        assert q.trouble() is .None
+        assert q.trouble() is .None && q.exceeded().exceeded == blooddb.api.QuotaExceeded { resident_memory: .None, disk_usage: .None }
         q.set(blooddb.api.QuotaConfig { enabled: true, ..limits })
+        assert q.exceeded().exceeded == blooddb.api.QuotaExceeded { resident_memory: .None, disk_usage: .Some(true) }
         assert q.trouble() is .Some(why) && std.text.ends_with(why, "or raise `max_disk_usage_percent` in the global quota config.")
         q.set(blooddb.api.QuotaConfig { enabled: true, max_disk_usage_percent: .Some(100), max_resident_memory_percent: .Some(100) })
         assert q.trouble() is .None || (q.status().usage.disk_usage_percent ?? 0) == 100

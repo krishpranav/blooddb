@@ -96,6 +96,8 @@ test "the server's own time becomes a date" {
     let d = Dates.new(Mask.none(), 5_000_000_000, 1_798_859_568_523_456)
     assert d.of(5_000_000_000).micros == 1_798_859_568_520_000
     assert d.of(3_500_000_000).micros == 1_798_859_567_020_000
+    assert d.of(4_998_000_000).micros == 1_798_859_568_520_000 && d.of(5_000_000_000 - 9_000_000).micros == 1_798_859_568_510_000
+    assert rounded(1_798_859_568_527_000).micros == 1_798_859_568_530_000
     // Nothing can have happened later than now.
     assert d.of(6_000_000_000).micros == 1_798_859_568_520_000
 }

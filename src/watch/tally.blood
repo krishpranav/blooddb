@@ -134,4 +134,7 @@ test "clients can't fill the memory with names" {
     let all = without_names(t.entries())
     assert told(all) == "/3/200: ${MOST_KINDS + 101}, /3/404: 1"
     assert t.entries().find(|e: Entry| -> bool { e.name == "c7" }) is .Some(e) && e.summary.count == 2
+    let other = Tally { }
+    for length in [LONGEST_NAME, LONGEST_NAME + 1] { other.add("x".repeat(length), FINE, 1, 0) }
+    assert [e.name.len() for e in other.entries()] == [0u64, LONGEST_NAME].to_vec()
 }

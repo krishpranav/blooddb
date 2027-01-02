@@ -73,10 +73,10 @@ test "the more is asked for, the more the server tells" {
         // Five points with two dense vectors, but one of them has only one, and two have a sparse one.
         assert std.text.contains(one, "\"collections\":[{\"vectors\":11,\"optimizers_status\":\"ok\",\"params\":{")
         assert std.text.contains(one, "\"snapshots\":[]")
-        assert !std.text.contains(one, "\"shards\"")
+        assert !std.text.contains(one, "\"shards\"") && !std.text.contains(inner(one, "cluster"), "\"config\"")
         let two = ask(s, .Get, "/telemetry?details_level=2", "")
         assert std.text.contains(two, "\"collections\":[{\"id\":\"c\",\"init_time_ms\":")
-        assert std.text.contains(two, "\"rescoring_strategy\":\"auto\"}")
+        assert std.text.contains(two, "\"rescoring_strategy\":\"auto\"}") && std.text.contains(inner(two, "cluster"), "\"config\"")
         assert !std.text.contains(two, "\"shards\"")
         let three = ask(s, .Get, "/telemetry?details_level=3", "")
         assert std.text.contains(three, "\"num_points\":5,\"num_vectors\":11,\"num_vectors_by_name\":{\"a\":4,\"b\":5,\"s\":2}")
@@ -109,12 +109,17 @@ test "answers are counted for all collections and for each one" {
         counted(s)
         let short = inner(ask(s, .Get, "/telemetry", ""), "rest")
         assert short == "{\"responses\":{\"GET unknown\":{\"404\":{\"count\":1,\"avg_duration_micros\":1.0}},\"POST /collections/{collection_name}/points/query\":{\"200\":{\"count\":2,\"avg_duration_micros\":1250.0},\"404\":{\"count\":1,\"avg_duration_micros\":100.0}}}}"
+        // Answers of two kinds about the same collection belong together.
+        let listing = s.routes.find(.Get, parts_of("/collections/c")).label
+        s.tallies.add(1, "c", blooddb.watch.Kind { label: listing, status: 200 }, 300, 6_000_000_000)
         let long = ask(s, .Get, "/telemetry?details_level=1&per_collection=true", "")
-        assert keys(inner(long, "per_collection_responses")) == ["c", "gone"]
+        let each = inner(long, "per_collection_responses")
+        assert keys(each) == ["c", "gone"]
+        assert keys(inner(each, "c")) == ["GET /collections/{collection_name}", "POST /collections/{collection_name}/points/query"]
         assert std.text.contains(long, "\"min_duration_micros\":500.0,\"max_duration_micros\":1500.0,\"total_duration_micros\":2000,\"last_responded\":\"")
         // What a collection was given counts under its name, and the time under the one that was asked for.
         assert std.text.contains(long, "\"gone\":{\"cpu\":100,\"payload_io_read\":0,\"payload_io_write\":0,")
-        assert std.text.contains(long, "\"c\":{\"cpu\":2000,")
+        assert std.text.contains(long, "\"c\":{\"cpu\":2300,")
         assert !std.text.contains(inner(long, "hardware"), "\"vector_io_write\":0,\"remote_io_cached_read\":0,\"remote_io_non_cached_read\":0},\"gone\"")
     }
 }
@@ -126,6 +131,7 @@ test "a hidden report has no names" {
         assert ask(s, .Put, "/collections/secret_cats", r#"{"vectors": {"secret_a": {"size": 2, "distance": "Dot"}}, "sparse_vectors": {"secret_s": {}}, "metadata": {"secret_key": 1},
             "strict_mode_config": {"enabled": false, "multivector_config": {"secret_m": {"max_vectors": 3}}, "sparse_config": {"secret_n": {"max_length": 3}}}}"#) == "true"
         assert std.text.contains(ask(s, .Put, "/collections/secret_cats/index?wait=true", r#"{"field_name": "secret_f", "field_schema": {"type": "text", "stopwords": {"custom": ["secret_word"]}}}"#), "completed")
+        assert std.text.contains(ask(s, .Put, "/collections/secret_cats/points?wait=true", r#"{"points": [{"id": 1, "vector": {"secret_a": [1, 2]}, "payload": {"secret_f": "secret_value"}}]}"#), "completed")
         s.tallies.add(0, "secret_dogs", blooddb.watch.Kind { label: s.routes.find(.Get, parts_of("/collections/secret_dogs")).label, status: 404 }, 10, 1)
         for address in ["/telemetry?details_level=10&per_collection=true", "/metrics?per_collection=true"] {
             assert std.text.contains(ask(s, .Get, address, ""), "secret_dogs")
@@ -168,7 +174,9 @@ test "every kind of number is described once and comes right after that" {
         defer s.close()
         counted(s)
         let (names, now): (std.Set<str>, str) = (std.Set.new(), "")
-        for line in std.text.lines(ask(s, .Get, "/metrics", "")) {
+        let text = ask(s, .Get, "/metrics", "")
+        assert std.text.contains(text, "\ndb_collection_active_replicas_min 0\n")
+        for line in std.text.lines(text) {
             let words = std.text.split(line, " ")
             if words[0] == "#" && words[1] == "HELP" { now = words[2].clone(); assert names.insert(words[2].clone()); continue }
             if words[0] == "#" { assert words[2] == now; continue }
@@ -211,6 +219,8 @@ test "a report about linked vectors names the work in the background, and doesn'
         ]
         let missing: Vec<str> = [part.clone() for part in wanted if !std.text.contains(text, part)]
         assert std.text.join(missing, "; ") == ""
+        let hidden = ask(s, .Get, "/telemetry?details_level=10&anonymize=true", "")
+        assert std.text.contains(hidden, "\"index_type\":\"mmap_numeric\"") && !std.text.contains(hidden, "\"k\"")
         let numbers = ask(s, .Get, "/metrics", "")
         assert std.text.contains(numbers, "collection_running_optimizations{id=\"c\"} 0\n")
         assert std.text.contains(numbers, "collection_indexed_only_excluded_points{id=\"c\",vector=\"\"} 0\n")

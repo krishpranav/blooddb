@@ -92,12 +92,17 @@ priv fn job_shown(j: blooddb.shard.Job, base: std.Uuid, shard: u32, w: Wanted) -
     }
 }
 
+/// The newest work comes first.
+priv fn jobs_shown(log: [blooddb.shard.Job], base: std.Uuid, shard: u32, w: Wanted) -> Vec<blooddb.api.TrackerTelemetry> {
+    let out: Vec<blooddb.api.TrackerTelemetry> = [job_shown(j, base, shard, w) for j in log]
+    out.reverse()
+    out
+}
+
 priv fn work_shown(all: blooddb.shard.Jobs, status: blooddb.api.OptimizersStatus, base: std.Uuid, shard: u32, w: Wanted) -> blooddb.api.OptimizerTelemetry {
     let optimizations = if all.timing.summary() is .Some(x) { statistics(x, true, w.mask, w.dates) }
         else { blooddb.api.DurationStatistics { count: 0, total_duration_micros: .Some(0), last_responded: .Some(w.dates.of(all.start)) } }
-    let log: Vec<blooddb.api.TrackerTelemetry> = [job_shown(j, base, shard, w) for j in all.log]
-    log.reverse()
-    blooddb.api.OptimizerTelemetry { status: hidden_trouble(status, w.mask), optimizations, log: if w.level >= SEGMENTS_TOO || w.is_for_metrics { .Some(log) } else { .None } }
+    blooddb.api.OptimizerTelemetry { status: hidden_trouble(status, w.mask), optimizations, log: if w.level >= SEGMENTS_TOO || w.is_for_metrics { .Some(jobs_shown(all.log, base, shard, w)) } else { .None } }
 }
 
 /// Descriptions of errors can have names in them.
@@ -226,4 +231,13 @@ priv fn State.added(s: State) -> (u64, u64) {
         payloads = payloads + p
     }
     (vectors, payloads)
+}
+
+test "the newest work comes first in a report" {
+    let job = blooddb.shard.Job { id: 1, why: .Links, sources: [blooddb.shard.Source { number: 4, points: 10 }], number: 5, start: 1, end: 2, stage: .Done }
+    let all = [job.clone(), blooddb.shard.Job { id: 2, sources: [blooddb.shard.Source { number: 5, points: 10 }], number: 6, stage: .Running, ..job }]
+    let w = Wanted { level: SEGMENTS_TOO, mask: blooddb.watch.Mask.none(), dates: blooddb.watch.Dates.new(blooddb.watch.Mask.none(), 3, 0), peer: 1 }
+    let shown = jobs_shown(all, std.Uuid.nil(), 0, w)
+    assert [x.segment_ids[0] for x in shown] == [5u64, 4].to_vec()
+    assert shown[0].end_at is .None && shown[1].end_at is .Some(_)
 }
