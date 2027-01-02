@@ -252,3 +252,13 @@ All addresses are in one table, in Qdrant's order, so a wrong one is refused the
 A thread takes one client and answers its requests for as long as they keep coming. A client that goes quiet is handed to
 the one thread that watches all quiet ones, and comes back when it speaks again (`src/net/serve.blood`). A slow request
 holds up nobody else, and idle clients cost no thread.
+
+## Telling how it goes
+
+Each thread that answers requests counts them in a table of its own, by address, status and collection, with the time they took
+(`src/watch/tally.blood`). So counting never makes one thread wait for another. Only who asks for `/telemetry` or `/metrics` adds
+up the tables.
+
+Everything else is looked up when somebody asks, and not before: sizes and numbers of points come from the pieces, memory from the
+allocator and the operating system. The names of both answers are the ones that Qdrant uses, so that dashboards made for it
+work here as well. What means something else is in [DIFFERENCES.md](DIFFERENCES.md#telemetry-and-metrics).
