@@ -35,6 +35,13 @@ pub fn Question.of(move r: blooddb.api.QueryRequest) -> Question {
     }
 }
 
+/// The other collections that a search looks things up in.
+pub fn Question.others(q: Question) -> Vec<str> {
+    let out: Vec<str> = []
+    each_level(q.top, |p: blooddb.api.Prefetch| -> () { if p.lookup_from is .Some(x) { out.push(x.collection.clone()) } })
+    out
+}
+
 /// How many levels of searches there are.
 priv fn levels(list: Option<Vec<blooddb.api.Prefetch>>) -> u64 {
     let all = list ?? { return 0 }

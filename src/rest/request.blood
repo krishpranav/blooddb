@@ -30,6 +30,8 @@ pub struct Request {
     pub most: u64 = u64.MAX,
     /// Whether the client says that the body is JSON. Only a few addresses care.
     pub is_json: bool = true,
+    /// Who sent it.
+    pub visitor: blooddb.access.Visitor = blooddb.access.Visitor { },
 }
 
 /// Text from an address, with `%20` and the like turned into what they stand for.
@@ -113,7 +115,15 @@ pub fn plain_number(text: str, most: u64, kind: str) -> u64 fails { Refusal } {
 priv fn unread_path(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in path parameters: $why" } }
 priv fn unread_query(why: str) -> Refusal { Refusal.Unreadable { status: 400, why: "Deserialize error in query parameters: $why" } }
 
-/// The settings that an address can end with.
+/// What an option can be: `true` or `false`, a whole number, one that isn't 0, how changes are ordered, how many copies of
+/// the points have to agree, or anything.
+@derive(Copy, Eq)
+pub enum Kind { Flag, Number, Nonzero, Ordering, Consistency, Text }
+
+/// An option that an address knows.
+pub struct Known { pub name: str, pub kind: Kind }
+
+/// The options that an address ends with.
 pub struct Options {
     priv pairs: Vec<(str, str)>,
     /// Mistakes are answered with nothing but a text.
@@ -126,7 +136,7 @@ priv fn form_decoded(text: [u8]) -> str {
     out
 }
 
-pub fn Options.of(query: str) -> Options {
+priv fn pairs_of(query: str) -> Vec<(str, str)> {
     let pairs: Vec<(str, str)> = []
     let bytes: [u8] = query
     let from = 0u64
@@ -139,11 +149,38 @@ pub fn Options.of(query: str) -> Options {
         let value = if split < pair.len() { form_decoded(pair[split + 1..]) } else { "" }
         pairs.push((form_decoded(pair[0..split]), value))
     }
-    Options { pairs }
+    pairs
 }
 
-/// The settings of an address where Qdrant doesn't check them further.
-pub fn Options.plainly(query: str) -> Options { Options { is_plain: true, ..Options.of(query) } }
+/// Reads the options that an address knows; others don't matter. They are looked at in the order in which they came, as
+/// only the first mistake is answered.
+pub fn Options.of(query: str, known: [Known]) -> Options fails { Refusal } { Options { pairs: pairs_of(query) }.checked(known)? }
+
+/// The same for an address where mistakes are answered with nothing but a text.
+pub fn Options.plainly(query: str, known: [Known]) -> Options fails { Refusal } { Options { pairs: pairs_of(query), is_plain: true }.checked(known)? }
+
+priv fn Options.checked(move o: Options, known: [Known]) -> Options fails { Refusal } {
+    let seen: Vec<str> = []
+    for (name, value) in o.pairs {
+        let at = known.find_index(|k: Known| -> bool { k.name == name }) ?? { continue }
+        if seen.contains(name) { fail o.unread("duplicate field `$name`") }
+        if trouble_with(value, known[at].kind) is .Some(why) { fail o.unread(why) }
+        seen.push(name.clone())
+    }
+    o
+}
+
+/// Why a text can't be what an option has to be.
+priv fn trouble_with(value: str, kind: Kind) -> Option<str> {
+    match kind {
+        .Flag => if value == "true" || value == "false" { .None } else { .Some("provided string was not `true` or `false`") },
+        .Number => if whole(value) is .Err(why) { .Some(why.clone()) } else { .None },
+        .Nonzero => match whole(value) { .Ok(0) => .Some("invalid value: integer `0`, expected a nonzero u64"), .Ok(_) => .None, .Err(why) => .Some(why.clone()) },
+        .Ordering => if value == "weak" || value == "medium" || value == "strong" { .None } else { .Some("unknown variant `$value`, expected one of `weak`, `medium`, `strong`") },
+        .Consistency => if is_consistency(value) { .None } else { .Some("failed to deserialize read consistency query parameter value '$value'") },
+        .Text => .None,
+    }
+}
 
 priv fn Options.unread(o: Options, why: str) -> Refusal {
     if o.is_plain { Refusal.Plain { status: 400, why: "Query deserialize error: $why" } } else { unread_query(why) }
@@ -154,17 +191,9 @@ pub fn Options.get(o: Options, name: str) -> Option<str> {
     .None
 }
 
-pub fn Options.flag(o: Options, name: str) -> Option<bool> fails { Refusal } {
-    let text = o.get(name) ?? { return .None }
-    if text == "true" { return .Some(true) }
-    if text == "false" { return .Some(false) }
-    fail o.unread("provided string was not `true` or `false`")
-}
+pub fn Options.flag(o: Options, name: str) -> Option<bool> { .Some(o.get(name)? == "true") }
 
-pub fn Options.number(o: Options, name: str) -> Option<u64> fails { Refusal } {
-    let text = o.get(name) ?? { return .None }
-    match whole(text) { .Ok(n) => .Some(n), .Err(why) => fail o.unread(why) }
-}
+pub fn Options.number(o: Options, name: str) -> Option<u64> { if whole(o.get(name)?) is .Ok(n) { .Some(n) } else { .None } }
 
 /// A whole number as Rust reads one, or its words for what isn't.
 pub fn whole(text: str) -> Result<u64, str> {
@@ -184,7 +213,7 @@ pub fn whole(text: str) -> Result<u64, str> {
 
 /// How long a change may take, in seconds. At least one.
 pub fn Options.at_least_one(o: Options, name: str) -> Option<u64> fails { Refusal } {
-    let n = o.number(name)? ?? { return .None }
+    let n = o.number(name) ?? { return .None }
     if n == 0 { fail Refusal.Unreadable { status: 422, why: "Validation error in query parameters: [$name: value 0 invalid, must be 1 or larger]" } }
     .Some(n)
 }
@@ -192,30 +221,24 @@ pub fn Options.at_least_one(o: Options, name: str) -> Option<u64> fails { Refusa
 /// How a change of points is to be carried out.
 pub struct ChangeOptions { pub is_waiting: bool, pub timeout: Option<u64> }
 
-pub fn Options.of_change(o: Options) -> ChangeOptions fails { Refusal } {
-    let is_waiting = o.flag("wait")? ?? false
-    if o.get("ordering") is .Some(text) && text != "weak" && text != "medium" && text != "strong" {
-        fail o.unread("unknown variant `$text`, expected one of `weak`, `medium`, `strong`")
-    }
-    ChangeOptions { is_waiting, timeout: o.number("timeout")? }
+priv const OF_CHANGE: [Known; 3] = [Known { name: "wait", kind: .Flag }, Known { name: "ordering", kind: .Ordering }, Known { name: "timeout", kind: .Number }]
+
+pub fn Request.change_options(r: Request) -> ChangeOptions fails { Refusal } {
+    let o = Options.of(r.query, OF_CHANGE)?
+    ChangeOptions { is_waiting: o.flag("wait") ?? false, timeout: o.number("timeout") }
 }
 
-/// A number that can't even be read if it's 0.
-pub fn Options.nonzero(o: Options, name: str) -> Option<u64> fails { Refusal } {
-    let n = o.number(name)?
-    if n == .Some(0) { fail o.unread("invalid value: integer `0`, expected a nonzero u64") }
-    n
-}
+/// Whether an address says `wait`, which is the only option that it knows.
+pub fn Request.wait(r: Request) -> Option<bool> fails { Refusal } { Options.of(r.query, [Known { name: "wait", kind: .Flag }])?.flag("wait") }
+
+/// How long a request may take, for an address that knows no other option. At least a second.
+pub fn Request.timeout(r: Request) -> Option<u64> fails { Refusal } { Options.of(r.query, [Known { name: "timeout", kind: .Number }])?.at_least_one("timeout")? }
+
+/// What every address that only reads knows.
+pub const OF_READ: [Known; 2] = [Known { name: "consistency", kind: .Consistency }, Known { name: "timeout", kind: .Nonzero }]
 
 /// How long a search may take, in seconds.
-pub struct ReadOptions { pub timeout: Option<u64> }
-
-pub fn Options.of_read(o: Options) -> ReadOptions fails { Refusal } {
-    if o.get("consistency") is .Some(text) && !is_consistency(text) {
-        fail o.unread("failed to deserialize read consistency query parameter value '$text'")
-    }
-    ReadOptions { timeout: o.nonzero("timeout")? }
-}
+pub fn Request.read_timeout(r: Request) -> Option<u64> fails { Refusal } { Options.of(r.query, OF_READ)?.number("timeout") }
 
 /// How many copies of the points have to agree. Empty means the usual.
 priv fn is_consistency(text: str) -> bool {

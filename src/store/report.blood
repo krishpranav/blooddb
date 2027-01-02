@@ -9,7 +9,6 @@ pub const SHARDS_TOO: u64 = 3
 const SEGMENTS_TOO: u64 = 4
 
 /// How somebody wants to have a report.
-@derive(Copy)
 pub struct Wanted {
     pub level: u64,
     pub mask: blooddb.watch.Mask,
@@ -19,6 +18,8 @@ pub struct Wanted {
     pub peer: u64,
     /// Metrics need some things of the deepest level, but not all of it.
     pub is_for_metrics: bool = false,
+    /// Only about these collections, if it isn't about all.
+    pub only: Option<Vec<str>> = .None,
 }
 
 /// The same things with hidden names.
@@ -197,7 +198,8 @@ priv fn Collection.reported(c: Collection, w: Wanted) -> blooddb.api.CollectionT
 
 /// What all collections together tell.
 pub fn Store.report(s: Store, w: Wanted) -> blooddb.api.CollectionsTelemetry needs { std.sys.Fs } {
-    let names = s.names()
+    let all = s.names()
+    let names: Vec<str> = if w.only is .Some(few) { [name.clone() for name in all if few.contains(name)] } else { all }
     let (collections, snapshots): (Vec<blooddb.api.CollectionTelemetryEnum>, Vec<blooddb.api.CollectionSnapshotTelemetry>) = ([], [])
     if w.level >= BRIEF {
         for name in names {

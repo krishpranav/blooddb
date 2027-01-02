@@ -17,6 +17,10 @@ pub struct Server {
     priv watch: SlowWatch,
     priv has_pages: bool,
     priv most_body: u64,
+    /// Nothing means that everybody may do everything.
+    priv keys: Option<blooddb.access.Keys>,
+    /// When there was a warning about tokens that don't say what they're good for, as [[std.sys.Clock.now]] has it.
+    priv warned: std.sync.Atomic<u64>,
 }
 
 /// The largest number that a server can have: JavaScript can't count further.
@@ -43,6 +47,7 @@ pub struct Setup {
     pub has_pages: bool = true,
     /// How many bytes the body of a request may have.
     pub most_body: u64 = USUAL_MOST_BODY,
+    pub access: blooddb.access.Wanted = blooddb.access.Wanted { },
     /// What the server runs on.
     pub system: blooddb.machine.System = blooddb.machine.System { },
 }
@@ -74,6 +79,8 @@ priv fn Server.with_store(setup: Setup, move store: blooddb.store.Store, m: bloo
         watch: SlowWatch.new(setup),
         has_pages: setup.has_pages,
         most_body: setup.most_body,
+        keys: blooddb.access.Keys.of(setup.access),
+        warned: std.sync.Atomic.new<u64>(0),
     }
 }
 
@@ -216,14 +223,18 @@ priv fn Server.serve_guest(s: Server, worker: u64, seat: std.sync.Shared<blooddb
 
 pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> Served needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let from = std.sys.Clock.now()
-    let r = request_of(req, rx, s.most_body)
-    let found = s.routes.find(r.method, r.path)
+    let plain = request_of(req, rx, s.most_body)
+    let found = s.routes.find(plain.method, plain.path)
     let packing: Option<Packing> = if header(rx, req.head, "accept-encoding") is .Some(text) { packing_for(text) } else { .Some(Packing { }) }
     let w = Wish { date, close, origin: header(rx, req.head, "origin"), has_pages: s.has_pages, is_old: req.head.minor == 0, packing: packing ?? Packing { }, has_body: !(req.head.method is .Head) }
-    let status = s.send_permission(req.head, rx, mut tx, w) ?? if packing is .None { send_unacceptable(mut tx, w) } else { s.send_answer(found, r, from, mut tx, w) }
+    let admitted = try s.admit(found.label, req.head, rx)
+    let (visitor, denied): (blooddb.access.Visitor, Option<blooddb.access.Denied>) = match admitted { .Ok(v) => (v.clone(), .None), .Err(d) => (blooddb.access.Visitor { rights: .Some([]) }, .Some(d.clone())) }
+    let r = Request { visitor, ..plain }
+    let status = s.send_permission(req.head, rx, mut tx, w) ?? if denied is .Some(d) { send_denial(mut tx, d, from, w) } else if packing is .None { send_unacceptable(mut tx, w) } else { s.send_answer(found, r, from, mut tx, w) }
     let now = std.sys.Clock.now()
     let (kind, micros) = (blooddb.watch.Kind { label: found.label, status }, (now - from) / MICROSECOND)
-    if s.routes.has_collection(found.label) { s.tallies.add(worker, r.path[1], kind, micros, now) } else { s.tallies.add(worker, "", kind, micros, now) }
+    // Only so many names are counted, so strangers can't use them up.
+    if s.routes.has_collection(found.label) && denied is .None { s.tallies.add(worker, r.path[1], kind, micros, now) } else { s.tallies.add(worker, "", kind, micros, now) }
     if micros >= s.watch.least() && status < 300 { s.note_slow(found, r, micros) }
     Served { status, ns: now - from }
 }

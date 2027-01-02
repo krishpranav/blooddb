@@ -1,0 +1,279 @@
+/// Tests for who may send which request.
+namespace blooddb.rest
+
+/// Bodies that are fine, for all addresses that want one.
+priv const BODIES: [(str, str); 40] = [
+    ("POST /collections/aliases", "{'actions':[]}"),
+    ("PUT /collections/{collection_name}", "{'vectors':{'size':2,'distance':'Dot'}}"),
+    ("PATCH /collections/{collection_name}", "{}"),
+    ("POST /collections/{collection_name}/cluster", "{'replicate_shard':{'shard_id':0,'to_peer_id':1,'from_peer_id':2}}"),
+    ("PUT /collections/{collection_name}/vectors/{vector_name}", "{'dense':{'size':2,'distance':'Dot'}}"),
+    ("PUT /collections/{collection_name}/points", "{'points':[{'id':1,'vector':{'b':[1,2]}}]}"),
+    ("POST /collections/{collection_name}/points/delete", "{'points':[1]}"),
+    ("PUT /collections/{collection_name}/points/vectors", "{'points':[{'id':1,'vector':{'b':[1,2]}}]}"),
+    ("POST /collections/{collection_name}/points/vectors/delete", "{'points':[1],'vector':['b']}"),
+    ("POST /collections/{collection_name}/points/payload", "{'payload':{'a':1},'points':[1]}"),
+    ("PUT /collections/{collection_name}/points/payload", "{'payload':{'a':1},'points':[1]}"),
+    ("POST /collections/{collection_name}/points/payload/delete", "{'keys':['a'],'points':[1]}"),
+    ("POST /collections/{collection_name}/points/payload/clear", "{'points':[1]}"),
+    ("PUT /collections/{collection_name}/index", "{'field_name':'z','field_schema':'keyword'}"),
+    ("POST /collections/{collection_name}/points/batch", "{'operations':[{'delete':{'points':[1]}}]}"),
+    ("PUT /cluster/metadata/keys/{key}", "1"),
+    ("POST /logger", "{}"),
+    ("POST /collections/{collection_name}/points/search", "{'vector':{'name':'b','vector':[1,1]},'limit':1}"),
+    ("POST /collections/{collection_name}/points/search/batch", "{'searches':[{'vector':{'name':'b','vector':[1,1]},'limit':1}]}"),
+    ("POST /collections/{collection_name}/points/search/groups", "{'vector':{'name':'b','vector':[1,1]},'limit':1,'group_by':'g','group_size':1}"),
+    ("POST /collections/{collection_name}/points/search/matrix/pairs", "{'sample':2,'limit':1,'using':'b'}"),
+    ("POST /collections/{collection_name}/points/search/matrix/offsets", "{'sample':2,'limit':1,'using':'b'}"),
+    ("POST /collections/{collection_name}/points/recommend", "{'positive':[1],'using':'b','limit':1}"),
+    ("POST /collections/{collection_name}/points/recommend/batch", "{'searches':[{'positive':[1],'using':'b','limit':1}]}"),
+    ("POST /collections/{collection_name}/points/recommend/groups", "{'positive':[1],'using':'b','limit':1,'group_by':'g','group_size':1}"),
+    ("POST /collections/{collection_name}/points/discover", "{'target':1,'using':'b','limit':1}"),
+    ("POST /collections/{collection_name}/points/discover/batch", "{'searches':[{'target':1,'using':'b','limit':1}]}"),
+    ("POST /collections/{collection_name}/points/query", "{}"),
+    ("POST /collections/{collection_name}/points/query/batch", "{'searches':[{}]}"),
+    ("POST /collections/{collection_name}/points/query/groups", "{'query':[1,1],'using':'b','group_by':'g'}"),
+    ("POST /collections/{collection_name}/facet", "{'key':'g'}"),
+    ("PUT /collections/{collection_name}/shards", "{'shard_key':'a'}"),
+    ("POST /collections/{collection_name}/shards/delete", "{'shard_key':'a'}"),
+    ("PATCH /debugger", "{'pyroscope':null}"),
+    ("PATCH /cluster/consensus_state", "{}"),
+    ("PUT /cluster/settings/shared_indexing", "{'enabled':true}"),
+    ("POST /collections/{collection_name}/points", "{'ids':[1]}"),
+    ("POST /collections/{collection_name}/shards/{shard}/points", "{'ids':[1]}"),
+    ("PUT /collections/{collection_name}/snapshots/recover", "{'location':'file:///nope'}"),
+    ("PUT /collections/{collection_name}/shards/{shard}/snapshots/recover", "{'location':'file:///nope'}"),
+]
+
+/// An address with something in the place of the parts that are open.
+priv fn filled_in(address: str) -> str {
+    let parts = std.text.split(address, "/")
+    std.text.join([match part { "{collection_name}" => "c", "{shard}" => "0", "{id}" => "1", "{peer_id}" => "5", "{field_name}" => "n", "{vector_name}" => "v", _ => if std.text.starts_with(part, "{") { "x" } else { part.clone() } } for part in parts], "/")
+}
+
+priv fn only(name: str, level: blooddb.access.Level) -> blooddb.access.Rights { .Some([blooddb.access.Grant { collection: name.clone(), access: level, payload: .None }]) }
+
+/// Sends each request that there is to a new server on behalf of somebody. Returns those that weren't refused, without
+/// the ones about parts that don't exist yet.
+priv fn open_to(rights: blooddb.access.Rights) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let s = filled()
+    let out: Vec<str> = []
+    for all in s.routes.by_length {
+        for route in all {
+            let address = s.routes.addresses[route.address.to_u64()].clone()
+            let name = "${http.method_name(route.method)} $address"
+            let body = if BODIES.find_index(|b: (str, str)| -> bool { b.0 == name }) is .Some(i) { quoted(BODIES[i].1) } else { "{}" }
+            let answer = ask_with(s, rights, route.method, filled_in(address), body)
+            if answer == "no path" && route.task is .Snapshot(_) { continue }
+            // Everything else has to come later than the question who asks.
+            if !std.text.starts_with(answer, "403 Forbidden: ") || std.text.contains(answer, "disabled in the configuration") { out.push(name) }
+        }
+    }
+    s.close()
+    out.sort()
+    out
+}
+
+/// What everybody may ask who is let in at all. These answers only have what somebody may see.
+priv const FOR_ALL: [str; 9] = ["GET /", "GET /aliases", "GET /cluster/telemetry", "GET /collections", "GET /healthz", "GET /issues", "GET /livez", "GET /readyz", "GET /telemetry"]
+
+priv fn sorted(move all: Vec<str>) -> Vec<str> { all.sort(); all }
+
+/// What only reads from a collection, at its own address.
+priv fn reads() -> Vec<str> {
+    let at = "/collections/{collection_name}"
+    let out: Vec<str> = ["GET $at".clone(), "GET $at/exists", "GET $at/aliases", "GET $at/optimizations", "GET $at/memory", "GET $at/shards", "GET $at/points/{id}", "POST $at/points", "POST $at/facet"].to_vec()
+    for x in ["scroll", "count", "search", "search/batch", "search/groups", "search/matrix/pairs", "search/matrix/offsets", "recommend", "recommend/batch", "recommend/groups", "discover", "discover/batch", "query", "query/batch", "query/groups"] { out.push("POST $at/points/$x") }
+    for x in ["points", "points/scroll", "points/count"] { out.push("POST $at/shards/{shard}/$x") }
+    out
+}
+
+/// What's told about a collection to whoever may see more than its points.
+priv fn more_reads() -> Vec<str> { ["GET /collections/{collection_name}/cluster".clone(), "GET /collections/{collection_name}/snapshots", "GET /collections/{collection_name}/shards/{shard}/snapshots"].to_vec() }
+
+priv fn changes_of_points() -> Vec<str> {
+    let at = "/collections/{collection_name}"
+    let out: Vec<str> = ["PUT $at/points".clone(), "PUT $at/points/vectors", "PUT $at/points/payload", "POST $at/shards/{shard}/cleanup"].to_vec()
+    for x in ["delete", "vectors/delete", "payload", "payload/delete", "payload/clear", "batch"] { out.push("POST $at/points/$x") }
+    out
+}
+
+priv fn all_of(move lists: Vec<Vec<str>>) -> Vec<str> {
+    let out = FOR_ALL.to_vec()
+    for x in lists { for name in x { out.push(name.clone()) } }
+    out.sort()
+    out
+}
+
+@timeout(ms: 180000)
+test "every address asks who wants something, and is open to those who may have it" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        assert open_to(.Some([])) == sorted(FOR_ALL.to_vec())
+        // Another collection is as good as none.
+        assert open_to(only("d", .Write)) == sorted(FOR_ALL.to_vec())
+        assert open_to(only("c", .Read)) == all_of([reads(), more_reads()])
+        assert open_to(only("c", .Points)) == all_of([reads(), changes_of_points()])
+        let at = "/collections/{collection_name}"
+        let changes: Vec<str> = ["PUT $at/index".clone(), "DELETE $at/index/{field_name}", "PUT $at/vectors/{vector_name}", "DELETE $at/vectors/{vector_name}"].to_vec()
+        assert open_to(only("c", .Write)) == all_of([reads(), more_reads(), changes_of_points(), changes])
+        let about_all: Vec<str> = ["GET /cluster".clone(), "GET /cluster/metadata/keys", "GET /cluster/metadata/keys/{key}", "GET /cluster/settings/shared_indexing", "GET /logger", "GET /metrics", "GET /quotas", "GET /snapshots"].to_vec()
+        assert open_to(.All(.Read)) == all_of([reads(), more_reads(), about_all])
+    }
+}
+
+priv const KEY: str = "secret"
+
+/// A server that wants a key, and has some points.
+priv fn locked(access: blooddb.access.Wanted) -> std.sync.Shared<Server> needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let s = Server.new(Setup { processors: 2, access: access.clone() })
+    assert ask(s, .Put, "/collections/c", MADE) == "true" && ask(s, .Put, "/collections/d", MADE) == "true"
+    assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", POINTS), "completed")
+    assert ask(s, .Post, "/collections/aliases", quoted("{'actions':[{'create_alias':{'collection_name':'c','alias_name':'cc'}},{'create_alias':{'collection_name':'d','alias_name':'dd'}}]}")) == "true"
+    std.sync.Shared.new<Server>(move s)
+}
+
+priv fn with_tokens() -> blooddb.access.Wanted { blooddb.access.Wanted { key: .Some(KEY), key_for_reading: .Some("look"), takes_tokens: true } }
+
+/// A token with some claims, which are written with single quotes.
+priv fn token_for(claims: str) -> str {
+    let (head, body): (Vec<u8>, Vec<u8>) = (std.bytes.of_str("{\"alg\":\"HS256\"}"), std.bytes.of_str(quoted(claims)))
+    let message = "${std.enc.base64_str(head, .UrlNoPad)}.${std.enc.base64_str(body, .UrlNoPad)}"
+    let (key, data): (Vec<u8>, Vec<u8>) = (std.bytes.of_str(KEY), std.bytes.of_str(message))
+    "$message.${std.enc.base64_str(std.crypto.hmac_sha256(key, data), .UrlNoPad)}"
+}
+
+/// What somebody with such a token gets, without the time it took.
+priv fn told_to(server: std.sync.Shared<Server>, claims: str, line: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let (answer, _) = wire(server, "$line HTTP/1.1\r\nhost: here\r\nauthorization: Bearer ${token_for(claims)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+    let text = std.text.from_utf8_lossy(answer)
+    let status = std.text.split(text, " ")[1].clone()
+    let (_, shown) = opened_up(answer)
+    "$status ${std.text.split(shown, ",\"time\":")[0]}"
+}
+
+test "without a key nobody gets anything but signs of life" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = locked(with_tokens())
+        defer s.release_with({ move x => x.close() })
+        let want = "HTTP/1.1 401 Unauthorized|content-length: 56|$VARY"
+        let words = "Must provide an API key or an Authorization bearer token"
+        assert said(s, get("/collections", "")) == "$want||$words"
+        for path in ["/collections/c", "/collections/gone", "/nowhere", "/telemetry", "/readyz/x", "/metrics"] { assert said(s, get(path, "")) == "$want||$words" }
+        // HEAD has no body, and a page may read what's wrong.
+        assert said(s, "HEAD /collections HTTP/1.1\r\nhost: here\r\n\r\n") == "$want||"
+        assert said(s, get("/collections", "origin: http://a\r\n")) == "$want|access-control-allow-origin: http://a||$words"
+        // It's never packed, and whoever can't read any answer hears about the key first.
+        assert said(s, get("/collections", "accept-encoding: gzip\r\n")) == "$want||$words"
+        assert said(s, get("/collections", "accept-encoding: identity;q=0\r\n")) == "$want||$words"
+        assert std.text.starts_with(said(s, get("/collections", "api-key: $KEY\r\naccept-encoding: identity;q=0\r\n")), "HTTP/1.1 406 Not Acceptable|")
+        assert said(s, "HEAD /collections HTTP/1.1\r\nhost: here\r\napi-key: $KEY\r\naccept-encoding: identity;q=0\r\n\r\n") == "HTTP/1.1 406 Not Acceptable|content-length: 23|$VARY|vary: Accept-Encoding||"
+        for path in ["/", "/healthz", "/healthz/", "/livez", "/readyz"] { assert std.text.starts_with(said(s, get(path, "")), "HTTP/1.1 200 OK|") }
+        assert std.text.starts_with(said(s, question("/collections", "access-control-request-method: PUT\r\n")), "HTTP/1.1 200 OK|")
+        let unknown = "HTTP/1.1 401 Unauthorized|content-length: 22|$VARY||Invalid API key or JWT"
+        for wrong in ["api-key: no", "api-key: ${KEY}x", "authorization: Bearer no", "api-key:", "api-key: no\r\nauthorization: Bearer $KEY"] { assert said(s, get("/collections", "$wrong\r\n")) == unknown }
+        for right in ["api-key: $KEY", "authorization: Bearer $KEY", "API-KEY: $KEY", "api-key: look"] { assert std.text.starts_with(said(s, get("/collections", "$right\r\n")), "HTTP/1.1 200 OK|") }
+        // A key that isn't plain text is no key at all, so the next place counts.
+        assert std.text.starts_with(said(s, get("/collections", "api-key: caf\u{e9}\r\nauthorization: Bearer $KEY\r\n")), "HTTP/1.1 200 OK|")
+        for odd in ["authorization: bearer $KEY", "authorization: $KEY", "authorization: Basic $KEY"] { assert said(s, get("/collections", "$odd\r\n")) == "$want||$words" }
+        assert std.text.starts_with(said(s, "DELETE /collections/c HTTP/1.1\r\nhost: here\r\napi-key: look\r\n\r\n"), "HTTP/1.1 403 Forbidden|")
+    }
+}
+
+test "what's told about everything leaves out what isn't somebody's business" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = locked(with_tokens())
+        defer s.release_with({ move x => x.close() })
+        let c = "{'access':[{'collection':'c','access':'r'}]}"
+        assert told_to(s, c, "GET /collections", "") == "200 {\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\""
+        assert told_to(s, "{'access':'r'}", "GET /collections", "") == "200 {\"result\":{\"collections\":[{\"name\":\"c\"},{\"name\":\"d\"}]},\"status\":\"ok\""
+        // An alias is a name of its own.
+        assert told_to(s, c, "GET /aliases", "") == "200 {\"result\":{\"aliases\":[]},\"status\":\"ok\""
+        let both = "{'access':[{'collection':'c','access':'r'},{'collection':'cc','access':'r'}]}"
+        for address in ["/aliases", "/collections/c/aliases"] { assert told_to(s, both, "GET $address", "") == "200 {\"result\":{\"aliases\":[{\"alias_name\":\"cc\",\"collection_name\":\"c\"}]},\"status\":\"ok\"" }
+        assert std.text.starts_with(told_to(s, c, "GET /collections/cc", ""), "403 ") && std.text.starts_with(told_to(s, both, "GET /collections/cc", ""), "200 ")
+        let less = told_to(s, c, "GET /telemetry?details_level=4", "")
+        assert keys(inner(less, "result")) == ["id", "app", "collections", "hardware", "search_pool"]
+        assert field(less, "number_of_collections") == ["1"] && std.text.contains(less, "\"id\":\"c\"") && !std.text.contains(less, "\"id\":\"d\"")
+        assert keys(inner(told_to(s, "{'access':'r'}", "GET /telemetry?details_level=4", ""), "result")) == ["id", "app", "collections", "cluster", "requests", "memory", "hardware", "search_pool", "quota"]
+    }
+}
+
+test "looking something up in another collection needs the right to read that one" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = locked(with_tokens())
+        defer s.release_with({ move x => x.close() })
+        let (one, both) = ("{'access':[{'collection':'c','access':'r'}]}", "{'access':[{'collection':'c','access':'r'},{'collection':'d','access':'r'}]}")
+        let from = "'lookup_from':{'collection':'d','vector':'b'}"
+        for (address, body) in [
+            ("query", "{'query':1,'using':'b',$from}"),
+            ("query", "{'prefetch':{'prefetch':[{'query':1,'using':'b',$from}]},'query':[1,1],'using':'b'}"),
+            ("query/batch", "{'searches':[{},{'query':1,'using':'b',$from}]}"),
+            ("query/groups", "{'query':[1,1],'using':'b','group_by':'g','with_lookup':'d'}"),
+            ("search/groups", "{'vector':{'name':'b','vector':[1,1]},'limit':1,'group_by':'g','group_size':1,'with_lookup':{'collection':'d'}}"),
+            ("recommend", "{'positive':[1],'using':'b','limit':1,$from}"),
+            ("recommend/batch", "{'searches':[{'positive':[1],'using':'b','limit':1},{'positive':[1],'using':'b','limit':1,$from}]}"),
+            ("discover", "{'target':1,'using':'b','limit':1,$from}"),
+        ] {
+            let line = "POST /collections/c/points/$address"
+            assert told_to(s, one, line, quoted(body)) == "403 {\"status\":{\"error\":\"Forbidden: Access to collection d is required\"}"
+            assert !std.text.starts_with(told_to(s, both, line, quoted(body)), "403 ")
+        }
+    }
+}
+
+/// What a token says that's only good as long as there's a point with a value.
+priv fn claims(collection: str, key: str, value: str) -> str { "{'access':'r','value_exists':{'collection':'$collection','matches':[{'key':'$key','value':$value}]}}" }
+
+test "a token can end with the point that it's about" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = locked(with_tokens())
+        defer s.release_with({ move x => x.close() })
+        assert std.text.starts_with(told_to(s, claims("c", "t", "'red fish'"), "GET /collections/c", ""), "200 ")
+        assert std.text.starts_with(told_to(s, claims("cc", "n", "40"), "GET /collections/c", ""), "200 ")
+        assert told_to(s, claims("c", "n", "41"), "GET /collections/c", "") == "401 Invalid JWT, stateful validation failed"
+        assert told_to(s, claims("gone", "n", "40"), "GET /collections/c", "") == "403 Invalid JWT, stateful validation failed"
+        assert ask_shared(s, "/collections/c/points/delete?wait=true", "{'points':[4]}")
+        assert told_to(s, claims("c", "n", "40"), "GET /collections/c", "") == "401 Invalid JWT, stateful validation failed"
+    }
+}
+
+/// Sends a change with the key. Whether it went well.
+priv fn ask_shared(s: std.sync.Shared<Server>, address: str, body: str) -> bool needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    std.sync.Shared.with<Server, bool>(s, |x: Server| -> bool { std.text.contains(post(x, address, quoted(body)), "completed") })
+}
+
+test "whoever may only read hears first what else is wrong with a change" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        let (reader, writer) = (only("c", .Read), only("c", .Write))
+        let refused = "403 Forbidden: Write access to collection c is required"
+        for (method, address, body, why) in [
+            (http.Method.Put, "points", "{'points':[{'id':1,'vector':{'b':[1]}}]}", "400 Wrong input: Vector dimension error: expected dim: 2, got 1 for vector 'b'"),
+            (.Put, "points", "{'points':[{'id':1,'vector':{'b':{'text':'x','model':'m'}}}]}", "500 Service internal error: InferenceService URL not configured - please provide valid address in config"),
+            (.Put, "points/vectors", "{'points':[{'id':1,'vector':{'text':'x','model':'m'}}]}", "400 Direct Document processing not supported for PointVectors. Use named vectors."),
+            (.Put, "index", "{'field_name':'z'}", "400 Bad request: Can't auto-detect field type, please specify `field_schema` in the request"),
+            (.Post, "points/batch", "{'operations':[{'upsert':{'points':[{'id':1,'vector':{'b':[1]}}]}}]}", "400 Wrong input: Vector dimension error: expected dim: 2, got 1 for vector 'b'"),
+        ] {
+            for who in [reader.clone(), writer.clone()] { assert ask_with(s, who, method, "/collections/c/$address", quoted(body)) == why }
+        }
+        // What's wrong with the second one only shows once the first one is made.
+        assert ask_with(s, reader, .Post, "/collections/c/points/batch", quoted("{'operations':[{'delete':{'points':[1]}},{'upsert':{'points':[{'id':1,'vector':{'b':[1]}}]}}]}")) == refused
+        for who in [blooddb.access.Rights.All(.Read), only("d", .Write)] { assert std.text.starts_with(ask_with(s, who, .Post, "/collections/c/points/delete", "{\"points\":[1]}"), "403 ") }
+        assert ask_with(s, .All(.Read), .Post, "/collections/gone/points/delete", "{\"points\":[1]}") == "404 Not found: Collection `gone` doesn't exist!"
+        assert ask_with(s, only("d", .Write), .Post, "/collections/gone/points/delete", "{\"points\":[1]}") == "403 Forbidden: Access to collection gone is required"
+        assert std.text.contains(ask(s, .Post, "/collections/c/points/count", "{}"), "\"count\":5")
+    }
+}
+
+test "tokens that don't say what they're good for are told of once" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer, std.sys.Stdio.Null } {
+        let quiet = blooddb.log.Wanted { config: blooddb.api.LoggerConfig { log_level: .Some("warn") } }
+        let vague = get("/collections", "authorization: Bearer ${token_for("{'subject':'me'}")}\r\n")
+        let clear = get("/collections", "authorization: Bearer ${token_for("{'access':'m'}")}\r\n")
+        let setup = Setup { processors: 2, log: quiet, access: with_tokens() }
+        assert lines_for(setup, [clear.clone()]).len() == 0
+        let told = lines_for(setup, [vague.clone(), vague.clone(), clear.clone(), vague.clone()])
+        assert told == [" WARN blooddb::keys: Accepted a JWT without an `access` claim (subject: me) and gave it manage access. Add an `access` claim to the token, or set `service.jwt_require_access_claim` to reject such tokens"]
+    }
+}

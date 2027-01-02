@@ -32,6 +32,7 @@ pub struct Log {
 pub const SERVER: str = "blooddb"
 pub const COLLECTIONS: str = "blooddb::collections"
 pub const REQUESTS: str = "blooddb::requests"
+pub const KEYS: str = "blooddb::keys"
 pub const BACKGROUND: str = "blooddb::background"
 pub const ACCESS: str = "blooddb::access"
 

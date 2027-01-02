@@ -63,6 +63,15 @@ pub fn write_scroll(s: blooddb.store.State, shard: Option<u32>, r: blooddb.api.S
     if wrong is .Some(f) { fail f.clone() }
 }
 
+/// Whether there's any point that matches.
+pub fn has_any(s: blooddb.store.State, filter: blooddb.api.Filter) -> bool needs { std.sys.Clock } fails { blooddb.store.Failure } {
+    let places = s.reached(.None, .None)?
+    s.spend_reads(places, || -> u64 { look_cost(.Some(filter.clone())) })?
+    let is_there = false
+    s.read(places, |o: blooddb.shard.Opened| -> () { if in_order(o, .None, .Some(filter.clone()), 1).len() > 0 { is_there = true } })
+    is_there
+}
+
 priv fn write_page(w: Site, r: blooddb.api.ScrollRequest, limit: u64, shown: Shown, mut out: std.bytes.Bytes) fails { blooddb.store.Failure } {
     // One more than asked for, as that's where the next page starts.
     let spots = in_order(w.o, r.offset, r.filter, limit.saturating_add(1))

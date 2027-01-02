@@ -52,18 +52,19 @@ priv fn belonging(c: blooddb.store.State, name: str, shard: u32, wanted: Option<
 pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let shard = plain_number(r.path[3], u32.MAX.to_u64(), "u32")?.to_u32()
     let name = r.path[1].clone()
-    let o = Options.plainly(r.query)
+    if t == .CleanUp { return s.clean_up(name, shard, r, mut reply)? }
+    let timeout = Options.plainly(r.query, OF_READ)?.number("timeout")
     match t {
         .Points => {
-            let (_, x) = (o.of_read()?, r.read_plainly<ShardPoints>()?)
+            let x = r.read_plainly<ShardPoints>()?
             let wanted = blooddb.api.PointRequest { ids: x.ids.clone(), with_payload: x.with_payload.clone(), with_vector: x.with_vector.clone(), shard_key: .None }
-            s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_points(c, .Some(shard), wanted, mut reply.body) })?
+            s.read(r.pass(name, .Read)?, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_points(c, .Some(shard), wanted, mut reply.body) })?
         }
         .Scroll => {
-            let (timeout, x) = (o.of_read()?.timeout, r.read_plainly<ShardScroll>()?)
+            let x = r.read_plainly<ShardScroll>()?
             let body = blooddb.api.ScrollRequest { offset: x.offset, limit: x.limit, filter: x.filter.clone(), with_payload: x.with_payload.clone(), with_vector: x.with_vector.clone(), order_by: x.order_by.clone(), shard_key: .None }
             let w = Wanted<blooddb.api.ScrollRequest> { name, body, timeout }
-            s.ask<blooddb.api.ScrollRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+            s.ask<blooddb.api.ScrollRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
                 try {
                     let filter = belonging(c, own, shard, x.hash_ring_filter, w.body.filter)?
                     blooddb.query.write_scroll(c, .Some(shard), blooddb.api.ScrollRequest { filter, ..w.body.clone() }, mut reply.body)?
@@ -71,21 +72,22 @@ pub fn Server.about_shard(s: Server, t: ShardTask, r: Request, mut reply: Reply)
             })?
         }
         .Count => {
-            let (timeout, x) = (o.of_read()?.timeout, r.read_plainly<ShardCount>()?)
+            let x = r.read_plainly<ShardCount>()?
             let w = Wanted<blooddb.api.CountRequest> { name, body: blooddb.api.CountRequest { filter: x.filter.clone(), exact: x.exact, shard_key: .None }, timeout }
-            s.ask<blooddb.api.CountRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+            s.ask<blooddb.api.CountRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
                 try {
                     let filter = belonging(c, own, shard, x.hash_ring_filter, w.body.filter)?
                     reply.result(blooddb.api.CountResult { count: blooddb.query.count_points(c, .Some(shard), blooddb.api.CountRequest { filter, ..w.body.clone() })? })
                 }
             })?
         }
-        .CleanUp => {
-            let is_waiting = o.flag("wait")? ?? false
-            let _ = o.nonzero("timeout")?
-            s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { if c.slot(shard) is .None { .Err(blooddb.store.not_found("Shard $shard not found not found")) } else { .Ok(()) } })?
-            // Nothing is where it doesn't belong.
-            reply.result(blooddb.api.UpdateResult { operation_id: .None, status: if is_waiting { .Completed } else { .Acknowledged } })
-        }
+        .CleanUp => (),
     }
+}
+
+/// Drops the points of a shard that belong to another one. There never are any.
+priv fn Server.clean_up(s: Server, name: str, shard: u32, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
+    let is_waiting = Options.plainly(r.query, [Known { name: "wait", kind: .Flag }, Known { name: "timeout", kind: .Nonzero }])?.flag("wait") ?? false
+    s.read(r.pass(name, .Write)?, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { if c.slot(shard) is .None { .Err(blooddb.store.not_found("Shard $shard not found not found")) } else { .Ok(()) } })?
+    reply.result(blooddb.api.UpdateResult { operation_id: .None, status: if is_waiting { .Completed } else { .Acknowledged } })
 }

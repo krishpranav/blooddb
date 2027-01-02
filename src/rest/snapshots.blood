@@ -17,16 +17,16 @@ priv fn shard_number(text: str) -> u32 fails { Refusal } {
 
 pub fn Server.about_snapshots(s: Server, t: SnapshotTask, r: Request, mut reply: Reply) needs { std.sys.Fs } fails { Refusal } {
     match t {
-        .ListFull => reply.result<Vec<blooddb.api.SnapshotDescription>>([]),
+        .ListFull => { r.may_look()?; reply.result<Vec<blooddb.api.SnapshotDescription>>([]) }
         .List => {
             let name = r.collection_name()?
-            reply.result(s.with<Vec<blooddb.api.SnapshotDescription>>(name, |_: blooddb.store.State| -> Vec<blooddb.api.SnapshotDescription> { [] })?)
+            reply.result(s.with<Vec<blooddb.api.SnapshotDescription>>(r.pass(name, .More)?, |_: blooddb.store.State| -> Vec<blooddb.api.SnapshotDescription> { [] })?)
         }
         .ListOfShard => {
             // Whether it's a number at all comes first.
             let shard = shard_number(r.path[3])?
             let name = r.collection_name()?
-            s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { if c.slot(shard) is .None { .Err(blooddb.store.not_found("shard $shard not found")) } else { .Ok(()) } })?
+            s.read(r.pass(name, .More)?, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { if c.slot(shard) is .None { .Err(blooddb.store.not_found("shard $shard not found")) } else { .Ok(()) } })?
             reply.result<Vec<blooddb.api.SnapshotDescription>>([])
         }
         _ => fail .NoPath,

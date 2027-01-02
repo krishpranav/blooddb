@@ -1,0 +1,116 @@
+/// Who may do what: what the keys and tokens that come with requests allow.
+namespace blooddb.access
+
+/// What somebody may do with a collection.
+@derive(blooddb.json.Read, Copy, Eq, Show)
+pub enum Level {
+    @blooddb.json.Read(rename: "r")
+    Read,
+    @blooddb.json.Read(rename: "rw")
+    Write,
+    /// Changing points, but nothing else about the collection.
+    @blooddb.json.Read(rename: "prw")
+    Points,
+}
+
+/// Access to one collection, by the name that requests use. A second name of a collection is a name of its own here.
+@derive(blooddb.json.Read, Eq, Show)
+pub struct Grant {
+    pub collection: str,
+    pub access: Level,
+    /// Older tokens could be about some of the points. They aren't accepted any more.
+    pub payload: Option<blooddb.api.Json>,
+}
+
+/// What somebody may do with the whole server.
+@derive(blooddb.json.Read, Copy, Eq, Show)
+pub enum Reach {
+    @blooddb.json.Read(rename: "r")
+    Read,
+    @blooddb.json.Read(rename: "m")
+    Manage,
+}
+
+@derive(blooddb.json.Read, Eq, Show)
+@blooddb.json.Read(untagged: true)
+pub enum Rights {
+    All(Reach),
+    Some(Vec<Grant>),
+}
+
+/// What a request needs of a collection.
+@derive(Copy, Eq, Show)
+pub enum Need {
+    Read,
+    /// Seeing more than points, like snapshots of everything.
+    More,
+    /// Changing points.
+    Write,
+    /// Changing more than points, like indexes.
+    Change,
+    /// What's left to those who may do everything.
+    Manage,
+}
+
+/// Why somebody may not have what they need of a collection, if that's so.
+pub fn Rights.refusal(r: Rights, name: str, need: Need) -> Option<str> {
+    match r {
+        .All(reach) => reach.refusal(need == .Write || need == .Change || need == .Manage),
+        .Some(grants) => {
+            for g in grants { if g.collection == name { return g.refusal(need) } }
+            .Some("Access to collection $name is required")
+        }
+    }
+}
+
+/// Proof that somebody may have what they need of a collection. Only this file makes them.
+pub struct Pass { priv name: str }
+
+pub fn Pass.name(p: Pass) -> str { p.name.clone() }
+
+/// For what the server does on its own.
+pub fn Pass.for_itself(name: str) -> Pass { Pass { name: name.clone() } }
+
+/// Lets somebody through to a collection, or says why not.
+pub fn Rights.pass(r: Rights, name: str, need: Need) -> Result<Pass, str> {
+    if r.refusal(name, need) is .Some(why) { return .Err(why.clone()) }
+    .Ok(Pass { name: name.clone() })
+}
+
+/// The same for what's about the whole server. `is_managing`: whether it's more than looking.
+pub fn Rights.refusal_of_all(r: Rights, is_managing: bool) -> Option<str> {
+    match r { .All(reach) => reach.refusal(is_managing), .Some(_) => .Some("Global access is required") }
+}
+
+/// Whether somebody may know of a collection.
+pub fn Rights.can_see(r: Rights, name: str) -> bool { r.refusal(name, .Read) is .None }
+
+/// The names that somebody may know of, or nothing if that's all there are.
+pub fn Rights.names(r: Rights) -> Option<Vec<str>> {
+    match r { .All(_) => .None, .Some(grants) => .Some([g.collection.clone() for g in grants]) }
+}
+
+priv fn Reach.refusal(r: Reach, is_managing: bool) -> Option<str> {
+    if is_managing && r == .Read { .Some("Global manage access is required") } else { .None }
+}
+
+priv fn Grant.refusal(g: Grant, need: Need) -> Option<str> {
+    if need == .Read { return .None }
+    if need != .Write && g.access == .Points { return .Some("Only points access is allowed for collection ${g.collection}") }
+    if need != .More && g.access == .Read { return .Some("Write access to collection ${g.collection} is required") }
+    if need == .Manage { return .Some("Manage access for this operation is required") }
+    .None
+}
+
+/// What's wrong with a list of grants, in words, and nothing if it's fine.
+pub fn Rights.trouble(r: Rights) -> str {
+    let (out, seen): (str, Vec<str>) = ("", [])
+    let .Some(grants) = r else { return out }
+    for i in 0..grants.len() {
+        let name = grants[i].collection.clone()
+        if seen.contains(name) { out.push("access[$i].collection: Collection name should be unique") }
+        if grants[i].payload is .Some(_) { out.push("access[$i].payload: The 'payload' constraint is deprecated and should not be used") }
+        seen.push(name)
+    }
+    out
+}

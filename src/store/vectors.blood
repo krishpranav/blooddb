@@ -63,13 +63,20 @@ priv fn State.with_vector(s: State, name: str, c: blooddb.api.VectorNameConfig) 
 }
 
 /// Adds a name for vectors. One that's there already in the same form stays as it is.
+pub fn Collection.check_new_vector(c: Collection, name: str, storage: Storage) needs { std.sys.Fs } fails { Failure } {
+    c.with<Result<(), Failure>>(|s: State| -> Result<(), Failure> { try s.check_new_vector(name, storage) })?
+}
+
+/// Fails if there are so many vectors with other names that there can't be one more.
+priv fn State.check_new_vector(s: State, name: str, storage: Storage) fails { Failure } {
+    if s.schema.vector(name) is .None { check_vector_count(s.schema.vectors.len() + 1, storage)? }
+}
+
 pub fn Collection.create_vector(c: Collection, name: str, config: blooddb.api.VectorNameConfig, storage: Storage) -> Outcome needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } fails { Failure } {
     if vector_name_trouble(name) is .Some(why) { fail bad_input("Invalid vector name `$name`: $why") }
     c.replace(|s: State| -> Result<Next, Failure> {
-        if s.schema.vector(name) is .None {
-            let checked = try check_vector_count(s.schema.vectors.len() + 1, storage)
-            if checked is .Err(e) { return .Err(e) }
-        }
+        let checked = try s.check_new_vector(name, storage)
+        if checked is .Err(e) { return .Err(e) }
         let spent = try s.spend_everywhere(CREATE_COST)
         if spent is .Err(e) { return .Err(e) }
         try s.with_vector(name, config)

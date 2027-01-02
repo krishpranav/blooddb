@@ -28,6 +28,7 @@ priv const RESET: str = "\u{1b}[0m"
 /// What's worth telling about the settings.
 priv fn notes_for(l: blooddb.settings.Loaded) -> Vec<(blooddb.log.Level, str)> {
     let notes: Vec<(blooddb.log.Level, str)> = []
+    for text in l.settings.service.key_troubles() { notes.push((.Warn, text.clone())) }
     for r in l.remarks { notes.push((if r.is_error { blooddb.log.Level.Error } else { .Warn }, r.text.clone())) }
     let s: view blooddb.settings.Service = l.settings.service
     notes.push((.Info, "REST transport settings: keep_alive=${s.http_keep_alive_timeout_sec}s, client_request_timeout=${s.http_client_request_timeout_sec}s, client_disconnect_timeout=${s.http_client_disconnect_timeout_sec}s"))
@@ -68,6 +69,7 @@ priv fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.os.Libc, 
         slow_search: s.service.slow_search() ?? blooddb.rest.VERY_SLOW,
         has_pages: s.service.enable_cors,
         most_body: s.service.most_body(),
+        access: s.service.access(),
         system: blooddb.machine.System.look(),
     }
     let server = match try blooddb.rest.Server.open(setup) {

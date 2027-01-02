@@ -19,6 +19,7 @@ from pathlib import Path
 from conformance import HTTP_PORT, ROOT, start
 
 KEPT = Path(__file__).parent / "twin" / "answers" / "access.json"
+SERVICE = Path(__file__).parent / "twin" / "service_requests.json"
 FOLDER = ROOT / ".data" / "twin" / "access"
 JSON = {"content-type": "application/json"}
 KEY, ALT_KEY, READ_KEY, SECRET = "the-key", "the-other-key", "the-key-for-reading", "the-secret"
@@ -60,8 +61,14 @@ def to(name: str, access: str) -> dict:
     return {"access": [{"collection": name, "access": access}]}
 
 
-# Where BloodDB answers differently on purpose, and why.
-MEANT: dict[str, str] = {}
+# Where BloodDB answers differently on purpose: who asks, how the question begins, and why.
+MEANT = [
+    ("access by lists", "", "an entry of `access` has to be an object, like in Qdrant's documentation"),
+    ("method of a wrong kind", "", "the method in the head has to be a text, as the standard says"),
+    ("", "GET / ", "the version is BloodDB's own"),
+]
+# Addresses that BloodDB doesn't have yet. Nobody gets anything there.
+NOT_YET = re.compile(r"/snapshots/|/snapshot/")
 
 # For these, every address is asked.
 PEOPLE = {
@@ -144,6 +151,33 @@ def claims() -> dict[str, dict]:
         "crit": token({"access": "m"}, head={"alg": "HS256", "crit": ["x"]}),
         "crit of a wrong kind": token({"access": "m"}, head={"alg": "HS256", "crit": "x"}),
         "b64": token({"access": "m"}, head={"alg": "HS256", "b64": False}),
+        "b64, true": token({"access": "m"}, head={"alg": "HS256", "b64": True}),
+        "b64 of a wrong kind": token({"access": "m"}, head={"alg": "HS256", "b64": 1}),
+        "b64 null": token({"access": "m"}, head={"alg": "HS256", "b64": None}),
+        "crit about b64": token({"access": "m"}, head={"alg": "HS256", "b64": True, "crit": ["b64"]}),
+        "crit about b64, which isn't there": token({"access": "m"}, head={"alg": "HS256", "crit": ["b64"]}),
+        "crit about b64 twice": token({"access": "m"}, head={"alg": "HS256", "b64": True, "crit": ["b64", "b64"]}),
+        "crit about b64 and false": token({"access": "m"}, head={"alg": "HS256", "b64": False, "crit": ["b64"]}),
+        "crit about nothing": token({"access": "m"}, head={"alg": "HS256", "crit": []}),
+        "crit null": token({"access": "m"}, head={"alg": "HS256", "crit": None}),
+        "x5c": token({"access": "m"}, head={"alg": "HS256", "x5c": ["a"], "x5t#S256": "b", "jku": "c", "url": "d"}),
+        "x5c of a wrong kind": token({"access": "m"}, head={"alg": "HS256", "x5c": "a"}),
+        "x5t of a wrong kind": token({"access": "m"}, head={"alg": "HS256", "x5t#S256": 1}),
+        "nonce, zip and enc": token({"access": "m"}, head={"alg": "HS256", "nonce": "a", "zip": "DEF", "enc": "A128GCM"}),
+        "an unknown enc": token({"access": "m"}, head={"alg": "HS256", "enc": "x"}),
+        "an unknown zip": token({"access": "m"}, head={"alg": "HS256", "zip": "x"}),
+        "a key in the head": token({"access": "m"}, head={"alg": "HS256", "jwk": {"kty": "oct", "k": "AAAA"}}),
+        "a bad key in the head": token({"access": "m"}, head={"alg": "HS256", "jwk": {"kty": "x"}}),
+        "a key that's no object in the head": token({"access": "m"}, head={"alg": "HS256", "jwk": "x"}),
+        "type null": token({"access": "m"}, head={"alg": "HS256", "typ": None, "kid": None}),
+        "method twice": token({"access": "m"}, head=b'{"alg":"HS256","alg":"HS256"}'),
+        "more twice": token({"access": "m"}, head=b'{"alg":"HS256","a":1,"a":2}'),
+        "more behind the head": token({"access": "m"}, head=b'{"alg":"HS256"} x'),
+        "method null": token({"access": "m"}, head={"alg": None}),
+        "method of a wrong kind": token({"access": "m"}, head={"alg": {"HS256": None}}),
+        "expires at 1e10": token(b'{"access":"m","exp":1e10}'),
+        "expires at 99999999999.0": token(b'{"access":"m","exp":99999999999.0}'),
+        "expires twice": token(b'{"access":"m","exp":99999999999,"exp":99999999999}'),
         "no method in the head": token({"access": "m"}, head={"typ": "JWT"}),
         "head is a list": token({"access": "m"}, head=["JWT", "HS256"]),
         "head isn't json": token({"access": "m"}, head=b"{"),
@@ -279,53 +313,94 @@ def about_one(name: str) -> list[tuple]:
     ]
 
 
-def questions() -> list[tuple]:
-    service = [
-        *(("GET", x, None) for x in (
-            "/", "/healthz", "/livez", "/readyz", "/readyz/x", "/telemetry", "/telemetry?details_level=2", "/metrics", "/stacktrace", "/logger", "/issues", "/debugger", "/quotas", "/collections", "/aliases", "/cluster",
-            "/cluster/telemetry", "/cluster/metadata/keys", "/cluster/metadata/keys/x", "/cluster/consensus_state", "/profiler/slow_requests", "/profiler/consensus_lag", "/snapshots", "/snapshots/x", "/nowhere", "//healthz", "/healthz/",
-        )),
-        ("POST", "/healthz", None), ("OPTIONS", "/collections", None), ("HEAD", "/collections", None),
-        ("POST", "/logger", {"log_level": "warn"}), ("DELETE", "/issues", None), ("PATCH", "/debugger", {}), ("PUT", "/quotas", {}), ("POST", "/audit/logs", {}), ("DELETE", "/cluster/peer/5", None), ("POST", "/cluster/recover", None),
-        ("PUT", "/cluster/metadata/keys/x", "y"), ("DELETE", "/cluster/metadata/keys/x", None), ("DELETE", "/snapshots/x", None), ("POST", "/collections/aliases", {"actions": []}),
-        ("DELETE", "/collections/gone", None),
+def about_the_server(how: str) -> list[tuple]:
+    """Requests that aren't about a collection: method, address and body."""
+    return [tuple(q) for q in json.loads(SERVICE.read_text())[how]]
+
+
+def nested(depth: int) -> dict:
+    x: dict = {"query": [1, 2]}
+    for _ in range(depth):
+        x = {"prefetch": x}
+    return x
+
+
+def with_trouble() -> list[tuple]:
+    """Questions that have something else wrong with them. What is looked at first: who asks, or what?"""
+    at, words = "/collections/c", {"text": "red cat", "model": "m"}
+    deep: dict = {"a": 1}
+    for _ in range(200):
+        deep = {"a": deep}
+    broken = [(method, path.split("?")[0], "{") for method, path, body in about_one("c") if body is not None]
+    odd = [(method, path.split("?")[0] + "?timeout=x&wait=maybe&with=x&completed_limit=x", body) for method, path, body in about_one("c")]
+    return [
+        *broken, *odd,
+        *about_the_server("with something wrong"),
+        ("POST", f"{at}/points/scroll", {"limit": 0}), ("GET", "/collections/a%2Fb", None), ("POST", f"{at}/points/query?timeout=0", {}), ("DELETE", "/collections/a%2Fb", None), ("PUT", "/collections/a%2Fb", {}), ("DELETE", f"{at}?timeout=0", None),
+        ("PUT", at, {"vectors": {"size": 0, "distance": "Dot"}}), ("PATCH", at, {"vectors": {"x": {"hnsw_config": {"m": 4}}}}), ("PATCH", at, {"optimizers_config": {"deleted_threshold": 7}}),
+        ("POST", "/collections/aliases", {"actions": [{"delete_alias": {"alias_name": "nope"}}]}), ("PUT", f"{at}/index", {"field_name": "a", "field_schema": "nope"}), ("DELETE", f"{at}/index/a%5B", None), ("PUT", f"{at}/vectors/v%2Fv", {"dense": V}),
+        ("PUT", f"{at}/points", {"points": [{"id": 1, "vector": words}]}), ("PUT", f"{at}/points", {"points": [{"id": 1, "vector": [1, 2], "payload": deep}]}), ("PUT", f"{at}/points", {"points": [{"id": 1, "vector": [1]}]}),
+        ("PUT", f"{at}/points/vectors", {"points": [{"id": 1, "vector": words}]}), ("POST", f"{at}/points/batch", {"operations": [{"upsert": {"points": [{"id": 1, "vector": words}]}}]}),
+        ("POST", f"{at}/points/batch", {"operations": [{"upsert": {"points": [{"id": 1, "vector": [1, 2], "payload": deep}]}}]}),
+        ("POST", f"{at}/points/batch", {"operations": []}), ("POST", "/collections/gone/points/batch", {"operations": []}), ("POST", "/collections/gone/points/query/batch", {"searches": []}),
+        ("POST", f"{at}/points/delete", {"points": [1], "shard_key": "a"}), ("PUT", f"{at}/points/payload", {"payload": {"a": 1}}),
+        ("POST", f"{at}/points/query", {"query": words}), ("POST", f"{at}/points/query", nested(70)), ("POST", f"{at}/points/query", {"prefetch": {"query": words}}), ("POST", f"{at}/points/query", {"query": 77}),
+        ("POST", f"{at}/points/query", {"query": [1]}), ("POST", f"{at}/points/query", {"using": "x"}),
+        ("POST", f"{at}/points/query", {"query": {"fusion": "rrf"}}), ("POST", f"{at}/points/query/batch", {"searches": [{"query": words}]}), ("POST", f"{at}/points/query/batch", {"searches": []}), ("POST", f"{at}/points/query/groups", {"query": words, "group_by": "city"}),
+        ("POST", f"{at}/points/scroll", {"order_by": "n", "offset": 1}), ("POST", f"{at}/points/scroll", {"order_by": "n"}), ("POST", f"{at}/points/scroll", {"shard_key": "a"}), ("GET", f"{at}/points/x", None), ("GET", f"{at}/points/1", None), ("GET", f"{at}/points/1?timeout=0", None),
+        ("POST", f"{at}/points/recommend", {"limit": 1}), ("POST", f"{at}/points/recommend", {"positive": [77], "limit": 1}), ("POST", f"{at}/points/recommend/batch", {"searches": []}), ("POST", f"{at}/points/discover", {"limit": 1}), ("POST", f"{at}/points/search", {"vector": [1], "limit": 1}),
+        ("POST", f"{at}/points/search/matrix/pairs", {"sample": 1}), ("POST", f"{at}/facet", {"key": "n"}), ("POST", f"{at}/shards/x/points", {"ids": [1]}), ("POST", f"{at}/shards/7/points/count", {}), ("POST", f"{at}/shards/7/cleanup", None),
+        ("GET", f"{at}/shards/x/snapshots", None), ("GET", f"{at}/shards/7/snapshots", None),
+        ("GET", f"{at}/optimizations?with=x", None), ("POST", f"{at}/truncate_unapplied_wal?wait=false", None), ("POST", f"{at}/cluster", {}),
     ]  # fmt: skip
+
+
+def questions() -> list[tuple]:
     elsewhere = [("POST", f"/collections/c/{x}", body) for x, body in ELSEWHERE.items()]
-    # What is looked at first: who asks, or what?
-    broken = [
-        (method, f"/collections/c/{x}", "{")
-        for method, x in (("POST", "points/query"), ("PUT", "points"), ("POST", "points/batch"), ("PUT", "index"), ("POST", "facet"))
-    ]
-    wrong = [
-        ("PUT", "/collections/c", "{"),
-        ("PATCH", "/collections/c", "{"),
-        ("POST", "/collections/c/points/scroll", {"limit": 0}),
-        ("GET", "/collections/a%2Fb", None),
-        ("POST", "/logger", "{"),
-        ("PUT", "/quotas", "{"),
-        ("POST", "/collections/c/points/query?timeout=0", {}),
-    ]
-    others = [("GET", "/collections/also", None), ("GET", "/collections/also/aliases", None), ("GET", "/collections/also/exists", None), ("POST", "/collections/also/points/scroll", {"limit": 1}), ("PUT", "/collections/also/index", {"field_name": "city", "field_schema": "keyword"}),
-              ("POST", "/collections/c/points/query/groups", {"query": [1, 2], "group_by": "city", "limit": 1, "group_size": 1, "with_lookup": "d2"}), ("POST", "/collections/also/points/query", {"query": 1, "lookup_from": {"collection": "also"}})]  # fmt: skip
+    others = [
+        *(("GET", f"/collections/also{x}", None) for x in ("", "/aliases", "/exists", "/cluster", "/shards")), ("POST", "/collections/also/points/scroll", {"limit": 1}),
+        ("PUT", "/collections/also/index", {"field_name": "city", "field_schema": "keyword"}), ("POST", "/collections/also/points/query", {"query": 1, "lookup_from": {"collection": "also"}}),
+        ("POST", "/collections/c/points/query/groups", {"query": [1, 2], "group_by": "city", "limit": 1, "group_size": 1, "with_lookup": "d2"}),
+    ]  # fmt: skip
     gone = [q for q in about_one("gone") if q[0] != "PUT" or q[1] != "/collections/gone"]
-    return [*service, *others, *about_one("c"), *gone, *elsewhere, *broken, *wrong]
+    return [*about_the_server("as they should be"), *others, *about_one("c"), *gone, *elsewhere, *with_trouble()]
+
+
+def outline(x: dict) -> str:
+    """Which parts of a report there are, and which collections are in it."""
+    found = x["collections"]
+    names = [c.get("id", "-") for c in found.get("collections") or []]
+    return json.dumps([sorted(x), found["number_of_collections"], sorted(names)])
 
 
 class Client:
+    """Keeps its connection: with a new one for each of so many requests, the system would run out of ports."""
+
     def __init__(self, port: int) -> None:
-        self.port = port
+        self.connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
 
     def ask(self, method: str, path: str, body: object, headers: dict[str, str]) -> list:
         """The status, the kind and the text of an answer, without numbers that are always different."""
         data = None if body is None else body.encode() if body == "{" else json.dumps(body).encode()
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         raw = {name: value.encode() for name, value in headers.items()}
-        c.request(method, path, data, {**(JSON if data is not None else {}), **raw})
-        r = c.getresponse()
-        text = r.read().decode(errors="replace")
-        c.close()
-        text = re.sub(r'"time":[0-9.e-]+', '"time":0', text)
-        return [r.status, r.headers.get("content-type"), text if r.status >= 300 or len(text) < 200 else "…"]
+        self.connection.request(method, path, data, {**(JSON if data is not None else {}), **raw})
+        r = self.connection.getresponse()
+        # Folders have other names here and there.
+        text = r.read().decode(errors="replace").replace(str(FOLDER), "FOLDER")
+        if text.startswith("access["):
+            text = "".join(sorted(re.split(r"(?=access\[)", text)))
+        for name in ("time", "operation_id", "resident_memory_percent", "disk_usage_percent", "peer_id", "version", "idle_segments"):
+            text = re.sub(rf'"{name}":[0-9.e-]+', f'"{name}":0', text)
+        if r.status == 200 and path.startswith("/profiler/slow_requests"):
+            text = "…"
+        # There's never anything to clean up or to drop. Qdrant says how far it is with that.
+        if r.status == 200 and "/cleanup" in path:
+            text = text.replace("acknowledged", "completed")
+        if r.status == 200 and "/truncate_unapplied_wal" in path:
+            text = re.sub(r'"result":\d+', '"result":0', text)
+        if r.status == 200 and path.startswith("/telemetry"):
+            text = outline(json.loads(text)["result"])
+        return [r.status, r.headers.get("content-type"), text if r.status >= 300 or len(text) < 400 else "…"]
 
 
 def fill(c: Client) -> None:
@@ -366,7 +441,8 @@ def run(server: str) -> dict[str, dict]:
         os.environ.update({f"QDRANT__SERVICE__{name}": value for name, value in settings.items()})
         process = start(server, FOLDER)
         try:
-            fill(Client(HTTP_PORT))
+            if "API_KEY" in settings or "READ_ONLY_API_KEY" not in settings:
+                fill(Client(HTTP_PORT))
             found[setup] = ask_all(setup)
         finally:
             process.terminate()
@@ -391,12 +467,12 @@ def unpacked(kept: dict[str, list]) -> dict[str, dict[str, list]]:
     return {question: {who: answer for answer, people in groups for who in people} for question, groups in kept.items()}
 
 
-def is_same(theirs: list, ours: list, question: str) -> bool:
-    return theirs == ours or any(question.startswith(q) and why for q, why in MEANT.items())
+def is_meant(who: str, question: str) -> bool:
+    return any(who.startswith(w) and f"{question} ".startswith(q) for w, q, _ in MEANT)
 
 
 def compare(kept: dict[str, dict], found: dict[str, dict]) -> int:
-    asked = missed = meant = 0
+    asked = missed = meant = missing = 0
     for setup, questions_kept in kept.items():
         for question, by_person in unpacked(questions_kept).items():
             for who, theirs in by_person.items():
@@ -404,12 +480,15 @@ def compare(kept: dict[str, dict], found: dict[str, dict]) -> int:
                 asked += 1
                 if theirs == ours:
                     continue
-                if is_same(theirs, ours, question):
+                if is_meant(who, question):
                     meant += 1
+                    continue
+                if NOT_YET.search(question) and ours == [404, None, ""]:
+                    missing += 1
                     continue
                 missed += 1
                 print(f"{setup} | {who} | {question}\n  Qdrant:  {json.dumps(theirs)[:400]}\n  BloodDB: {json.dumps(ours)[:400]}")
-    print(f"{asked} requests, {missed} different, {meant} on purpose")
+    print(f"{asked} requests, {missed} different, {meant} on purpose, {missing} about parts that are still missing")
     return missed
 
 

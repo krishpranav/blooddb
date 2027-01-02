@@ -78,8 +78,27 @@ pub fn check_models(points: blooddb.api.PointInsertOperations) fails { Failure }
         .PointsBatch(b) => match b.batch.vectors {
             .Single(_) | .MultiDense(_) => (),
             .Named(all) => for (_, list) in all.items { for v in list { if needs_model(v) { fail no_model() } } },
-            .Document(_) | .Image(_) | .Object(_) => fail no_model(),
+            .Document(_) => fail unnamed("Document", "is not supported in top-level batch vectors"),
+            .Image(_) => fail unnamed("Image", "is not supported in top-level batch vectors"),
+            .Object(_) => fail unnamed("Object", "is not supported in top-level batch vectors"),
         },
+    }
+}
+
+/// What a model makes of a text or a picture needs a name in some requests.
+@cold
+priv fn unnamed(what: str, why: str) -> Failure { Failure { kind: .Inference, why: "Direct $what processing $why. Use named vectors." } }
+
+/// The same for new vectors of points that are there.
+pub fn check_models_for(points: [blooddb.api.PointVectors]) fails { Failure } {
+    for p in points { if p.vector is .Named(_) { check_model(p.vector)? } }
+    for p in points {
+        match p.vector {
+            .Single(_) | .MultiDense(_) | .Named(_) => (),
+            .Document(_) => fail unnamed("Document", "not supported for PointVectors"),
+            .Image(_) => fail unnamed("Image", "not supported for PointVectors"),
+            .Object(_) => fail unnamed("Object", "not supported for PointVectors"),
+        }
     }
 }
 

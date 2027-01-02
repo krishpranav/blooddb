@@ -56,6 +56,13 @@ fn SlowWatch.hints(w: SlowWatch) -> blooddb.api.IssuesReport {
     blooddb.api.IssuesReport { issues: std.sync.Mutex.with<Vec<blooddb.api.IssueRecord>, Vec<blooddb.api.IssueRecord>>(w.hints, |mut all: Vec<blooddb.api.IssueRecord>| -> Vec<blooddb.api.IssueRecord> { all.clone() }) }
 }
 
+/// The hints about collections that whoever asks may know of.
+fn Server.hints(s: Server, r: Request) -> blooddb.api.IssuesReport {
+    let all = s.watch.hints()
+    if r.visitor.rights is .All(_) { return all }
+    blooddb.api.IssuesReport { issues: [x.clone() for x in all.issues if r.visitor.rights.can_see(x.related_collection ?? "")] }
+}
+
 /// Drops the hints that `is_over` says yes to.
 fn SlowWatch.forget_hints(w: SlowWatch, is_over: |blooddb.api.IssueRecord| -> bool) {
     std.sync.Mutex.with<Vec<blooddb.api.IssueRecord>, ()>(w.hints, |mut all: Vec<blooddb.api.IssueRecord>| -> () { all.retain(|x: blooddb.api.IssueRecord| -> bool { !is_over(x) }) })
@@ -88,7 +95,7 @@ fn Server.note_slow(s: Server, f: Target, r: Request, micros: u64) needs { std.s
     let now = wall_micros()
     let is_hint_wanted = micros >= s.watch.slow_search && name == "query"
     let body = match r.unpacked() { .Ok(text) => text, .Err(_) => { return } }
-    let _ = try s.read(r.path[1], |now_there: blooddb.store.State, collection: str| -> Result<(), blooddb.store.Failure> {
+    let _ = try s.read(blooddb.access.Pass.for_itself(r.path[1]), |now_there: blooddb.store.State, collection: str| -> Result<(), blooddb.store.Failure> {
         if micros >= s.watch.slow_request { s.watch.note(collection, name, body, micros, now) }
         if is_hint_wanted { for hint in hints_for(collection, now_there.schema.fields, body, now) { s.watch.add_hint(hint) } }
         .Ok(())

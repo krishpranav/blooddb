@@ -1,0 +1,119 @@
+/// JSON web tokens, signed with a secret that the server knows.
+namespace blooddb.access
+
+/// A value that can be left out, but not be null.
+@derive(Eq, Show)
+pub enum Given<T> { Nothing, Value(T) }
+
+impl<T: blooddb.json.Read> blooddb.json.Read for Given<T> {
+    fn read(mut r: blooddb.json.Reader, src: [u8]) -> Given<T> fails { blooddb.json.Bad } { .Value(blooddb.json.Read.read<T>(mut r, src)?) }
+    fn absent() -> Option<Given<T>> { .Some(.Nothing) }
+    fn read_list(mut r: blooddb.json.Reader, src: [u8]) -> Vec<Given<T>> fails { blooddb.json.Bad } { blooddb.json.read_items(mut r, src)? }
+}
+
+@derive(blooddb.json.Read, Eq, Show)
+pub struct KeyAndValue { pub key: blooddb.api.Path, pub value: blooddb.api.ValueVariants }
+
+/// A token that only counts as long as there's a point with some values, such as a user who hasn't been removed.
+@derive(blooddb.json.Read, Eq, Show)
+pub struct ValueExists { pub collection: str, pub matches: Vec<KeyAndValue> }
+
+/// What such a point looks like.
+pub fn ValueExists.filter(v: ValueExists) -> blooddb.api.Filter {
+    blooddb.api.Filter.all_of([.Field(blooddb.api.FieldCondition { r#match: .Some(.Value(blooddb.api.MatchValue { value: x.value.clone() })), ..blooddb.api.FieldCondition.about(x.key) }) for x in v.matches])
+}
+
+/// What a token says.
+@derive(blooddb.json.Read, Eq, Show)
+pub struct Claims {
+    /// Who pays for the models that turn texts into vectors.
+    pub sub: Option<str>,
+    /// When it ends, in seconds since 1970.
+    pub exp: Given<u64> = .Nothing,
+    pub access: Given<Rights> = .Nothing,
+    pub value_exists: Option<ValueExists>,
+    /// Who uses it. Only the audit log shows this.
+    pub subject: Option<str>,
+}
+
+/// A key that a token brings along. It's never used, but has to look like one.
+@derive(blooddb.json.Read)
+priv struct KeyInHead {
+    r#use: Option<str>,
+    key_ops: Option<Vec<str>>,
+    alg: Option<str>,
+    kid: Option<str>,
+    x5u: Option<str>,
+    x5c: Option<Vec<str>>,
+    x5t: Option<str>,
+    @blooddb.json.Read(rename: "x5t#S256")
+    x5t_s256: Option<str>,
+}
+
+/// The first part of a token, which says how it's signed.
+@derive(blooddb.json.Read)
+priv struct Head {
+    alg: str,
+    typ: Option<str>,
+    cty: Option<str>,
+    jku: Option<str>,
+    jwk: Option<KeyInHead>,
+    kid: Option<str>,
+    x5u: Option<str>,
+    x5c: Option<Vec<str>>,
+    x5t: Option<str>,
+    @blooddb.json.Read(rename: "x5t#S256")
+    x5t_s256: Option<str>,
+    crit: Option<Vec<str>>,
+    enc: Option<str>,
+    zip: Option<str>,
+    url: Option<str>,
+    nonce: Option<str>,
+    /// Whether the claims are written in base64. There's no other way here.
+    b64: Given<bool> = .Nothing,
+}
+
+/// The only way of signing that counts.
+priv const METHOD: str = "HS256"
+
+/// What a token can turn out to be.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// Nothing that could be a token for this server.
+    Unknown,
+    WronglySigned,
+    Expired,
+    Fine(Claims),
+}
+
+/// So many seconds a token still counts after its end, as not all clocks are right.
+priv const LEEWAY: u64 = 30
+
+priv fn decoded(text: [u8]) -> Option<Vec<u8>> { try std.enc.base64_decode_vec_with(text, .UrlNoPad, .Strict) }
+
+priv fn read_as<T: blooddb.json.Read>(part: [u8]) -> Option<T> {
+    let bytes = decoded(part)?
+    let x: Option<T> = try blooddb.json.parse<T>(bytes)
+    x
+}
+
+/// Whether the head says that the token is signed in the way that counts here, and nothing that the server
+/// would have to know and doesn't.
+priv fn Head.is_fine(h: Head) -> bool {
+    if h.alg != METHOD || h.b64 == .Value(false) { return false }
+    let critical = h.crit ?? { return true }
+    critical.len() == 1 && critical[0] == "b64" && h.b64 == .Value(true)
+}
+
+/// Judges a token. `now`: seconds since 1970. Nothing that it says is looked at before its signature.
+pub fn judge(token: [u8], secret: [u8], now: u64) -> Verdict {
+    let end = std.bytes.rfind_byte(token, '.') ?? { return .Unknown }
+    let middle = std.bytes.rfind_byte(token[0..end], '.') ?? { return .Unknown }
+    let head = read_as<Head>(token[0..middle]) ?? { return .Unknown }
+    if !head.is_fine() { return .Unknown }
+    let signature = decoded(token[end + 1..]) ?? { return .Unknown }
+    if !std.crypto.hmac_sha256_verify(secret, token[0..end], signature) { return .WronglySigned }
+    let claims = read_as<Claims>(token[middle + 1..end]) ?? { return .Unknown }
+    if claims.exp is .Value(until) && until < now.saturating_sub(LEEWAY) { return .Expired }
+    .Fine(claims)
+}

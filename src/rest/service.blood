@@ -32,29 +32,35 @@ pub fn Server.about_service(s: Server, t: ServiceTask, r: Request, mut reply: Re
         }
         .Health => reply.plain("healthz check passed"),
         .Ready => reply.plain("all shards are ready"),
-        .Stacktrace => reply.result(Stacks { threads: [] }),
-        .Logger => reply.result(s.log.config()),
+        .Stacktrace => { r.may_manage()?; reply.result(Stacks { threads: [] }) }
+        .Logger => { r.may_look()?; reply.result(s.log.config()) }
         .SetLogger => {
             let wanted = r.read_plainly<blooddb.api.LoggerConfig>()?
+            r.may_manage()?
             try { s.log.change(wanted)? } catch { blooddb.log.CantLog { why } => fail Refusal.Failed(blooddb.store.service_error(why)) }
             reply.result(true)
         }
-        .Issues => reply.result(s.watch.hints()),
-        .ClearIssues => { s.watch.forget_hints(|_: blooddb.api.IssueRecord| -> bool { true }); reply.result(true) }
-        .Debugger => reply.result(blooddb.api.DebuggerConfig { pyroscope: .None }),
-        .SetDebugger => { let _ = r.read_plainly<blooddb.api.DebugConfigPatch>()?; reply.result(false) }
+        .Issues => reply.result(s.hints(r)),
+        .ClearIssues => { r.may_manage()?; s.watch.forget_hints(|_: blooddb.api.IssueRecord| -> bool { true }); reply.result(true) }
+        .Debugger => { r.may_manage()?; reply.result(blooddb.api.DebuggerConfig { pyroscope: .None }) }
+        .SetDebugger => { let _ = r.read_plainly<blooddb.api.DebugConfigPatch>()?; r.may_manage()?; reply.result(false) }
         .SlowRequests => {
-            let options = Options.of(r.query)
-            reply.result(s.watch.slowest(options.number("limit")? ?? USUAL_SLOW_ONES, options.get("request") ?? ""))
+            let options = Options.of(r.query, [Known { name: "limit", kind: .Number }, Known { name: "request", kind: .Text }])?
+            let most = options.number("limit") ?? USUAL_SLOW_ONES
+            r.may_manage()?
+            reply.result(s.watch.slowest(most, options.get("request") ?? ""))
         }
         .AuditLogs => {
-            let _ = (Options.of(r.query).at_least_one("timeout")?, r.read<blooddb.api.AuditLogRequest>()?)
+            let _ = (r.timeout()?, r.read<blooddb.api.AuditLogRequest>()?)
+            r.may_manage()?
             fail failed(blooddb.store.bad_request("Audit logging is not configured"))
         }
-        .Quotas => reply.result(s.quotas.status()),
+        .Quotas => { r.may_look()?; reply.result(s.quotas.status()) }
         .SetQuotas => {
-            let _ = Options.of(r.query).flag("wait")?
-            if r.read<blooddb.api.UpdateQuotas>()?.config is .Some(c) { if (try s.set_quotas(c)) is .Err(e) { fail failed(e.clone()) } }
+            let _ = r.wait()?
+            let wanted = r.read<blooddb.api.UpdateQuotas>()?
+            r.may_manage()?
+            if wanted.config is .Some(c) { if (try s.set_quotas(c)) is .Err(e) { fail failed(e.clone()) } }
             reply.result(true)
         }
         .Telemetry => s.tell(r, mut reply)?,

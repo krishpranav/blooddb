@@ -1,0 +1,160 @@
+/// Tests for who may do what.
+namespace blooddb.access
+
+priv fn part(json: str) -> str {
+    let bytes: [u8] = json
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn signed(head: str, claims: str, secret: str) -> str {
+    let message = "${part(head)}.${part(claims)}"
+    let key: [u8] = secret
+    let data: [u8] = message
+    let tag = std.crypto.hmac_sha256(key, data)
+    "$message.${std.enc.base64_str(tag, .UrlNoPad)}"
+}
+
+priv fn token(claims: str) -> str { signed("{\"alg\":\"HS256\",\"typ\":\"JWT\"}", claims, "secret") }
+
+priv const NOW: u64 = 1_800_000_000
+
+priv fn judged(text: str) -> Verdict { judge(text, "secret", NOW) }
+
+priv fn is_fine(v: Verdict) -> bool { v is .Fine(_) }
+
+test "a token says what it says only if it's signed with the secret" {
+    // Made by another program: HS256 with the secret `secret`.
+    let known = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2Nlc3MiOiJyIiwic3ViamVjdCI6Im1lIn0.YX5qLRv9cS57l2HfIBt6hs-VhfujAVbEPK2omPWTuEE"
+    let .Fine(c) = judged(known) else { assert false; return }
+    assert c.access == .Value(.All(.Read)) && c.subject == .Some("me") && c.exp == .Nothing
+    assert judge(known, "another", NOW) == .WronglySigned
+    let good = token("{\"access\":\"m\"}")
+    assert is_fine(judged(good)) && judged("${good}A") == .WronglySigned
+    for at in 0..good.len() {
+        // Whatever letter somebody changes, it's not a good token any more.
+        let other = if good.byte(at) == 'B' { "C" } else { "B" }
+        assert !is_fine(judged("${good[0..at]}$other${good[at + 1..]}"))
+    }
+}
+
+test "what isn't a token for this server is none at all" {
+    let fine = "{\"access\":\"m\"}"
+    for head in [
+        "{\"alg\":\"HS512\"}", "{\"alg\":\"none\"}", "{\"alg\":\"hs256\"}", "{\"typ\":\"JWT\"}", "[]", "{", "{\"alg\":\"HS256\",\"kid\":1}",
+        "{\"alg\":\"HS256\",\"crit\":[]}", "{\"alg\":\"HS256\",\"crit\":[\"b64\"]}", "{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"b64\":true}",
+        "{\"alg\":\"HS256\",\"b64\":false}", "{\"alg\":\"HS256\",\"b64\":null}", "{\"alg\":\"HS256\",\"crit\":[\"b64\",\"b64\"],\"b64\":true}",
+    ] { assert judged(signed(head, fine, "secret")) == .Unknown }
+    for head in ["{\"alg\":\"HS256\"}", "{\"alg\":\"HS256\",\"typ\":null,\"more\":[1]}", "{\"alg\":\"HS256\",\"crit\":[\"b64\"],\"b64\":true}"] { assert is_fine(judged(signed(head, fine, "secret"))) }
+    for text in ["", ".", "..", "a.b", "a.b.c", "${token(fine)}.x", "${token(fine)}=", " ${token(fine)}"] { assert judged(text) == .Unknown }
+    for claims in [
+        "{\"access\":null}", "{\"access\":\"w\"}", "{\"access\":[{\"collection\":\"c\",\"access\":\"m\"}]}", "{\"access\":[{\"collection\":\"c\"}]}", "{\"exp\":1.5}", "{\"exp\":\"1\"}", "{\"exp\":-1}",
+        "{\"subject\":1}", "\"m\"", "[\"m\"]", "{\"access\":\"m\"} x", "", "{\"value_exists\":{\"matches\":[]}}", "{\"value_exists\":{\"collection\":\"c\",\"matches\":[{\"key\":\"a\",\"value\":1.5}]}}",
+    ] { assert judged(token(claims)) == .Unknown }
+}
+
+test "a token ends half a minute after the time that it names" {
+    for (end, is_good) in [(NOW + 1, true), (NOW, true), (NOW - 30, true), (NOW - 31, false), (0u64, false), (u64.MAX, true)] {
+        let v = judged(token("{\"access\":\"r\",\"exp\":$end}"))
+        assert if is_good { is_fine(v) } else { v == .Expired }
+    }
+    assert judge(token("{\"exp\":5}"), "other", NOW) == .WronglySigned
+}
+
+priv fn c_is(access: str) -> Rights {
+    let .Fine(c) = judged(token("{\"access\":[{\"collection\":\"c\",\"access\":\"$access\"}]}")) else { assert false; return .Some([]) }
+    match c.access { .Value(r) => r.clone(), .Nothing => .Some([]) }
+}
+
+priv fn allowed(r: Rights, name: str) -> str {
+    std.text.join([match r.refusal(name, need) { .None => "ok", .Some(why) => std.text.split(why, " ")[0].clone() } for need in [Need.Read, .More, .Write, .Change, .Manage]], " ")
+}
+
+test "rights go as far as they say, and no further" {
+    assert allowed(.All(.Manage), "c") == "ok ok ok ok ok"
+    assert allowed(.All(.Read), "c") == "ok ok Global Global Global"
+    assert allowed(c_is("r"), "c") == "ok ok Write Write Write"
+    assert allowed(c_is("rw"), "c") == "ok ok ok ok Manage"
+    assert allowed(c_is("prw"), "c") == "ok Only ok Only Only"
+    for access in ["r", "rw", "prw"] {
+        for other in ["d", "", "C", "cc"] { assert allowed(c_is(access), other) == "Access Access Access Access Access" }
+        assert c_is(access).refusal_of_all(false) == .Some("Global access is required") && c_is(access).refusal_of_all(true) is .Some(_)
+        assert c_is(access).can_see("c") && !c_is(access).can_see("d")
+    }
+    let (all, reading): (Rights, Rights) = (.All(.Manage), .All(.Read))
+    assert all.refusal_of_all(true) is .None && reading.refusal_of_all(false) is .None
+    assert reading.refusal_of_all(true) == .Some("Global manage access is required") && reading.can_see("x")
+    assert c_is("r").refusal("c", .Write) == .Some("Write access to collection c is required")
+    assert c_is("prw").refusal("c", .Change) == .Some("Only points access is allowed for collection c")
+    assert c_is("r").refusal("d", .Read) == .Some("Access to collection d is required")
+}
+
+priv fn nothing_exists(_v: ValueExists) -> Result<bool, blooddb.store.Failure> { .Ok(false) }
+
+priv fn come(w: Wanted, text: Option<str>) -> Result<Visitor, Denied> {
+    let .Some(k) = Keys.of(w) else { return .Ok(Visitor { }) }
+    try k.visitor(text, NOW, nothing_exists)
+}
+
+test "keys open everything, or everything for reading" {
+    let w = Wanted { key: .Some("one"), other_key: .Some("two"), key_for_reading: .Some("three") }
+    for key in ["one", "two"] { assert come(w, .Some(key.clone())) == .Ok(Visitor { proof: .Key }) }
+    assert come(w, .Some("three")) == .Ok(Visitor { rights: .All(.Read), proof: .Key })
+    for key in ["", "On", "onee", "ONE", "one ", "onetwo"] { assert come(w, .Some(key.clone())) == .Err(.Unknown("Invalid API key or JWT")) }
+    assert come(w, .None) == .Err(.Unknown("Must provide an API key or an Authorization bearer token"))
+}
+
+test "without a key there are no doors" {
+    for w in [Wanted { }, Wanted { key: .Some(""), key_for_reading: .Some("") }, Wanted { takes_tokens: true, secret: .Some("secret") }] { assert Keys.of(w) is .None }
+}
+
+test "tokens are signed with the keys, unless there are secrets for that" {
+    let all = token("{\"access\":\"m\"}")
+    let plain = Wanted { key: .Some("secret") }
+    assert come(plain, .Some(all.clone())) == .Err(.Unknown("Invalid API key or JWT"))
+    let with_tokens = Wanted { takes_tokens: true, ..plain.clone() }
+    assert come(with_tokens, .Some(all.clone())) is .Ok(v) && v.proof == .Token && v.rights == .All(.Manage)
+    assert come(Wanted { other_key: .Some("secret"), key: .Some("x"), ..with_tokens.clone() }, .Some(all.clone())) is .Ok(_)
+    // The key for reading signs nothing: whoever has it could make tokens for everything.
+    assert come(Wanted { key: .Some("x"), key_for_reading: .Some("secret"), ..with_tokens.clone() }, .Some(all.clone())) == .Err(.Forbidden("InvalidSignature"))
+    for w in [Wanted { secret: .Some("s"), ..with_tokens.clone() }, Wanted { other_secret: .Some("s"), ..with_tokens.clone() }] { assert come(w, .Some(all.clone())) == .Err(.Forbidden("InvalidSignature")) }
+    assert come(Wanted { key: .Some("x"), other_secret: .Some("secret"), ..with_tokens.clone() }, .Some(all.clone())) is .Ok(_)
+    // An empty secret is the same as none. Otherwise everybody could sign.
+    let empty = Wanted { secret: .Some(""), other_secret: .Some(""), ..with_tokens.clone() }
+    assert come(empty, .Some(signed("{\"alg\":\"HS256\"}", "{}", ""))) == .Err(.Forbidden("InvalidSignature"))
+    assert come(empty, .Some(all.clone())) is .Ok(_)
+}
+
+test "a token has to say what it's good for if the settings want that" {
+    let w = Wanted { key: .Some("secret"), takes_tokens: true }
+    let vague = token("{\"subject\":\"me\",\"sub\":\"payer\"}")
+    assert come(w, .Some(vague.clone())) == .Ok(Visitor { proof: .Token, subject: .Some("me"), sub: .Some("payer"), is_vague: true })
+    assert come(Wanted { needs_access: true, ..w.clone() }, .Some(vague)) == .Err(.Unknown("JWT has no `access` claim, which this server requires"))
+    let twice = "{\"access\":[{\"collection\":\"c\",\"access\":\"r\",\"payload\":{}},{\"collection\":\"c\",\"access\":\"r\"}]}"
+    assert come(w, .Some(token(twice))) == .Err(.Unknown("access[0].payload: The 'payload' constraint is deprecated and should not be usedaccess[1].collection: Collection name should be unique"))
+}
+
+test "a token can depend on a point" {
+    let k = Keys.of(Wanted { key: .Some("secret"), takes_tokens: true, needs_access: true }) ?? { assert false; return }
+    let text = token("{\"access\":\"r\",\"value_exists\":{\"collection\":\"users\",\"matches\":[{\"key\":\"a.b\",\"value\":\"x\"},{\"key\":\"n\",\"value\":3}]}}")
+    let asked = ""
+    let found = try k.visitor(.Some(text.clone()), NOW, |v: ValueExists| -> Result<bool, blooddb.store.Failure> { asked = "${v.collection} ${blooddb.json.to_text(v.filter())}"; .Ok(true) })
+    assert found is .Ok(v) && v.rights == .All(.Read)
+    assert asked == "users {\"must\":[{\"key\":\"a.b\",\"match\":{\"value\":\"x\"}},{\"key\":\"n\",\"match\":{\"value\":3}}]}"
+    for (answer, denied) in [
+        (Result<bool, blooddb.store.Failure>.Ok(false), Denied.Unknown("Invalid JWT, stateful validation failed")),
+        (.Err(blooddb.store.not_found("x")), .Forbidden("Invalid JWT, stateful validation failed")),
+        (.Err(blooddb.store.service_error("x")), .Failed(blooddb.store.service_error("x"))),
+    ] { assert (try k.visitor(.Some(text.clone()), NOW, |_: ValueExists| -> Result<bool, blooddb.store.Failure> { answer.clone() })) == .Err(denied.clone()) }
+}
+
+/// The key in headers with these values.
+priv fn of(own: Option<str>, usual: Option<str>) -> Option<str> {
+    shown_key(|name: str| -> Option<str> { if name == "api-key" { own.clone() } else if name == "authorization" { usual.clone() } else { .None } })
+}
+
+test "the key of its own header comes first" {
+    assert of(.Some("a"), .Some("Bearer b")) == .Some("a") && of(.Some(""), .Some("Bearer b")) == .Some("")
+    assert of(.None, .Some("Bearer b")) == .Some("b") && of(.None, .Some("Bearer ")) == .Some("")
+    for text in ["bearer b", "Bearer", "Basic b", "b", ""] { assert of(.None, .Some(text.clone())) is .None }
+    assert of(.None, .None) is .None
+}

@@ -132,9 +132,15 @@ priv fn check_change_itself(r: blooddb.api.UpdateOperation) fails { Failure } {
         .Upsert(x) => { check_payloads(x.upsert)?; check_models(x.upsert)? }
         .SetPayload(x) => check_depth(x.set_payload.payload, x.set_payload.key)?,
         .OverwritePayload(x) => check_depth(x.overwrite_payload.payload, .None)?,
-        .UpdateVectors(x) => for p in x.update_vectors.points { check_model(p.vector)? },
+        .UpdateVectors(x) => check_models_for(x.update_vectors.points)?,
         .Delete(_) | .DeletePayload(_) | .ClearPayload(_) | .DeleteVectors(_) => (),
     }
+}
+
+/// Fails if a change can't be made, as far as that shows without looking at any point.
+pub fn State.look_at(s: State, r: blooddb.api.UpdateOperation) fails { Failure } {
+    check_change_itself(r)?
+    if r is .Upsert(x) { check_sizes(x.upsert, s.schema)? }
 }
 
 /// Changes points. `full`: why nothing more can be stored, if that's so. Only deleting points is

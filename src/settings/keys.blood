@@ -1,0 +1,71 @@
+/// What's wrong with the settings about keys, in Qdrant's words.
+namespace blooddb.settings
+
+/// Tokens are signed with SHA-256. Shorter secrets are easier to guess than its sums.
+priv const GOOD_SECRET: u64 = 32
+
+priv fn is_set(text: Option<str>) -> bool { text is .Some(t) && t != "" }
+
+/// Keys and secrets that are there without having anything in them. That's how it looks if somebody wanted one and
+/// its variable is empty.
+priv fn Service.empty_ones(s: Service) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, text) in [("api_key", s.api_key.clone()), ("alt_api_key", s.alt_api_key.clone()), ("read_only_api_key", s.read_only_api_key.clone())] {
+        if text == .Some("") { out.push("Service $name is set but empty, it is treated as unset and authentication may be disabled") }
+    }
+    for (name, text) in [("jwt_secret", s.jwt_secret.clone()), ("alt_jwt_secret", s.alt_jwt_secret.clone())] {
+        if text == .Some("") { out.push("Service $name is set but empty, it is treated as unset") }
+    }
+    out
+}
+
+/// The name of the first secret for tokens that's too short.
+priv fn Service.short_secret(s: Service, has_own: bool) -> Option<str> {
+    let all = if has_own { [("jwt_secret", s.jwt_secret.clone()), ("alt_jwt_secret", s.alt_jwt_secret.clone())] } else { [("api_key", s.api_key.clone()), ("alt_api_key", s.alt_api_key.clone())] }
+    for (name, text) in all { if text is .Some(t) && t != "" && t.len() < GOOD_SECRET { return .Some(name.clone()) } }
+    .None
+}
+
+/// What whoever runs the server should know about its keys.
+pub fn Service.key_troubles(s: Service) -> Vec<str> {
+    let out = s.empty_ones()
+    let signs = is_set(s.api_key) || is_set(s.alt_api_key)
+    let (is_open, has_own) = (!signs && !is_set(s.read_only_api_key), is_set(s.jwt_secret) || is_set(s.alt_jwt_secret))
+    if !(s.jwt_rbac ?? false) {
+        if has_own { out.push("Service JWT secret is configured, but `service.jwt_rbac` is not enabled, so it is ignored") }
+        if s.jwt_require_access_claim == .Some(true) { out.push("`service.jwt_require_access_claim` is enabled, but `service.jwt_rbac` is not enabled, so it has no effect") }
+        return out
+    }
+    if is_open && has_own {
+        out.push("JWT RBAC and a JWT secret are configured, but no API key is set; authentication is disabled and JWT RBAC is not enabled")
+    } else if is_open || !(has_own || signs) {
+        out.push("JWT RBAC configured but no API key set, JWT RBAC is not enabled")
+    } else if s.short_secret(has_own) is .Some(name) {
+        out.push("It is highly recommended to make `$name` at least $GOOD_SECRET bytes long when JWT RBAC is enabled")
+    }
+    out
+}
+
+/// The troubles of a server with these settings.
+priv fn troubles(text: str) -> Vec<str> {
+    let s: Option<Service> = try blooddb.json.parse_loosely<Service>("{\"host\":\"h\",\"http_port\":1,\"max_request_size_mb\":1,$text}")
+    (s ?? { return ["unread"] }).key_troubles()
+}
+
+test "settings about keys that don't do what they seem to are noticed" {
+    let long = "0123456789abcdef0123456789abcdef"
+    assert troubles("\"api_key\":\"short\"").len() == 0
+    assert troubles("\"jwt_rbac\":true,\"api_key\":\"$long\"").len() == 0
+    assert troubles("\"jwt_rbac\":true,\"api_key\":\"short\",\"jwt_secret\":\"$long\"").len() == 0
+    assert troubles("\"api_key\":\"\",\"jwt_secret\":\"\"") == [
+        "Service api_key is set but empty, it is treated as unset and authentication may be disabled", "Service jwt_secret is set but empty, it is treated as unset",
+    ]
+    assert troubles("\"jwt_rbac\":true") == ["JWT RBAC configured but no API key set, JWT RBAC is not enabled"]
+    assert troubles("\"jwt_rbac\":true,\"read_only_api_key\":\"x\"") == ["JWT RBAC configured but no API key set, JWT RBAC is not enabled"]
+    assert troubles("\"jwt_rbac\":true,\"alt_jwt_secret\":\"$long\"") == ["JWT RBAC and a JWT secret are configured, but no API key is set; authentication is disabled and JWT RBAC is not enabled"]
+    assert troubles("\"jwt_rbac\":true,\"api_key\":\"$long\",\"alt_api_key\":\"short\"") == ["It is highly recommended to make `alt_api_key` at least 32 bytes long when JWT RBAC is enabled"]
+    assert troubles("\"jwt_rbac\":true,\"api_key\":\"short\",\"jwt_secret\":\"$long\",\"alt_jwt_secret\":\"1234567890123456789012345678901\"") == ["It is highly recommended to make `alt_jwt_secret` at least 32 bytes long when JWT RBAC is enabled"]
+    assert troubles("\"jwt_secret\":\"x\",\"jwt_require_access_claim\":true") == [
+        "Service JWT secret is configured, but `service.jwt_rbac` is not enabled, so it is ignored", "`service.jwt_require_access_claim` is enabled, but `service.jwt_rbac` is not enabled, so it has no effect",
+    ]
+}
