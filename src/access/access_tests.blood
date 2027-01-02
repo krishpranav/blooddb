@@ -52,6 +52,19 @@ test "what isn't a token for this server is none at all" {
     ] { assert judged(token(claims)) == .Unknown }
 }
 
+test "what comes along in a token has to look right, even if nobody needs it" {
+    let fine = "{\"access\":\"m\"}"
+    for more in [
+        "\"jwk\":{\"kty\":\"oct\",\"k\":\"AAAA\"}", "\"jwk\":null,\"kid\":null", "\"x5c\":[\"a\"],\"x5t#S256\":\"b\",\"jku\":\"c\"", "\"enc\":\"x\",\"zip\":\"y\",\"nonce\":\"z\"", "\"other\":1,\"other\":2",
+    ] { assert is_fine(judged(signed("{\"alg\":\"HS256\",$more}", fine, "secret"))) }
+    for more in [
+        "\"jwk\":\"x\"", "\"jwk\":{\"kid\":1}", "\"jwk\":{\"x5c\":\"a\"}", "\"x5c\":\"a\"", "\"x5c\":[1]", "\"x5t#S256\":1", "\"url\":{}", "\"alg\":\"HS256\"", "\"crit\":\"b64\"", "\"b64\":1",
+    ] { assert judged(signed("{\"alg\":\"HS256\",$more}", fine, "secret")) == .Unknown }
+    // Some claims may be null, and some have to be left out instead.
+    for claims in ["{\"sub\":null,\"subject\":null,\"value_exists\":null}", "{\"more\":[1],\"more\":2}", "{}"] { assert is_fine(judged(token(claims))) }
+    for claims in ["{\"exp\":null}", "{\"access\":null}", "{\"access\":\"r\",\"access\":\"r\"}", "{\"exp\":1,\"exp\":2}"] { assert judged(token(claims)) == .Unknown }
+}
+
 test "a token ends half a minute after the time that it names" {
     for (end, is_good) in [(NOW + 1, true), (NOW, true), (NOW - 30, true), (NOW - 31, false), (0u64, false), (u64.MAX, true)] {
         let v = judged(token("{\"access\":\"r\",\"exp\":$end}"))

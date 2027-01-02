@@ -257,12 +257,33 @@ test "whoever may only read hears first what else is wrong with a change" {
         ] {
             for who in [reader.clone(), writer.clone()] { assert ask_with(s, who, method, "/collections/c/$address", quoted(body)) == why }
         }
+        // What a model would have to make of something needs a name, whatever it is.
+        for (kind, what) in [("text", "Document"), ("image", "Image"), ("object", "Object")] {
+            let thing = "{'$kind':'x','model':'m'}"
+            for who in [reader.clone(), writer.clone()] {
+                assert ask_with(s, who, .Put, "/collections/c/points/vectors", quoted("{'points':[{'id':1,'vector':$thing}]}")) == "400 Direct $what processing not supported for PointVectors. Use named vectors."
+                assert ask_with(s, who, .Put, "/collections/c/points", quoted("{'batch':{'ids':[1],'vectors':[$thing]}}")) == "400 Direct $what processing is not supported in top-level batch vectors. Use named vectors."
+            }
+        }
         // What's wrong with the second one only shows once the first one is made.
         assert ask_with(s, reader, .Post, "/collections/c/points/batch", quoted("{'operations':[{'delete':{'points':[1]}},{'upsert':{'points':[{'id':1,'vector':{'b':[1]}}]}}]}")) == refused
         for who in [blooddb.access.Rights.All(.Read), only("d", .Write)] { assert std.text.starts_with(ask_with(s, who, .Post, "/collections/c/points/delete", "{\"points\":[1]}"), "403 ") }
         assert ask_with(s, .All(.Read), .Post, "/collections/gone/points/delete", "{\"points\":[1]}") == "404 Not found: Collection `gone` doesn't exist!"
         assert ask_with(s, only("d", .Write), .Post, "/collections/gone/points/delete", "{\"points\":[1]}") == "403 Forbidden: Access to collection gone is required"
         assert std.text.contains(ask(s, .Post, "/collections/c/points/count", "{}"), "\"count\":5")
+    }
+}
+
+test "strangers can't fill the list of collections that are counted" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = locked(with_tokens())
+        defer s.release_with({ move x => x.close() })
+        for name in ["guess", "c"] { assert std.text.starts_with(said(s, get("/collections/$name", "")), "HTTP/1.1 401 ") }
+        assert std.text.starts_with(said(s, get("/collections/known", "api-key: $KEY\r\n")), "HTTP/1.1 404 ")
+        let told = said(s, get("/telemetry?details_level=3&per_collection=true", "api-key: $KEY\r\n"))
+        assert !std.text.contains(told, "guess") && std.text.contains(told, "\"known\"")
+        // They are counted, but nobody is told for which collection.
+        assert std.text.contains(told, "\"401\"")
     }
 }
 
