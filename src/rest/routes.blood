@@ -80,7 +80,7 @@ priv fn label_of(method: http.Method, address: u32) -> u32 {
 }
 
 /// The address of a label.
-priv fn Routes.address(r: Routes, label: u32) -> view str from { r } { r.addresses[label.to_u64() / METHODS.len()] }
+fn Routes.address(r: Routes, label: u32) -> view str from { r } { r.addresses[label.to_u64() / METHODS.len()] }
 
 /// The method and the address of a label, like `GET /collections/{collection_name}`.
 pub fn Routes.label(r: Routes, label: u32) -> (str, str) { (http.method_name(METHODS[label.to_u64() % METHODS.len()]), "${r.address(label)}") }

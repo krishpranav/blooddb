@@ -1,0 +1,103 @@
+/// Who sends a request, and what it may do.
+namespace blooddb.rest
+
+/// Lets a request through to a collection if whoever sent it may do there what it needs. Nothing else gives a
+/// way to a collection, so no request can forget to ask.
+fn Request.pass(r: Request, name: str, need: blooddb.access.Need) -> blooddb.access.Pass fails { Refusal } {
+    match r.visitor.rights.pass(name, need) { .Ok(p) => p, .Err(why) => fail failed(blooddb.store.forbidden(why)) }
+}
+
+/// Lets a change through. Whoever may read a collection but not change it hears first what else is wrong with the change,
+/// which `look` finds out, like from Qdrant.
+fn Server.pass_to_change(s: Server, r: Request, name: str, need: blooddb.access.Need, look: |blooddb.store.Collection| -> Result<(), blooddb.store.Failure>) -> blooddb.access.Pass needs { std.sys.Fs } fails { Refusal } {
+    let why = match r.visitor.rights.pass(name, need) { .Ok(p) => return p, .Err(why) => why }
+    let seen = try s.store.with<Result<(), blooddb.store.Failure>>(r.pass(name, .Read)?.name(), look)
+    match move seen {
+        .Ok(.Ok(_)) => fail failed(blooddb.store.forbidden(why)),
+        .Ok(.Err(e)) => fail failed(move e),
+        .Err(e) => fail failed(move e),
+    }
+}
+
+/// The same for a search that looks things up in `others` too.
+fn Request.pass_to_search(r: Request, name: str, others: Vec<str>) -> blooddb.access.Pass fails { Refusal } {
+    let p = r.pass(name, .Read)?
+    for other in others { let _ = r.pass(other, .Read)? }
+    p
+}
+
+priv fn Request.check_all(r: Request, is_managing: bool) fails { Refusal } {
+    if r.visitor.rights.refusal_of_all(is_managing) is .Some(why) { fail failed(blooddb.store.forbidden(why)) }
+}
+
+/// Checks that a request may see what's about the whole server.
+fn Request.may_look(r: Request) fails { Refusal } { r.check_all(false)? }
+
+/// Checks that a request may change what's about the whole server, or see what only its owner should.
+fn Request.may_manage(r: Request) fails { Refusal } { r.check_all(true)? }
+
+/// The addresses that are open to everybody, and those where everything below them is.
+priv const OPEN: [str; 2] = ["/", "/healthz"]
+priv const OPEN_BELOW: [str; 2] = ["/readyz", "/livez"]
+
+/// Whether nobody needs a key for an address. `address`: as in the table of all addresses, never as it came.
+fn is_open(address: str) -> bool {
+    for x in OPEN { if address == x { return true } }
+    for x in OPEN_BELOW { if std.text.starts_with(address, x) { return true } }
+    false
+}
+
+/// A header, if it has nothing but plain characters.
+priv fn plain_header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
+    let text = header(rx, head, name)?
+    let bytes: [u8] = text
+    for b in bytes { if (b < ' ' && b != '\t') || b > '~' { return .None } }
+    .Some(text)
+}
+
+priv const SECOND: i64 = 1_000_000_000
+
+/// Finds out who sends a request.
+fn Server.admit(s: Server, label: u32, head: http.RequestHead, rx: [u8]) -> blooddb.access.Visitor needs { std.sys.Clock, std.sys.Fs } fails { blooddb.access.Denied } {
+    let .Some(keys) = s.keys else { return blooddb.access.Visitor { } }
+    if is_open(s.routes.address(label)) { return blooddb.access.Visitor { } }
+    let shown = blooddb.access.shown_key(|name: str| -> Option<str> { plain_header(rx, head, name) })
+    let now = (std.sys.Clock.wall().ns / SECOND).to_u64()
+    let v = keys.visitor(shown, now, |wanted: blooddb.access.ValueExists| -> Result<bool, blooddb.store.Failure> { try s.has_point(wanted) })?
+    if v.is_vague { s.warn_of_vague(v) }
+    v
+}
+
+/// Whether there's a point like the one that a token depends on.
+priv fn Server.has_point(s: Server, wanted: blooddb.access.ValueExists) -> bool needs { std.sys.Fs, std.sys.Clock } fails { blooddb.store.Failure } {
+    let (filter, is_there) = (wanted.filter(), false)
+    let done = try s.read(blooddb.access.Pass.for_itself(wanted.collection), |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try { is_there = blooddb.query.has_any(c, filter)? } })
+    match done {
+        .Ok(_) => is_there,
+        .Err(.Failed(f)) => fail f.clone(),
+        .Err(_) => fail blooddb.store.service_error("The point that a token depends on can't be looked up"),
+    }
+}
+
+/// Warnings about tokens that don't say what they're good for come at most this often, in nanoseconds.
+priv const BETWEEN_WARNINGS: u64 = 600_000_000_000
+
+priv fn Server.warn_of_vague(s: Server, v: blooddb.access.Visitor) needs { std.sys.Clock, std.sys.Fs } {
+    // 0 stands for never.
+    let (now, last) = (std.num.max<u64>(std.sys.Clock.now(), 1), s.warned.load(.Relaxed))
+    if last != 0 && now.saturating_sub(last) < BETWEEN_WARNINGS { return }
+    let (is_first, _) = std.sync.Atomic.compare_exchange<u64>(s.warned, last, now, .Relaxed, .Relaxed)
+    if is_first != last { return }
+    let who = if v.subject is .Some(x) { " (subject: $x)" } else { "" }
+    s.log.say(.Warn, blooddb.log.KEYS, "Accepted a JWT without an `access` claim$who and gave it manage access. Add an `access` claim to the token, or set `service.jwt_require_access_claim` to reject such tokens")
+}
+
+/// Appends the answer to somebody who isn't let in. Returns its status.
+fn send_denial(mut tx: std.bytes.Bytes, d: blooddb.access.Denied, from: u64, w: Wish) -> u16 needs { std.sys.Clock } {
+    let plain = Wish { packing: Packing { }, ..w.clone() }
+    match d {
+        .Unknown(why) => { send(mut tx, 401, "", why, plain); 401 }
+        .Forbidden(why) => { send(mut tx, 403, "", why, plain); 403 }
+        .Failed(f) => send_refusal(mut tx, .Failed(f.clone()), from, plain),
+    }
+}

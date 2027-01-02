@@ -168,21 +168,20 @@ fn metrics_of(t: blooddb.api.Telemetry, process: Option<blooddb.machine.Process>
     m.add("app_info", "information about qdrant server", .Gauge, [one([("name", t.app.name.clone()), ("version", t.app.version.clone())], 1)])
     m.add_one("app_status_recovery_mode", "features enabled in qdrant server", 0.0)
     push_collections(mut m, t.collections)
-    m.add_one("cluster_enabled", "is cluster support enabled", if t.cluster.enabled { 1.0 } else { 0.0 })
-    push_answers(mut m, t.requests.rest, "rest")
-    push_answers(mut m, t.requests.grpc, "grpc")
+    if t.cluster is .Some(x) { m.add_one("cluster_enabled", "is cluster support enabled", if x.enabled { 1.0 } else { 0.0 }) }
+    if t.requests is .Some(x) { push_answers(mut m, x.rest, "rest"); push_answers(mut m, x.grpc, "grpc") }
     if t.hardware is .Some(x) { push_hardware(mut m, x.collection_data.items) }
     if t.memory is .Some(x) { push_memory(mut m, x) }
-    push_quota(mut m, t.quota.exceeded)
+    if t.quota is .Some(x) { push_quota(mut m, x.exceeded) }
     if process is .Some(x) { push_process(mut m, x) }
     m
 }
 
 fn Server.measure(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { Refusal } {
-    let o = Options.of(r.query)
-    let is_hidden = o.flag("anonymize")? ?? false
-    let by_collection = o.flag("per_collection")? ?? false
+    let o = Options.of(r.query, [Known { name: "anonymize", kind: .Flag }, Known { name: "per_collection", kind: .Flag }, Known { name: "timeout", kind: .Number }])?
+    let (is_hidden, by_collection) = (o.flag("anonymize") ?? false, o.flag("per_collection") ?? false)
     let _ = o.at_least_one("timeout")?
+    r.may_look()?
     let t = s.telemetry(Question { level: blooddb.store.SHARDS_TOO, is_hidden, by_collection, is_for_metrics: true })
     reply.unwrapped(TEXT)
     reply.body.push_bytes(metrics_of(t, blooddb.machine.process_now(), s.birth.prefix).text().view_of())

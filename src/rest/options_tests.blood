@@ -1,0 +1,50 @@
+/// Tests for the options at the end of an address.
+namespace blooddb.rest
+
+priv const ALL_KINDS: [Known; 6] = [
+    Known { name: "wait", kind: .Flag }, Known { name: "timeout", kind: .Number }, Known { name: "limit", kind: .Nonzero },
+    Known { name: "ordering", kind: .Ordering }, Known { name: "consistency", kind: .Consistency }, Known { name: "with", kind: .Text },
+]
+
+/// What's answered to an address that ends with `query`, or nothing if it's fine.
+priv fn mistake_in(query: str) -> str {
+    match try Options.of(query, ALL_KINDS) {
+        .Ok(_) => "",
+        .Err(.Unreadable { status, why }) => "$status $why",
+        .Err(_) => "another refusal",
+    }
+}
+
+test "options are what they have to be, or the address is refused" {
+    let start = "400 Deserialize error in query parameters: "
+    for fine in ["", "&&", "wait=true&timeout=0&limit=1&ordering=weak&consistency=all&with=", "ordering=medium", "ordering=strong", "timeout=%2B5", "timeout=18446744073709551615", "consistency", "consistency=3", "consistency=majority", "consistency=quorum", "with=a%20b"] {
+        assert mistake_in(fine) == ""
+    }
+    for bad in ["wait", "wait=", "wait=True", "wait=1", "%77ait=no"] { assert mistake_in(bad) == "${start}provided string was not `true` or `false`" }
+    for bad in ["timeout=x", "timeout=-1", "timeout=1.5", "timeout=+", "limit= 1"] { assert mistake_in(bad) == "${start}invalid digit found in string" }
+    for bad in ["timeout", "timeout=", "limit"] { assert mistake_in(bad) == "${start}cannot parse integer from empty string" }
+    assert mistake_in("timeout=18446744073709551616") == "${start}number too large to fit in target type"
+    assert mistake_in("limit=0") == "${start}invalid value: integer `0`, expected a nonzero u64"
+    assert mistake_in("ordering=Weak") == "${start}unknown variant `Weak`, expected one of `weak`, `medium`, `strong`"
+    for bad in ["0", "x", "ALL", "-1"] { assert mistake_in("consistency=$bad") == "${start}failed to deserialize read consistency query parameter value '$bad'" }
+}
+
+test "only the first mistake in an address is told, and only in what it knows" {
+    let start = "400 Deserialize error in query parameters: "
+    assert mistake_in("other=x&wait=x&timeout=x") == "${start}provided string was not `true` or `false`"
+    assert mistake_in("timeout=x&wait=x") == "${start}invalid digit found in string"
+    assert mistake_in("wait=true&wait=true&timeout=x") == "${start}duplicate field `wait`"
+    assert mistake_in("timeout=x&wait=true&wait=true") == "${start}invalid digit found in string"
+    // What nobody knows may come as often as it likes.
+    assert mistake_in("other=1&other=2&Wait=x") == ""
+    assert (try Options.plainly("limit=0", ALL_KINDS)) is .Err(.Plain { status: 400, why }) && why == "Query deserialize error: invalid value: integer `0`, expected a nonzero u64"
+}
+
+test "options are read after they were checked" {
+    let .Ok(o) = (try Options.of("timeout=7&wait=false&with=a%26b&more=1", ALL_KINDS)) else { assert false; return }
+    assert o.number("timeout") == .Some(7) && o.flag("wait") == .Some(false) && o.get("with") == .Some("a&b")
+    assert o.number("limit") is .None && o.flag("ordering") is .None && o.get("consistency") is .None
+    assert (try o.at_least_one("timeout")) is .Ok(.Some(7)) && (try o.at_least_one("limit")) is .Ok(.None)
+    let .Ok(zero) = (try Options.of("timeout=0", ALL_KINDS)) else { assert false; return }
+    assert (try zero.at_least_one("timeout")) is .Err(.Unreadable { status: 422, why }) && why == "Validation error in query parameters: [timeout: value 0 invalid, must be 1 or larger]"
+}

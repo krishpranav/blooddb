@@ -15,11 +15,14 @@ priv const POINTS: str = r#"{"points": [
 priv fn quoted(text: str) -> str { text.replace("'", "\"") }
 
 /// The answer to a request: its result, or why there is none.
-priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+priv fn ask(s: Server, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } { ask_with(s, .All(.Manage), method, address, body) }
+
+/// The answer to somebody who may not do everything.
+priv fn ask_with(s: Server, rights: blooddb.access.Rights, method: http.Method, address: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let parts = std.text.split(address, "?")
     let query: str = if parts.len() > 1 { parts[1].clone() } else { "" }
     let reply = Reply.new()
-    let done = try s.answer(Request { method, path: parts_of(parts[0]), query, body: std.bytes.of_str(body) }, mut reply)
+    let done = try s.answer(Request { method, path: parts_of(parts[0]), query, body: std.bytes.of_str(body), visitor: blooddb.access.Visitor { rights: rights.clone() } }, mut reply)
     match done {
         .Ok(_) => std.text.from_utf8_lossy(reply.body.view_of()[if reply.is_wrapped { START.len() } else { 0 }..]),
         .Err(.NoPath) => "no path",

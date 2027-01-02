@@ -51,6 +51,8 @@ struct Question {
     /// Whether answers are counted for each collection too.
     by_collection: bool,
     is_for_metrics: bool = false,
+    /// What whoever asks may know of.
+    rights: blooddb.access.Rights = .All(.Read),
 }
 
 /// From this level on, more is told than what's most important, and from that one on also the settings of the
@@ -129,7 +131,7 @@ priv fn Server.requests_shown(s: Server, counted: Vec<blooddb.watch.Entry>, q: Q
 priv fn usage_of(all: blooddb.json.Named<blooddb.api.HardwareUsage>, name: str) -> blooddb.api.HardwareUsage { if all.get(name) is .Some(x) { x.to_owned() } else { blooddb.api.HardwareUsage { } } }
 
 /// The time that requests about each collection took, and how much they wrote.
-priv fn Server.hardware_shown(s: Server, counted: [blooddb.watch.Entry], mask: blooddb.watch.Mask) -> blooddb.api.HardwareTelemetry needs { std.sys.Fs } {
+priv fn Server.hardware_shown(s: Server, counted: [blooddb.watch.Entry], mask: blooddb.watch.Mask, rights: blooddb.access.Rights) -> blooddb.api.HardwareTelemetry needs { std.sys.Fs } {
     let all: blooddb.json.Named<blooddb.api.HardwareUsage> = blooddb.json.Named.none()
     for e in counted {
         if e.name == "" { continue }
@@ -141,7 +143,7 @@ priv fn Server.hardware_shown(s: Server, counted: [blooddb.watch.Entry], mask: b
         all.set(name, blooddb.api.HardwareUsage { vector_io_write: vectors, payload_io_write: payloads, ..x })
     }
     let collection_data: blooddb.json.Named<blooddb.api.HardwareUsage> = blooddb.json.Named.none()
-    for (name, x) in all.items { collection_data.set(mask.name(name), x) }
+    for (name, x) in all.items { if rights.can_see(name) { collection_data.set(mask.name(name), x) } }
     blooddb.api.HardwareTelemetry { collection_data }
 }
 
@@ -155,25 +157,31 @@ fn Server.telemetry(s: Server, q: Question) -> blooddb.api.Telemetry needs { std
     let mask = if q.is_hidden { blooddb.watch.Mask.with(s.birth.id.lo) } else { blooddb.watch.Mask.none() }
     let (wall, has_details) = (wall_micros(), q.level >= DETAILS)
     let counted = s.tallies.entries()
-    let wanted = blooddb.store.Wanted { level: q.level, mask, dates: blooddb.watch.Dates.new(mask, std.perf.now_ns(), wall), peer: s.peer, is_for_metrics: q.is_for_metrics }
+    let sees_all = q.rights.refusal_of_all(false) is .None
+    let wanted = blooddb.store.Wanted { level: q.level, mask, dates: blooddb.watch.Dates.new(mask, std.perf.now_ns(), wall), peer: s.peer, is_for_metrics: q.is_for_metrics, only: q.rights.names() }
     blooddb.api.Telemetry {
         id: mask.uuid(s.birth.id),
         app: s.app_shown(has_details, mask),
         collections: s.store.report(wanted),
-        cluster: blooddb.api.ClusterTelemetry { config: some_if(q.level >= CLUSTER, blooddb.api.ClusterConfigTelemetry { }) },
-        requests: s.requests_shown(counted, q, mask, blooddb.watch.Dates.new(mask, std.sys.Clock.now(), wall)),
-        memory: if has_details { .Some(memory_shown(s.quotas.resident() ?? 0)) } else { .None },
-        hardware: if has_details { .Some(s.hardware_shown(counted, mask)) } else { .None },
+        cluster: some_if(sees_all, blooddb.api.ClusterTelemetry { config: some_if(q.level >= CLUSTER, blooddb.api.ClusterConfigTelemetry { }) }),
+        requests: if sees_all { .Some(s.requests_shown(counted, q, mask, blooddb.watch.Dates.new(mask, std.sys.Clock.now(), wall))) } else { .None },
+        memory: if has_details && sees_all { .Some(memory_shown(s.quotas.resident() ?? 0)) } else { .None },
+        hardware: if has_details { .Some(s.hardware_shown(counted, mask, q.rights)) } else { .None },
         search_pool: some_if(has_details, blooddb.api.SearchPoolTelemetry { mode: "high_cpu", high_cpu_threads: s.birth.workers, high_io_threads: 0 }),
-        quota: s.quotas.exceeded(),
+        quota: if sees_all { .Some(s.quotas.exceeded()) } else { .None },
     }
 }
 
+priv const KNOWN: [Known; 4] = [
+    Known { name: "anonymize", kind: .Flag },
+    Known { name: "per_collection", kind: .Flag },
+    Known { name: "details_level", kind: .Number },
+    Known { name: "timeout", kind: .Number },
+]
+
 fn Server.tell(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { Refusal } {
-    let o = Options.of(r.query)
-    let is_hidden = o.flag("anonymize")? ?? false
-    let level = o.number("details_level")? ?? 0
-    let by_collection = o.flag("per_collection")? ?? false
+    let o = Options.of(r.query, KNOWN)?
+    let (is_hidden, by_collection, level) = (o.flag("anonymize") ?? false, o.flag("per_collection") ?? false, o.number("details_level") ?? 0)
     let _ = o.at_least_one("timeout")?
-    reply.result(s.telemetry(Question { level, is_hidden, by_collection }))
+    reply.result(s.telemetry(Question { level, is_hidden, by_collection, rights: r.visitor.rights.clone() }))
 }

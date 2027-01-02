@@ -58,6 +58,14 @@ still missing is in [PROGRESS.md](PROGRESS.md).
 - **A body that claims to be gzip and isn't** is called `corrupt gzip stream`. In Qdrant the words depend on where the
   reading stopped.
 
+## Keys and tokens
+
+- **Each entry of `access` in a token has to be an object,** as in Qdrant's documentation. Qdrant also takes a list with the same
+  values in the right order.
+- **`alg` in the head of a token has to be a text.** Qdrant also takes `{"HS256": null}`.
+- **The warning about a token without `access`** shows line breaks in its `subject` as `\u{a}`, so that nobody can write
+  lines into the log.
+
 ## Settings and files
 
 - **Nothing is ever sent** to anybody. There's no usage report to switch off.

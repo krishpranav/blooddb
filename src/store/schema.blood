@@ -48,9 +48,12 @@ pub fn Collection.has_index(c: Collection, field: blooddb.api.Path, wanted: Opti
     c.with<bool>(|s: State| -> bool { s.has_index(field, schema) })
 }
 
+@cold
+pub fn no_field_schema() -> Failure { bad_request("Can't auto-detect field type, please specify `field_schema` in the request") }
+
 /// Makes an index for a payload field. One that's there already in the same form stays.
 pub fn Collection.create_index(c: Collection, field: blooddb.api.Path, wanted: Option<blooddb.api.PayloadFieldSchema>) -> Outcome needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
-    let schema = match wanted { .Some(s) => s.normalized(), .None => fail bad_request("Can't auto-detect field type, please specify `field_schema` in the request") }
+    let schema = match wanted { .Some(s) => s.normalized(), .None => fail no_field_schema() }
     check_nested(field, wanted ?? schema)?
     c.replace(|s: State| -> Result<Next, Failure> { try s.with_index(field, schema) })?
 }

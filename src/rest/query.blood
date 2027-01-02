@@ -27,8 +27,8 @@ pub fn Server.about_search(s: Server, t: SearchTask, r: Request, mut reply: Repl
 }
 
 /// Lets `f` read a collection. It also gets the collection's own name, as requests may use another.
-pub fn Server.read(s: Server, name: str, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
-    let done = try s.store.with<Result<(), blooddb.store.Failure>>(name, |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> {
+pub fn Server.read(s: Server, p: blooddb.access.Pass, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
+    let done = try s.store.with<Result<(), blooddb.store.Failure>>(p.name(), |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> {
         c.with<Result<(), blooddb.store.Failure>>(|now: blooddb.store.State| -> Result<(), blooddb.store.Failure> { f(now, c.name) })
     })
     match move done {
@@ -39,8 +39,8 @@ pub fn Server.read(s: Server, name: str, f: |blooddb.store.State, str| -> Result
 }
 
 /// Lets `f` read a collection if the request keeps to its rules.
-pub fn Server.ask<T: blooddb.strict.Limited>(s: Server, w: Wanted<T>, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
-    s.read(w.name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+pub fn Server.ask<T: blooddb.strict.Limited>(s: Server, p: blooddb.access.Pass, w: Wanted<T>, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
+    s.read(p, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
         try {
             blooddb.strict.check<T>(c, w.body, w.timeout, .None)?
             f(c, own)?
@@ -49,8 +49,8 @@ pub fn Server.ask<T: blooddb.strict.Limited>(s: Server, w: Wanted<T>, f: |bloodd
 }
 
 /// The same for several requests that come together.
-pub fn Server.ask_all<T: blooddb.strict.Limited>(s: Server, w: Wanted<Vec<T>>, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
-    s.read(w.name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+pub fn Server.ask_all<T: blooddb.strict.Limited>(s: Server, p: blooddb.access.Pass, w: Wanted<Vec<T>>, f: |blooddb.store.State, str| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
+    s.read(p, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
         try {
             blooddb.strict.check_batch<T>(c, w.body, w.timeout)?
             f(c, own)?
@@ -63,8 +63,22 @@ pub struct Wanted<T> { pub name: str, pub body: T, pub timeout: Option<u64> }
 
 pub fn Request.wanted<T: blooddb.json.Read + blooddb.json.Check>(r: Request) -> Wanted<T> fails { Refusal } {
     let name = r.collection_name()?
-    let options = Options.of(r.query).of_read()?
-    Wanted { name, body: r.read<T>()?, timeout: options.timeout }
+    let timeout = r.read_timeout()?
+    Wanted { name, body: r.read<T>()?, timeout }
+}
+
+/// The collections that searches look things up in.
+priv fn others_of(all: [blooddb.query.Question]) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in all { out.append_move(q.others()) }
+    out
+}
+
+/// The collection that something is looked up in for each group.
+fn lookup_of(lookup: Option<blooddb.api.WithLookupInterface>) -> Vec<str> {
+    let out: Vec<str> = []
+    if lookup is .Some(x) { out.push(match x { .Collection(name) => name.clone(), .WithLookup(l) => l.collection_name.clone() }) }
+    out
 }
 
 priv fn check_all(all: [blooddb.query.Question]) fails { Refusal } {
@@ -75,7 +89,7 @@ priv fn Server.query(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs
     let Wanted { name, body, timeout } = r.wanted<blooddb.api.QueryRequest>()?
     let questions = [blooddb.query.Question.of(move body)].to_vec()
     check_all(questions)?
-    s.read(name, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
+    s.read(r.pass_to_search(name, questions[0].others())?, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> {
         try {
             blooddb.strict.check<blooddb.query.Question>(c, questions[0], timeout, .None)?
             blooddb.query.answer(s.store, c, own, questions, false, .Points, mut reply.body)?
@@ -90,8 +104,9 @@ priv fn Server.query_batch(s: Server, r: Request, mut reply: Reply) needs { std.
     for q in move searches { questions.push(blooddb.query.Question.of(move q)) }
     check_all(questions)?
     let (keeps_going, w) = (on_error is .Some(.FailQuery), Wanted<Vec<blooddb.query.Question>> { name, body: questions, timeout })
+    let p = r.pass_to_search(w.name, others_of(w.body))?
     reply.body.push_byte('[')
-    s.ask_all<blooddb.query.Question>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer(s.store, c, own, w.body, keeps_going, .Points, mut reply.body) })?
+    s.ask_all<blooddb.query.Question>(p, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer(s.store, c, own, w.body, keeps_going, .Points, mut reply.body) })?
     reply.body.push_byte(']')
 }
 
@@ -106,15 +121,17 @@ priv fn Server.query_groups(s: Server, r: Request, mut reply: Reply) needs { std
     let grouped = blooddb.query.GroupQuestion { search: blooddb.query.Question.of_groups(move body), wanted, lookup }
     check_all([grouped.search.clone()])?
     let w = Wanted<blooddb.query.GroupQuestion> { name, body: grouped, timeout }
-    s.ask<blooddb.query.GroupQuestion>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer_groups(s.store, c, own, w.body, mut reply.body) })?
+    let others = w.body.search.others()
+    others.append_move(lookup_of(w.body.lookup))
+    s.ask<blooddb.query.GroupQuestion>(r.pass_to_search(w.name, others)?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer_groups(s.store, c, own, w.body, mut reply.body) })?
 }
 
 priv fn Server.matrix(s: Server, r: Request, form: blooddb.query.MatrixForm, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let w = r.wanted<blooddb.api.SearchMatrixRequest>()?
-    s.ask<blooddb.api.SearchMatrixRequest>(w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_matrix(c, w.body, form, mut reply.body) })?
+    s.ask<blooddb.api.SearchMatrixRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_matrix(c, w.body, form, mut reply.body) })?
 }
 
 priv fn Server.facet(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let w = r.wanted<blooddb.api.FacetRequest>()?
-    s.ask<blooddb.api.FacetRequest>(w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_facet(c, w.body, mut reply.body) })?
+    s.ask<blooddb.api.FacetRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_facet(c, w.body, mut reply.body) })?
 }

@@ -32,14 +32,25 @@ pub fn Server.about_points(s: Server, t: PointTask, r: Request, mut reply: Reply
     }
 }
 
+/// What's wrong with changes before the first of them is made.
+priv fn look_at(c: blooddb.store.Collection, all: [blooddb.api.UpdateOperation], timeout: Option<u64>, memory: Option<u64>) -> Result<(), blooddb.store.Failure> needs { std.sys.Fs } {
+    c.with<Result<(), blooddb.store.Failure>>(|now: blooddb.store.State| -> Result<(), blooddb.store.Failure> {
+        try {
+            for one in all { blooddb.strict.check<blooddb.api.UpdateOperation>(now, one, timeout, memory)? }
+            now.look_at(all[0])?
+        }
+    })
+}
+
 priv fn Server.change_points(s: Server, t: PointTask, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer } fails { Refusal } {
     let name = r.collection_name()?
-    let options = Options.of(r.query).of_change()?
+    let options = r.change_options()?
     let wanted = r.operation(t)?
     // Payloads that are nested too deep are refused before anybody looks for the collection.
     if wanted is .Upsert(x) && (try blooddb.store.check_payloads(x.upsert)) is .Err(e) { fail failed(e.clone()) }
     let (full, memory) = (s.fullness(), s.quotas.memory_percent())
-    let outcome = s.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
+    let p = s.pass_to_change(r, name, .Write, |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> { look_at(c, [wanted.clone()], options.timeout, memory) })?
+    let outcome = s.with<Result<blooddb.store.Outcome, blooddb.store.Failure>>(p, |c: blooddb.store.State| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
         try {
             blooddb.strict.check<blooddb.api.UpdateOperation>(c, wanted, options.timeout, memory)?
             let o = c.update(wanted, full)?
@@ -52,10 +63,13 @@ priv fn Server.change_points(s: Server, t: PointTask, r: Request, mut reply: Rep
 
 priv fn Server.batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer } fails { Refusal } {
     let name = r.collection_name()?
-    let options = Options.of(r.query).of_change()?
+    let options = r.change_options()?
     let wanted = r.read<blooddb.api.UpdateOperations>()?
+    // Nobody asks who may do nothing, and where.
+    if wanted.operations.len() == 0 { reply.result<Vec<blooddb.api.UpdateResult>>([]); return }
     let (full, memory) = (s.fullness(), s.quotas.memory_percent())
-    let done = s.with<Result<Vec<blooddb.api.UpdateResult>, blooddb.store.Failure>>(name, |c: blooddb.store.State| -> Result<Vec<blooddb.api.UpdateResult>, blooddb.store.Failure> {
+    let p = s.pass_to_change(r, name, .Write, |c: blooddb.store.Collection| -> Result<(), blooddb.store.Failure> { look_at(c, wanted.operations, options.timeout, memory) })?
+    let done = s.with<Result<Vec<blooddb.api.UpdateResult>, blooddb.store.Failure>>(p, |c: blooddb.store.State| -> Result<Vec<blooddb.api.UpdateResult>, blooddb.store.Failure> {
         try {
             for one in wanted.operations { blooddb.strict.check<blooddb.api.UpdateOperation>(c, one, options.timeout, memory)? }
             let all = c.update_all(wanted, full, options.is_waiting)?
@@ -68,12 +82,12 @@ priv fn Server.batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Cl
 
 priv fn Server.get_point(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let (name, text) = (r.collection_name()?, r.path[3].clone())
-    let options = Options.of(r.query).of_read()?
+    let timeout = r.read_timeout()?
     let id = blooddb.api.PointId.parse(text) ?? { fail failed(blooddb.store.bad_input("Can not recognize ${blooddb.json.in_quotes(text)} as point id")) }
     let is_found = false
-    s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> {
+    s.read(r.pass(name, .Read)?, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> {
         try {
-            blooddb.strict.check_timeout(c, options.timeout)?
+            blooddb.strict.check_timeout(c, timeout)?
             is_found = blooddb.query.write_point(c, id, mut reply.body)?
         }
     })?
@@ -82,7 +96,7 @@ priv fn Server.get_point(s: Server, r: Request, mut reply: Reply) needs { std.sy
 
 priv fn Server.get_points(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let Wanted { name, body, timeout } = r.wanted<blooddb.api.PointRequest>()?
-    s.read(name, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> {
+    s.read(r.pass(name, .Read)?, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> {
         try {
             blooddb.strict.check_timeout(c, timeout)?
             blooddb.query.write_points(c, .None, body, mut reply.body)?
@@ -92,11 +106,11 @@ priv fn Server.get_points(s: Server, r: Request, mut reply: Reply) needs { std.s
 
 priv fn Server.scroll(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let w = r.wanted<blooddb.api.ScrollRequest>()?
-    s.ask<blooddb.api.ScrollRequest>(w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_scroll(c, .None, w.body, mut reply.body) })?
+    s.ask<blooddb.api.ScrollRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.write_scroll(c, .None, w.body, mut reply.body) })?
 }
 
 priv fn Server.count(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock } fails { Refusal } {
     let (w, n) = (r.wanted<blooddb.api.CountRequest>()?, 0u64)
-    s.ask<blooddb.api.CountRequest>(w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try { n = blooddb.query.count_points(c, .None, w.body)? } })?
+    s.ask<blooddb.api.CountRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, _: str| -> Result<(), blooddb.store.Failure> { try { n = blooddb.query.count_points(c, .None, w.body)? } })?
     reply.result(blooddb.api.CountResult { count: n })
 }

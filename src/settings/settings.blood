@@ -53,6 +53,19 @@ pub fn Settings.told(s: Settings) -> blooddb.api.LoggerConfig {
     c
 }
 
+/// What opens the server.
+pub fn Service.access(s: Service) -> blooddb.access.Wanted {
+    blooddb.access.Wanted {
+        key: s.api_key.clone(),
+        other_key: s.alt_api_key.clone(),
+        key_for_reading: s.read_only_api_key.clone(),
+        takes_tokens: s.jwt_rbac ?? false,
+        secret: s.jwt_secret.clone(),
+        other_secret: s.alt_jwt_secret.clone(),
+        needs_access: s.jwt_require_access_claim ?? false,
+    }
+}
+
 priv const MEGABYTE: u64 = 1_048_576
 
 /// How many bytes the body of a request may have.

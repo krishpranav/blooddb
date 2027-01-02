@@ -30,6 +30,13 @@ priv fn discover_of(r: blooddb.api.DiscoverRequest) -> blooddb.query.Discover {
     }
 }
 
+/// The collection that examples are looked up in, if that's another one.
+priv fn place_of(from: Option<blooddb.api.LookupLocation>) -> Vec<str> {
+    let out: Vec<str> = []
+    if from is .Some(x) { out.push(x.collection.clone()) }
+    out
+}
+
 /// Searches as older requests want it, once they're known to keep to the rules.
 priv fn Server.search_these(s: Server, c: blooddb.store.State, own: str, all: [blooddb.api.SearchRequest], mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {
     blooddb.query.answer(s.store, c, own, [question_of(x) for x in all], false, .List, mut reply.body)?
@@ -47,42 +54,46 @@ priv fn Server.discover_these(s: Server, c: blooddb.store.State, own: str, all: 
 
 pub fn Server.search(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let w = r.wanted<blooddb.api.SearchRequest>()?
-    s.ask<blooddb.api.SearchRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.search_these(c, own, [w.body.clone()], mut reply) })?
+    s.ask<blooddb.api.SearchRequest>(r.pass(w.name, .Read)?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.search_these(c, own, [w.body.clone()], mut reply) })?
 }
 
 pub fn Server.recommend(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let w = r.wanted<blooddb.api.RecommendRequest>()?
-    s.ask<blooddb.api.RecommendRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.recommend_these(c, own, [w.body.clone()], mut reply) })?
+    s.ask<blooddb.api.RecommendRequest>(r.pass_to_search(w.name, place_of(w.body.lookup_from))?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.recommend_these(c, own, [w.body.clone()], mut reply) })?
 }
 
 pub fn Server.discover(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let w = r.wanted<blooddb.api.DiscoverRequest>()?
-    s.ask<blooddb.api.DiscoverRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.discover_these(c, own, [w.body.clone()], mut reply) })?
+    s.ask<blooddb.api.DiscoverRequest>(r.pass_to_search(w.name, place_of(w.body.lookup_from))?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.discover_these(c, own, [w.body.clone()], mut reply) })?
 }
 
 /// Writes the answers to several searches as a list.
-priv fn Server.answer_batch<T: blooddb.strict.Limited>(s: Server, w: Wanted<Vec<T>>, mut reply: Reply, f: |blooddb.store.State, str, mut Reply| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
+priv fn Server.answer_batch<T: blooddb.strict.Limited>(s: Server, p: blooddb.access.Pass, w: Wanted<Vec<T>>, mut reply: Reply, f: |blooddb.store.State, str, mut Reply| -> Result<(), blooddb.store.Failure>) needs { std.sys.Fs } fails { Refusal } {
     reply.body.push_byte('[')
-    s.ask_all<T>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { f(c, own, mut reply) })?
+    s.ask_all<T>(p, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { f(c, own, mut reply) })?
     reply.body.push_byte(']')
 }
 
 pub fn Server.search_batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let Wanted { name, body, timeout } = r.wanted<blooddb.api.SearchRequestBatch>()?
     let w = Wanted<Vec<blooddb.api.SearchRequest>> { name, body: body.searches, timeout }
-    s.answer_batch<blooddb.api.SearchRequest>(w, mut reply, |c: blooddb.store.State, own: str, mut to: Reply| -> Result<(), blooddb.store.Failure> { try s.search_these(c, own, w.body, mut to) })?
+    s.answer_batch<blooddb.api.SearchRequest>(r.pass(w.name, .Read)?, w, mut reply, |c: blooddb.store.State, own: str, mut to: Reply| -> Result<(), blooddb.store.Failure> { try s.search_these(c, own, w.body, mut to) })?
 }
 
 pub fn Server.recommend_batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let Wanted { name, body, timeout } = r.wanted<blooddb.api.RecommendRequestBatch>()?
     let w = Wanted<Vec<blooddb.api.RecommendRequest>> { name, body: body.searches, timeout }
-    s.answer_batch<blooddb.api.RecommendRequest>(w, mut reply, |c: blooddb.store.State, own: str, mut to: Reply| -> Result<(), blooddb.store.Failure> { try s.recommend_these(c, own, w.body, mut to) })?
+    let others: Vec<str> = []
+    for x in w.body { others.append_move(place_of(x.lookup_from)) }
+    s.answer_batch<blooddb.api.RecommendRequest>(r.pass_to_search(w.name, others)?, w, mut reply, |c: blooddb.store.State, own: str, mut to: Reply| -> Result<(), blooddb.store.Failure> { try s.recommend_these(c, own, w.body, mut to) })?
 }
 
 pub fn Server.discover_batch(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let Wanted { name, body, timeout } = r.wanted<blooddb.api.DiscoverRequestBatch>()?
     let w = Wanted<Vec<blooddb.api.DiscoverRequest>> { name, body: body.searches, timeout }
-    s.answer_batch<blooddb.api.DiscoverRequest>(w, mut reply, |c: blooddb.store.State, own: str, mut to: Reply| -> Result<(), blooddb.store.Failure> { try s.discover_these(c, own, w.body, mut to) })?
+    let others: Vec<str> = []
+    for x in w.body { others.append_move(place_of(x.lookup_from)) }
+    s.answer_batch<blooddb.api.DiscoverRequest>(r.pass_to_search(w.name, others)?, w, mut reply, |c: blooddb.store.State, own: str, mut to: Reply| -> Result<(), blooddb.store.Failure> { try s.discover_these(c, own, w.body, mut to) })?
 }
 
 pub fn Server.search_groups(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
@@ -94,12 +105,14 @@ pub fn Server.search_groups(s: Server, r: Request, mut reply: Reply) needs { std
         wanted: blooddb.query.Grouping { field: q.group_by.clone(), limit: q.limit.to_u64(), size: q.group_size.to_u64() },
         lookup: q.with_lookup.clone(),
     }
-    s.ask<blooddb.api.SearchGroupsRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer_groups(s.store, c, own, grouped, mut reply.body) })?
+    s.ask<blooddb.api.SearchGroupsRequest>(r.pass_to_search(w.name, lookup_of(q.with_lookup))?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try blooddb.query.answer_groups(s.store, c, own, grouped, mut reply.body) })?
 }
 
 pub fn Server.recommend_groups(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
     let w = r.wanted<blooddb.api.RecommendGroupsRequest>()?
-    s.ask<blooddb.api.RecommendGroupsRequest>(w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.groups_like(c, own, w.body, mut reply) })?
+    let others = place_of(w.body.lookup_from)
+    others.append_move(lookup_of(w.body.with_lookup))
+    s.ask<blooddb.api.RecommendGroupsRequest>(r.pass_to_search(w.name, others)?, w, |c: blooddb.store.State, own: str| -> Result<(), blooddb.store.Failure> { try s.groups_like(c, own, w.body, mut reply) })?
 }
 
 priv fn Server.groups_like(s: Server, c: blooddb.store.State, own: str, q: blooddb.api.RecommendGroupsRequest, mut reply: Reply) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { blooddb.store.Failure } {

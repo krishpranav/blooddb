@@ -88,7 +88,7 @@ impl blooddb.json.Read for DebugConfigPatch {
         if kind is .Text { let _ = r.text(src)?; fail r.bad("invalid type: unit variant, expected newtype variant") }
         if !(kind is .Object) { fail r.bad_next(src, NO_VALUE) }
         r.open_object(src, "a map")?
-        if r.peek(src) != '"' { fail r.bad_next(src, NO_VALUE) }
+        if r.peek(src) != '"' { fail r.bad_next(src, if r.is_at_end(src) { "EOF while parsing an object" } else { NO_VALUE }) }
         let name = std.text.from_utf8_lossy(r.next_name(src)? ?? "")
         if name != "pyroscope" { fail r.bad("unknown variant `$name`, expected `pyroscope`") }
         r.take_colon(src)?

@@ -7,15 +7,19 @@ pub struct Telemetry {
     pub id: std.Uuid,
     pub app: AppTelemetry,
     pub collections: CollectionsTelemetry,
-    pub cluster: ClusterTelemetry,
-    pub requests: RequestsTelemetry,
+    /// This, the requests and the quota are only for those who may see everything.
+    @blooddb.json.Read(omit: true)
+    pub cluster: Option<ClusterTelemetry>,
+    @blooddb.json.Read(omit: true)
+    pub requests: Option<RequestsTelemetry>,
     @blooddb.json.Read(omit: true)
     pub memory: Option<MemoryTelemetry>,
     @blooddb.json.Read(omit: true)
     pub hardware: Option<HardwareTelemetry>,
     @blooddb.json.Read(omit: true)
     pub search_pool: Option<SearchPoolTelemetry>,
-    pub quota: QuotaTelemetry,
+    @blooddb.json.Read(omit: true)
+    pub quota: Option<QuotaTelemetry>,
 }
 
 @derive(blooddb.json.Write, Eq, Show)

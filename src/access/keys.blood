@@ -1,0 +1,136 @@
+/// The keys of a server, and who comes with which one.
+namespace blooddb.access
+
+/// What the settings say about keys.
+@derive(Eq)
+pub struct Wanted {
+    pub key: Option<str> = .None,
+    /// Counts like the first one, so that programs can change from one to the other.
+    pub other_key: Option<str> = .None,
+    pub key_for_reading: Option<str> = .None,
+    pub takes_tokens: bool = false,
+    /// What tokens are signed with. Without any, it's the keys.
+    pub secret: Option<str> = .None,
+    pub other_secret: Option<str> = .None,
+    /// Whether tokens have to say what they are good for. Otherwise one that doesn't say it may do everything.
+    pub needs_access: bool = false,
+}
+
+/// The keys that open the server.
+pub struct Keys {
+    priv keys: Vec<str>,
+    priv key_for_reading: Option<str>,
+    priv secrets: Vec<str>,
+    priv needs_access: bool,
+}
+
+priv fn given(text: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if text is .Some(t) && t != "" { out.push(t.clone()) }
+    out
+}
+
+priv fn both(a: Option<str>, b: Option<str>) -> Vec<str> {
+    let out = given(a)
+    out.append_move(given(b))
+    out
+}
+
+/// Without any key everybody may do everything, whatever the settings say about tokens.
+pub fn Keys.of(w: Wanted) -> Option<Keys> {
+    let (keys, reading) = (both(w.key, w.other_key), given(w.key_for_reading))
+    if keys.len() + reading.len() == 0 { return .None }
+    let own = both(w.secret, w.other_secret)
+    let secrets: Vec<str> = if !w.takes_tokens { [] } else if own.len() > 0 { own } else { keys.clone() }
+    .Some(Keys { keys, key_for_reading: if reading.len() > 0 { .Some(reading[0].clone()) } else { .None }, secrets, needs_access: w.needs_access })
+}
+
+/// How somebody showed who they are.
+@derive(Copy, Eq, Show)
+pub enum Proof { None, Key, Token }
+
+/// Whoever sent a request.
+@derive(Eq, Show)
+pub struct Visitor {
+    pub rights: Rights = .All(.Manage),
+    pub proof: Proof = .None,
+    /// Who it is, if a token says so.
+    pub subject: Option<str> = .None,
+    /// Whose models turn texts into vectors, if a token says so.
+    pub sub: Option<str> = .None,
+    /// Whether the token should have said what it's good for.
+    pub is_vague: bool = false,
+}
+
+/// Why a request isn't even looked at.
+@derive(Eq, Show)
+pub enum Denied {
+    /// The key is missing or wrong.
+    Unknown(str),
+    /// The token isn't good any more, or wasn't made for this server.
+    Forbidden(str),
+    Failed(blooddb.store.Failure),
+}
+
+priv const NOT_FOUND: str = "Invalid JWT, stateful validation failed"
+
+/// Compares keys without telling by the time it takes how much of one is right.
+priv fn is_same(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    std.crypto.ct_eq(x, y)
+}
+
+/// Finds out who comes with `text`. `now`: seconds since 1970. `exists`: whether there's a point as a token wants
+/// it. It's only asked about tokens that are signed.
+pub fn Keys.visitor(k: Keys, text: Option<str>, now: u64, exists: |ValueExists| -> Result<bool, blooddb.store.Failure>) -> Visitor fails { Denied } {
+    let shown = text ?? { fail Denied.Unknown("Must provide an API key or an Authorization bearer token") }
+    // All are compared, so that nobody learns from the time which one it was.
+    let is_key = false
+    for key in k.keys { is_key = is_same(key, shown) || is_key }
+    if is_key { return Visitor { proof: .Key } }
+    if k.key_for_reading is .Some(key) && is_same(key, shown) { return Visitor { rights: .All(.Read), proof: .Key } }
+    let (good, why): (Option<Claims>, Option<Denied>) = (.None, .None)
+    for secret in k.secrets {
+        let (found, trouble): (Option<Claims>, Option<Denied>) = match judge(shown, secret, now) {
+            .Unknown => (.None, .None),
+            .WronglySigned => (.None, .Some(.Forbidden("InvalidSignature"))),
+            .Expired => (.None, .Some(.Forbidden("ExpiredSignature"))),
+            .Fine(c) => match trouble_of(c) { "" => (.Some(c.clone()), .None), words => (.None, .Some(.Unknown(words.clone()))) },
+        }
+        if good is .None { good = found }
+        if why is .None { why = trouble }
+    }
+    if good is .Some(c) { return k.holder(c, exists)? }
+    fail why ?? .Unknown("Invalid API key or JWT")
+}
+
+priv fn trouble_of(c: Claims) -> str { match c.access { .Value(r) => r.trouble(), .Nothing => "" } }
+
+/// Who holds a token that's fine in itself.
+priv fn Keys.holder(k: Keys, c: Claims, exists: |ValueExists| -> Result<bool, blooddb.store.Failure>) -> Visitor fails { Denied } {
+    if c.value_exists is .Some(wanted) {
+        match exists(wanted) {
+            .Ok(true) => (),
+            .Ok(false) => fail Denied.Unknown(NOT_FOUND),
+            .Err(e) => { if e.kind == .NotFound { fail Denied.Forbidden(NOT_FOUND) }; fail Denied.Failed(e.clone()) }
+        }
+    }
+    match c.access {
+        .Value(rights) => Visitor { rights: rights.clone(), proof: .Token, subject: c.subject.clone(), sub: c.sub.clone() },
+        .Nothing => {
+            if k.needs_access { fail Denied.Unknown("JWT has no `access` claim, which this server requires") }
+            Visitor { proof: .Token, subject: c.subject.clone(), sub: c.sub.clone(), is_vague: true }
+        }
+    }
+}
+
+priv const BEARER: str = "Bearer "
+
+/// The key or token in the headers of a request. `header`: the text of a header, if it's there and plain ASCII.
+pub fn shown_key(header: |str| -> Option<str>) -> Option<str> {
+    if header("api-key") is .Some(key) { return .Some(key.clone()) }
+    let text = header("authorization")?
+    if !std.text.starts_with(text, BEARER) { return .None }
+    .Some(text[BEARER.len()..].clone())
+}
