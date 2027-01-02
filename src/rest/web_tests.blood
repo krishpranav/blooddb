@@ -1,0 +1,167 @@
+/// Tests of what requests look like on the wire: pages of other sites, compressed bodies, bodies that are too long.
+namespace blooddb.rest
+
+/// A server that takes bodies of at most 1000 bytes.
+priv fn narrow(has_pages: bool) -> std.sync.Shared<Server> needs { std.sys.Clock, std.sys.Random } {
+    std.sync.Shared.new<Server>(Server.new(Setup { processors: 2, has_pages, most_body: 1000 }))
+}
+
+/// What comes back on a connection on which `text` is sent, and whether the connection is closed then.
+priv fn wire(server: std.sync.Shared<Server>, text: [u8]) -> (Vec<u8>, bool) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let config = http.Config { max_body: 1000 }
+    let c = http.Conn.open(config, 0)
+    c.rx.push_bytes(text)
+    provide { Answers(server, 0) } { http.received_handler_service(mut c, config, http.Now { ms: 0, date: http.date_header(std.time.Timestamp { ns: 0 }) }) }
+    (c.tx.view_of().to_vec(), c.phase() is .Writing { keep: false, .. })
+}
+
+/// The same for a text, with an exclamation mark at the end if the connection is closed, and without what is always the same.
+priv fn said(server: std.sync.Shared<Server>, text: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let (answer, is_closed) = wire(server, text)
+    let lines = [line.clone() for line in std.text.split(std.text.from_utf8_lossy(answer), "\r\n") if !std.text.starts_with(line, "date: Thu, 01 Jan 1970")]
+    "${std.text.join(lines, "|")}${if is_closed { "!" } else { "" }}"
+}
+
+priv const VARY: str = "vary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+priv const ALLOWED: str = "access-control-allow-methods: GET, CONNECT, DELETE, TRACE, PUT, POST, PATCH, OPTIONS, HEAD"
+
+/// A browser's question about `path`. `more`: further headers.
+priv fn question(path: str, more: str) -> str { "OPTIONS $path HTTP/1.1\r\nhost: here\r\n$more\r\n" }
+
+test "browsers hear that pages of other sites may send requests" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = narrow(true)
+        defer s.release_with({ move x => x.close() })
+        let fine = "HTTP/1.1 200 OK|content-length: 0|$VARY"
+        let page = "origin: http://page.example\r\n"
+        let back = "|access-control-allow-origin: http://page.example"
+        assert said(s, question("/collections", "${page}access-control-request-method: PUT\r\n")) == "$fine$back|$ALLOWED||"
+        assert said(s, question("/nowhere", "access-control-request-method: GET\r\n")) == "$fine|$ALLOWED||"
+        assert said(s, question("/collections", "access-control-request-method: GET\r\naccess-control-request-headers: a, B\r\n")) == "$fine|$ALLOWED|access-control-allow-headers: a, B||"
+        // Unknown methods are refused, but what can't be a method isn't a question at all.
+        assert said(s, question("/collections", "${page}access-control-request-method: BREW\r\n")) == "HTTP/1.1 400 Bad Request|content-length: 31||Requested method is not allowed"
+        let wrong = "HTTP/1.1 405 Method Not Allowed|content-length: 0|$VARY"
+        for strange in ["G T", "", "G(T"] { assert said(s, question("/collections", "${page}access-control-request-method: $strange\r\n")) == "$wrong$back|allow: GET||" }
+        assert said(s, question("/collections", "")) == "$wrong|allow: GET||"
+        // Other methods answer as always, but tell the page that it may read the answer.
+        assert said(s, "PUT /nowhere HTTP/1.1\r\nhost: here\r\n${page}access-control-request-method: GET\r\n\r\n") == "HTTP/1.1 404 Not Found|content-length: 0|$VARY$back||"
+    }
+}
+
+test "pages of other sites can be kept out" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = narrow(false)
+        defer s.release_with({ move x => x.close() })
+        let page = "host: here\r\norigin: http://page.example\r\naccess-control-request-method: GET\r\n\r\n"
+        assert said(s, "OPTIONS /collections HTTP/1.1\r\n$page") == "HTTP/1.1 405 Method Not Allowed|content-length: 0|allow: GET||"
+        assert said(s, "GET /nowhere HTTP/1.1\r\n$page") == "HTTP/1.1 404 Not Found|content-length: 0||"
+        assert said(s, "GET /nowhere HTTP/1.1\r\nhost: here\r\naccept-encoding: identity;q=0\r\n\r\n") == "HTTP/1.1 406 Not Acceptable|content-length: 23|vary: Accept-Encoding||br, gzip, deflate, zstd"
+    }
+}
+
+/// The lines before the body of an answer, and the body unpacked.
+priv fn opened_up(answer: [u8]) -> (str, str) {
+    let split = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
+    let head = std.text.from_utf8_lossy(answer[..split])
+    let (coding, length) = (Coding.Plain, 0u64)
+    for line in std.text.lines(head) {
+        if std.text.starts_with(line, "content-encoding: ") { coding = coding_of(line[18..]) }
+        if std.text.starts_with(line, "content-length: ") { length = std.num.parse_u64(std.text.trim(line[16..])) ?? 0 }
+    }
+    let body = answer[split + 4..]
+    if body.len() != length { return (head, "wrong length") }
+    match unpack(body, coding, 1_000_000) { .Ok(text) => (head, std.text.from_utf8_lossy(text)), .Err(_) => (head, "broken") }
+}
+
+priv fn packed_get(path: str, accept: str) -> str { "GET $path HTTP/1.1\r\nhost: here\r\naccept-encoding: $accept\r\n\r\n" }
+
+test "long answers are packed for those who ask for it" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = narrow(true)
+        defer s.release_with({ move x => x.close() })
+        for i in 0..12 { assert std.text.starts_with(said(s, "PUT /collections/a-collection-with-a-rather-long-name-$i HTTP/1.1\r\nhost: here\r\ncontent-length: 2\r\n\r\n{}"), "HTTP/1.1 200 OK|") }
+        for c in PACKED {
+            let (answer, _) = wire(s, packed_get("/metrics", c.name()))
+            let (head, body) = opened_up(answer)
+            assert std.text.contains(head, "content-encoding: ${c.name()}") && std.text.contains(head, "vary: accept-encoding, Origin, Access-Control-Request-Method, Access-Control-Request-Headers")
+            assert std.text.contains(body, "collections_total 12") && answer.len() < body.len() / 2
+        }
+        // The list of collections is short, so it's only packed if nothing else will do.
+        for (accept, is_packed) in [("gzip", false), ("gzip, identity;q=0", true)] {
+            let (answer, _) = wire(s, packed_get("/collections", accept))
+            let (head, body) = opened_up(answer)
+            assert std.text.contains(head, "content-encoding: gzip") == is_packed && std.text.contains(body, "a-rather-long-name-11")
+        }
+        let (plain, _) = wire(s, packed_get("/metrics", "*"))
+        let (head, _) = opened_up(plain)
+        assert !std.text.contains(head, "content-encoding") && std.text.contains(head, "\r\n$VARY")
+        // Nothing is carried out for a client that can't be answered.
+        assert said(s, "DELETE /collections/a-collection-with-a-rather-long-name-1 HTTP/1.1\r\nhost: here\r\naccept-encoding: *;q=0\r\n\r\n") == "HTTP/1.1 406 Not Acceptable|content-length: 23|$VARY|vary: Accept-Encoding||br, gzip, deflate, zstd"
+        let (still, _) = wire(s, packed_get("/collections", ""))
+        assert std.text.contains(std.text.from_utf8_lossy(still), "long-name-1\"")
+    }
+}
+
+/// A request with a body that is written as `coding`.
+priv fn packed_request(line: str, coding: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str("$line HTTP/1.1\r\nhost: here\r\ncontent-type: application/json\r\ncontent-encoding: $coding\r\ncontent-length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+/// The status and the body of the answer to it.
+priv fn taken(server: std.sync.Shared<Server>, line: str, coding: str, body: [u8]) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let (answer, _) = wire(server, packed_request(line, coding, body))
+    let (head, text) = opened_up(answer)
+    "${head[9..12]} ${std.text.split(text, ",\"time\"")[0]}"
+}
+
+test "packed requests are unpacked before they are read" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = narrow(true)
+        defer s.release_with({ move x => x.close() })
+        let wanted = std.bytes.of_str("{\"vectors\":{\"size\":2,\"distance\":\"Dot\"}}")
+        for c in PACKED { assert taken(s, "PUT /collections/${c.name()}", c.name(), pack(wanted, c)) == "200 {\"result\":true,\"status\":\"ok\"" }
+        assert taken(s, "PUT /collections/x", "GZIP", pack(wanted, .Gzip)) == "200 {\"result\":true,\"status\":\"ok\""
+        // A coding that nobody knows is no reason to refuse a request that can be read anyway.
+        assert taken(s, "PUT /collections/y", "foo", wanted) == "200 {\"result\":true,\"status\":\"ok\""
+        let broken = "400 {\"status\":{\"error\":\"Error that occur during reading payload: Payload reached EOF before completing: Some(Custom { kind:"
+        assert taken(s, "PUT /collections/z", "gzip", pack(wanted, .Gzip).view_of()[..20]) == "$broken UnexpectedEof, error: \\\"incomplete deflate stream\\\" })\"}"
+        assert taken(s, "PUT /collections/z", "deflate", wanted) == "$broken InvalidInput, error: \\\"corrupt deflate stream\\\" })\"}"
+        assert taken(s, "PUT /collections/z", "gzip", []) == "400 {\"status\":{\"error\":\"Format error in JSON body: EOF while parsing a value at line 1 column 0\"}"
+        let long = pack(std.bytes.of_str("{} ${" ".repeat(1000)}"), .Gzip)
+        assert taken(s, "PUT /collections/z", "gzip", long) == "400 {\"status\":{\"error\":\"JSON payload has exceeded limit (1000 bytes)\"}"
+        // Who needs no body doesn't care about it.
+        assert std.text.starts_with(taken(s, "GET /collections/z", "gzip", wanted), "404 ")
+        assert std.text.starts_with(taken(s, "GET /collections/x", "gzip", wanted), "200 ")
+    }
+}
+
+/// The start of a request with a body of `length` bytes, which doesn't follow.
+priv fn announced(line: str, length: u64) -> str { "$line HTTP/1.1\r\nhost: here\r\ncontent-type: application/json\r\ncontent-length: $length\r\n\r\n" }
+
+test "a body that is too long is refused before it arrives" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = narrow(true)
+        defer s.release_with({ move x => x.close() })
+        let refused = said(s, announced("PUT /collections/x", 1001))
+        assert std.text.starts_with(refused, "HTTP/1.1 400 Bad Request|") && std.text.ends_with(refused, "!") && std.text.contains(refused, "|connection: close|")
+        assert std.text.contains(refused, "||{\"status\":{\"error\":\"JSON payload (1001 bytes) is larger than allowed (limit: 1000 bytes)\"},\"time\":")
+        // One that just fits is waited for.
+        assert said(s, announced("PUT /collections/x", 1000)) == ""
+        // Where the body doesn't matter, the answer is the usual one.
+        assert said(s, announced("GET /nowhere", 1001)) == "HTTP/1.1 404 Not Found|content-length: 0|$VARY|connection: close||!"
+        assert std.text.starts_with(said(s, announced("GET /collections", 5_000_000_000)), "HTTP/1.1 200 OK|")
+    }
+}
+
+test "clients that speak HTTP 1.0 get answers that they understand" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = narrow(false)
+        defer s.release_with({ move x => x.close() })
+        assert said(s, "GET /nowhere HTTP/1.0\r\n\r\n") == "HTTP/1.0 404 Not Found|content-length: 0|connection: close||!"
+        assert said(s, "GET /nowhere HTTP/1.0\r\nconnection: keep-alive\r\n\r\n") == "HTTP/1.0 404 Not Found|content-length: 0|connection: keep-alive||"
+        assert said(s, "GET /nowhere HTTP/1.1\r\nhost: here\r\nconnection: close\r\n\r\n") == "HTTP/1.1 404 Not Found|content-length: 0|connection: close||!"
+        assert said(s, "GET /nowhere HTTP/1.1\r\nhost: here\r\n\r\n") == "HTTP/1.1 404 Not Found|content-length: 0||"
+    }
+}

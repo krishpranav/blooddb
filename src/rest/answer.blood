@@ -33,6 +33,8 @@ priv fn mistake(why: str, time: f64) -> std.bytes.Bytes {
     body
 }
 
+priv const DATE: str = "date"
+
 /// What the first lines of an answer depend on, besides the answer itself.
 pub struct Wish {
     /// The line with the date.
@@ -40,46 +42,97 @@ pub struct Wish {
     pub close: bool,
     /// The web page that asks, if it's one.
     pub origin: Option<str>,
+    /// Whether pages of other sites may ask at all.
+    pub has_pages: bool = true,
+    /// Whether the client speaks HTTP 1.0, where connections are closed unless both sides say otherwise.
+    pub is_old: bool = false,
+    pub packing: Packing = Packing { },
 }
 
-/// Appends the first lines of an answer with a body of `len` bytes. `more`: further lines.
-pub fn send_head(mut tx: std.bytes.Bytes, status: u16, content_type: str, len: u64, more: str, w: Wish) {
-    tx.push_str("HTTP/1.1 ")
+/// What a status means, in Qdrant's words. The HTTP package has newer ones for some, and none for others.
+priv fn reason(status: u16) -> str {
+    match status { 406 => "Not Acceptable", 413 => "Payload Too Large", 422 => "Unprocessable Entity", 507 => "Insufficient Storage", _ => http.reason(status) }
+}
+
+/// Appends the line that tells caches what an answer depends on.
+priv fn push_vary(mut tx: std.bytes.Bytes, coding: Coding, w: Wish) {
+    if coding == .Plain && !w.has_pages { return }
+    tx.push_str("vary: ")
+    if coding != .Plain { tx.push_str(if w.has_pages { "accept-encoding, " } else { "accept-encoding" }) }
+    if w.has_pages { tx.push_str(PAGE_HEADERS) }
+    tx.push_str("\r\n")
+}
+
+/// Appends the first lines of an answer with a body of `len` bytes. `more`: further lines. `coding`: how the body is written.
+pub fn send_head(mut tx: std.bytes.Bytes, status: u16, content_type: str, len: u64, more: str, coding: Coding, w: Wish) {
+    tx.push_str(if w.is_old { "HTTP/1.0 " } else { "HTTP/1.1 " })
     tx.push_u64(status.to_u64())
     tx.push_byte(' ')
-    tx.push_str(http.reason(status))
+    tx.push_str(reason(status))
     tx.push_str("\r\ncontent-length: ")
     tx.push_u64(len)
     if content_type != "" {
         tx.push_str("\r\ncontent-type: ")
         tx.push_str(content_type)
     }
-    tx.push_str("\r\nvary: Origin, Access-Control-Request-Method, Access-Control-Request-Headers\r\n")
-    if w.origin is .Some(page) {
+    tx.push_str("\r\n")
+    if coding != .Plain {
+        tx.push_str("content-encoding: ")
+        tx.push_str(coding.name())
+        tx.push_str("\r\n")
+    }
+    push_vary(mut tx, coding, w)
+    if w.has_pages && w.origin is .Some(page) {
         tx.push_str("access-control-allow-origin: ")
         tx.push_str(page)
         tx.push_str("\r\n")
     }
-    if w.close { tx.push_str("connection: close\r\n") }
+    if w.close { tx.push_str("connection: close\r\n") } else if w.is_old { tx.push_str("connection: keep-alive\r\n") }
     tx.push_str(more)
-    tx.push_bytes(w.date)
+    // All names of headers are small, also this one.
+    if w.date.len() > DATE.len() {
+        tx.push_str(DATE)
+        tx.push_bytes(w.date[DATE.len()..])
+    }
     tx.push_str("\r\n")
 }
 
 /// Appends a whole answer.
-pub fn send(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], w: Wish) {
-    send_head(mut tx, status, content_type, body.len(), "", w)
-    tx.push_bytes(body)
+pub fn send(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], w: Wish) { send_with(mut tx, status, content_type, body, "", w) }
+
+/// The same with further lines at its start.
+priv fn send_with(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8], more: str, w: Wish) {
+    let coding = w.packing.of_answer(body.len())
+    if coding == .Plain {
+        send_head(mut tx, status, content_type, body.len(), more, .Plain, w)
+        tx.push_bytes(body)
+        return
+    }
+    let packed = pack(body, coding)
+    send_head(mut tx, status, content_type, packed.len(), more, coding, w)
+    tx.push_bytes(packed)
+}
+
+/// Appends the answer to a client that takes neither plain nor packed bodies. Returns its status.
+pub fn send_unacceptable(mut tx: std.bytes.Bytes, w: Wish) -> u16 {
+    send_head(mut tx, 406, "", ALL_CODINGS.len(), "vary: Accept-Encoding\r\n", .Plain, w)
+    tx.push_str(ALL_CODINGS)
+    406
 }
 
 const JSON: str = "application/json"
 const TEXT: str = "text/plain; charset=utf-8"
 
+test "every status that the server uses has words" {
+    for status in [200u16, 202, 304, 400, 403, 404, 405, 406, 408, 409, 413, 415, 422, 429, 500, 503, 507] { assert reason(status) != "" }
+    assert reason(507) == "Insufficient Storage" && reason(406) == "Not Acceptable"
+}
+
 /// Appends the answer to a request that got no result. Returns its status.
 pub fn send_refusal(mut tx: std.bytes.Bytes, r: Refusal, from: u64, w: Wish) -> u16 needs { std.sys.Clock } {
     match r {
         .NoPath => { send(mut tx, 404, "", [], w); 404 }
-        .WrongMethod { allowed } => { send_head(mut tx, 405, "", 0, "allow: $allowed\r\n", w); 405 }
+        .WrongMethod { allowed } => { send_head(mut tx, 405, "", 0, "allow: $allowed\r\n", .Plain, w); 405 }
         .Unreadable { status, why } => { send(mut tx, status, JSON, mistake(why, 0.0).view_of(), w); status }
         .Plain { status, why } => { send(mut tx, status, TEXT, why, w); status }
         .Failed(f) => { send_failure(mut tx, f, seconds(from), w); f.kind.status() }
@@ -92,6 +145,5 @@ priv fn send_failure(mut tx: std.bytes.Bytes, f: blooddb.store.Failure, time: f6
     let body = mistake(f.text(), time)
     // Clients are told after how many seconds it's worth another try, if it ever is.
     let more = if f.kind == .RateLimit && f.wait_ms > 0 { "retry-after: ${blooddb.math.steps(f.wait_ms, 1000)}\r\n" } else { "" }
-    send_head(mut tx, status, JSON, body.len(), more, w)
-    tx.push_bytes(body.view_of())
+    send_with(mut tx, status, JSON, body.view_of(), more, w)
 }

@@ -1,0 +1,54 @@
+/// How long the server waits for clients that say nothing.
+namespace blooddb.net
+
+/// How long clients may take, in milliseconds.
+pub struct Patience {
+    /// For the first lines of a request, all in all.
+    pub head: u64 = 5000,
+    /// For the next request after an answer.
+    pub next: u64 = 5000,
+    /// Between two parts of a body. All of it may take as long as it likes.
+    pub body: u64 = 60_000,
+    /// To close the connection after the last answer.
+    pub end: u64 = 5000,
+}
+
+/// What a client is expected to send.
+@derive(Copy, Eq, Show)
+enum Wait { First, Next, Head, Body, End }
+
+fn wait_of(c: http.Conn, has_asked: bool) -> Wait {
+    if c.phase() is .Closing { .. } { return .End }
+    if c.head_checked() { return .Body }
+    if c.rx.len() > c.at { return .Head }
+    if has_asked { .Next } else { .First }
+}
+
+/// How long a client may take for what it's expected to send.
+fn Patience.with(p: Patience, w: Wait) -> u64 {
+    match w { .First | .Head => p.head, .Next => p.next, .Body => p.body, .End => p.end }
+}
+
+/// Whether a client that gets closed is told why: only if it has begun to ask something.
+fn Wait.is_half(w: Wait) -> bool { w == .Head || w == .Body }
+
+/// Since when a client is waited for, after something arrived at `now`. `has_answered`: whether that led to an answer.
+fn next_wait(before: Wait, since: u64, after: Wait, has_answered: bool, now: u64) -> u64 {
+    // Each part of a body counts anew. The parts of a head don't, or one byte a second could keep a connection open forever.
+    if after != before || after == .Body || has_answered { now } else { since }
+}
+
+test "it matters what a client is waited for" {
+    let p = Patience { head: 1, next: 2, body: 3, end: 4 }
+    assert [p.with(w) for w in [Wait.First, .Head, .Next, .Body, .End]] == [1u64, 1, 2, 3, 4].to_vec()
+    assert [w.is_half() for w in [Wait.First, .Head, .Next, .Body, .End]] == [false, true, false, true, false].to_vec()
+}
+
+test "the parts of a head don't buy more time, but those of a body do" {
+    assert next_wait(.Head, 10, .Head, false, 50) == 10
+    assert next_wait(.Body, 10, .Body, false, 50) == 50
+    assert next_wait(.First, 10, .Head, false, 50) == 50
+    assert next_wait(.Head, 10, .Body, false, 50) == 50
+    assert next_wait(.Head, 10, .Head, true, 50) == 50
+    assert next_wait(.End, 10, .End, false, 50) == 10
+}

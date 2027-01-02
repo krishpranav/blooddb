@@ -1,0 +1,92 @@
+/// Short answers to what isn't HTTP.
+namespace blooddb.net
+
+/// The HTTP package uses more kinds of refusals than Qdrant does.
+priv fn usual_status(status: u64) -> u64 { if status == 414 || status == 505 { 400 } else { status } }
+
+/// Appends an answer without a body, after which the connection is closed. `date`: the line with the date.
+fn push_refusal(mut tx: std.bytes.Bytes, status: u64, date: [u8]) {
+    tx.push_str("HTTP/1.1 $status ${http.reason(status.to_u16())}\r\ncontent-length: 0\r\nconnection: close\r\n")
+    tx.push_bytes(date)
+    tx.push_str("\r\n")
+}
+
+/// Appends the answer to a body without a known length that turned out to have more than `most` bytes.
+priv fn push_too_long(mut tx: std.bytes.Bytes, most: u64, date: [u8]) {
+    let body = "{\"status\":{\"error\":\"JSON payload has exceeded limit ($most bytes)\"},\"time\":0.0}"
+    tx.push_str("HTTP/1.1 400 ${http.reason(400)}\r\ncontent-length: ${body.len()}\r\ncontent-type: application/json\r\nconnection: close\r\n")
+    tx.push_bytes(date)
+    tx.push_str("\r\n$body")
+}
+
+priv const START: str = "HTTP/1.1 "
+/// How the HTTP package writes it. All answers of this server have small letters here.
+priv const OF_PACKAGE: str = "\r\nContent-Type: text/plain\r\n"
+
+priv const LENGTH: str = "\r\ncontent-length: "
+priv const END: str = "\r\n\r\n"
+
+/// How long the body is that follows `head`, one of this server's own. Some answers have none.
+priv fn length_in(head: [u8]) -> u64 {
+    let from = std.bytes.find(head, 0, head.len(), LENGTH) + LENGTH.len()
+    if from >= head.len() { return 0 }
+    let to = std.bytes.find(head, from, head.len(), "\r\n")
+    std.num.parse_u64(std.bytes.to_str(head[from..to]) ?? "") ?? 0
+}
+
+/// Where the answer starts that the HTTP package wrote by itself, if there's one from `from` on. This goes from
+/// answer to answer, because a body may contain anything, also what looks like a refusal.
+priv fn own_words_at(tx: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < tx.len() {
+        let end = std.bytes.find(tx, at, tx.len(), END)
+        if end >= tx.len() { return .None }
+        let head = tx[at..end + 2]
+        if std.bytes.find(head, 0, head.len(), OF_PACKAGE) < head.len() { return .Some(at) }
+        at = end.saturating_add(END.len()).saturating_add(length_in(head))
+    }
+    .None
+}
+
+/// Clients of Qdrant get nothing but a number if a request can't be read. So that's what this leaves of an answer
+/// that the HTTP package has written to `tx` after the first `from` bytes.
+fn shorten(mut tx: std.bytes.Bytes, from: u64, most: u64, date: [u8]) {
+    let start = own_words_at(tx.view_of(), from) ?? { return }
+    let digits = start + START.len()
+    let status = std.num.parse_u64(std.bytes.to_str(tx.view_of()[digits..digits + 3]) ?? "") ?? { return }
+    tx.truncate(start)
+    if status == 413 { push_too_long(mut tx, most, date) } else { push_refusal(mut tx, usual_status(status), date) }
+}
+
+priv const DATE: str = "date: today\r\n"
+
+/// What becomes of `text` as the answers of a connection, all but the first `from` bytes of it new.
+priv fn shortened(text: str, from: u64) -> str {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    shorten(mut tx, from, 1000, DATE)
+    tx.into_str_lossy()
+}
+
+/// A refusal as the HTTP package writes it.
+priv fn words(status: str, text: str) -> str { "HTTP/1.1 $status $text\r\nContent-Type: text/plain\r\nContent-Length: ${text.len() + 1}\r\n\r\n$text\n" }
+
+test "what isn't HTTP gets a number and nothing else" {
+    let end = "\r\ncontent-length: 0\r\nconnection: close\r\n$DATE\r\n"
+    assert shortened(words("400", "Bad Request"), 0) == "HTTP/1.1 400 Bad Request$end"
+    assert shortened(words("414", "URI Too Long"), 0) == "HTTP/1.1 400 Bad Request$end"
+    assert shortened(words("505", "HTTP Version Not Supported"), 0) == "HTTP/1.1 400 Bad Request$end"
+    assert shortened(words("431", "Request Header Fields Too Large"), 0) == "HTTP/1.1 431 Request Header Fields Too Large$end"
+    assert std.text.ends_with(shortened(words("413", "Content Too Large"), 0), "$DATE\r\n{\"status\":{\"error\":\"JSON payload has exceeded limit (1000 bytes)\"},\"time\":0.0}")
+}
+
+test "answers of the server stay as they are" {
+    // A text that repeats what the client wrote may look like a refusal.
+    let text = "about ${words("400", "Bad Request")}"
+    let mine = "HTTP/1.1 200 OK\r\ncontent-length: ${text.len()}\r\ncontent-type: text/plain\r\n\r\n$text"
+    assert shortened(mine, 0) == mine && shortened("$mine$mine", 0) == "$mine$mine"
+    let theirs = words("400", "Bad Request")
+    // What was there before isn't looked at, and what the server answered before the refusal stays.
+    assert shortened(theirs, theirs.len()) == theirs
+    assert shortened("$mine$theirs", 0) == "${mine}HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n$DATE\r\n"
+}

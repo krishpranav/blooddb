@@ -22,6 +22,12 @@ pub struct Request {
     /// What follows the question mark, as it came.
     pub query: str,
     pub body: [u8],
+    /// How the body is written.
+    pub coding: Coding = .Plain,
+    /// How long the client says that the body is. If that's more than it may be, the body isn't there.
+    pub length: u64 = 0,
+    /// How long it may be, also when it's unpacked.
+    pub most: u64 = u64.MAX,
     /// Whether the client says that the body is JSON. Only a few addresses care.
     pub is_json: bool = true,
 }
@@ -47,9 +53,29 @@ pub fn parts_of(path: str) -> Vec<str> {
     out
 }
 
+/// Whether the body can be read as it came.
+priv fn Request.is_ready(r: Request) -> bool { r.coding == .Plain && r.length <= r.most }
+
+priv const TOO_LONG: u16 = 413
+
+/// The body unpacked, or a status and why that's not possible.
+fn Request.unpacked(r: Request) -> Result<Vec<u8>, (u16, str)> {
+    if r.length > r.most { return .Err((TOO_LONG, "JSON payload (${r.length} bytes) is larger than allowed (limit: ${r.most} bytes)")) }
+    match unpack(r.body, r.coding, r.most) {
+        .Ok(text) => .Ok(text),
+        .Err(.TooLong) => .Err((TOO_LONG, "JSON payload has exceeded limit (${r.most} bytes)")),
+        .Err(.Broken { why }) => .Err((400, "Error that occur during reading payload: Payload reached EOF before completing: $why")),
+    }
+}
+
 /// Reads the body as a `T` and checks it.
 pub fn Request.read<T: blooddb.json.Read + blooddb.json.Check>(r: Request) -> T fails { Refusal } {
-    let x = try { blooddb.json.parse<T>(r.body)? } catch { e => fail Refusal.Unreadable { status: 400, why: "Format error in JSON body: ${e.describe(r.body)}" } }
+    if r.is_ready() { return read_from<T>(r.body)? }
+    match r.unpacked() { .Ok(text) => read_from<T>(text)?, .Err((_, why)) => fail Refusal.Unreadable { status: 400, why } }
+}
+
+priv fn read_from<T: blooddb.json.Read + blooddb.json.Check>(body: [u8]) -> T fails { Refusal } {
+    let x = try { blooddb.json.parse<T>(body)? } catch { e => fail Refusal.Unreadable { status: 400, why: "Format error in JSON body: ${e.describe(body)}" } }
     let problems = blooddb.json.problems_of(x)
     if problems.len() > 0 { fail Refusal.Unreadable { status: 422, why: "Validation error in JSON body: [${blooddb.json.list_problems(problems)}]" } }
     x
@@ -58,7 +84,12 @@ pub fn Request.read<T: blooddb.json.Read + blooddb.json.Check>(r: Request) -> T 
 /// Reads the body where Qdrant doesn't check it: mistakes are answered with nothing but a text.
 pub fn Request.read_plainly<T: blooddb.json.Read>(r: Request) -> T fails { Refusal } {
     if !r.is_json { fail Refusal.Plain { status: 415, why: "Content type error" } }
-    try { blooddb.json.parse<T>(r.body)? } catch { e => fail Refusal.Plain { status: 400, why: "Json deserialize error: ${e.describe(r.body)}" } }
+    if r.is_ready() { return read_plainly_from<T>(r.body)? }
+    match r.unpacked() { .Ok(text) => read_plainly_from<T>(text)?, .Err((status, why)) => fail Refusal.Plain { status, why } }
+}
+
+priv fn read_plainly_from<T: blooddb.json.Read>(body: [u8]) -> T fails { Refusal } {
+    try { blooddb.json.parse<T>(body)? } catch { e => fail Refusal.Plain { status: 400, why: "Json deserialize error: ${e.describe(body)}" } }
 }
 
 /// The collection of a request.

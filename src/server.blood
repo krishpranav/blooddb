@@ -80,8 +80,8 @@ priv fn watch(mut door: blooddb.net.Door, h: blooddb.net.Hub) needs { std.os.Lib
 pub struct CantStart { pub why: str }
 
 /// Answers requests at `address` until the program is asked to end.
-pub fn serve(move server: blooddb.rest.Server, address: std.sys.SocketAddr, config: http.Config, workers: u64) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { CantStart } {
-    match try blooddb.net.open(address, config) {
+pub fn serve(move server: blooddb.rest.Server, address: std.sys.SocketAddr, config: http.Config, move patience: blooddb.net.Patience, workers: u64) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { CantStart } {
+    match try blooddb.net.open(address, config, move patience) {
         .Err(e) => { server.close(); fail CantStart { why: "Can't listen on ${address.text()}: ${e.kind.message()}" } }
         .Ok(both) => { let (hub, door) = move both; serve_with(move server, move hub, move door, workers) }
     }
