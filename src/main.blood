@@ -28,10 +28,12 @@ priv fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.os.Libc, 
     let address = std.sys.SocketAddr.parse_ip(s.service.host, s.service.http_port) ?? { fail CantStart { why: "`service.host` isn't an address: ${s.service.host}" } }
     std.sys.Stdio.write_out("blooddb 0.1.0, HTTP on ${address.text()}\n")?
     let logger = blooddb.api.LoggerConfig { log_level: s.log_level.clone() }
-    let server = match try blooddb.rest.Server.open(blooddb.rest.Setup { storage: s.storage, logger, processors }) {
+    let wanted = s.service.max_workers ?? 0
+    let workers = if wanted > 0 { wanted } else { processors * 2 }
+    let setup = blooddb.rest.Setup { storage: s.storage, logger, processors, workers, metrics_prefix: s.service.metrics_prefix.clone() ?? "", system: blooddb.machine.System.look() }
+    let server = match try blooddb.rest.Server.open(setup) {
         .Ok(x) => move x,
         .Err(e) => fail CantStart { why: e.text() },
     }
-    let workers = s.service.max_workers ?? 0
-    serve(move server, address, http_config(s.service), if workers > 0 { workers } else { processors * 2 })?
+    serve(move server, address, http_config(s.service), workers)?
 }

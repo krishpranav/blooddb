@@ -1,0 +1,261 @@
+/// Tests for what the server tells about itself.
+namespace blooddb.rest
+
+/// Counts as if clients had sent requests about the collections of [[filled]]. The average of the first two is
+/// 1250: that of 1500, and of what both have on average.
+priv fn counted(s: Server) {
+    let (query, missing) = (s.routes.find(.Post, parts_of("/collections/c/points/query")).label, s.routes.find(.Get, parts_of("/nowhere")).label)
+    s.tallies.add(0, "c", blooddb.watch.Kind { label: query, status: 200 }, 1500, 5_000_000_000)
+    s.tallies.add(1, "c", blooddb.watch.Kind { label: query, status: 200 }, 500, 6_000_000_000)
+    s.tallies.add(0, "gone", blooddb.watch.Kind { label: query, status: 404 }, 100, 6_000_000_000)
+    s.tallies.add(0, "", blooddb.watch.Kind { label: missing, status: 404 }, 1, 6_000_000_000)
+}
+
+/// The names of the outermost values of an object, in their order.
+priv fn keys(text: str) -> Vec<str> {
+    let (out, depth, at): (Vec<str>, u64, u64) = ([], 0, 0)
+    let bytes: [u8] = text
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == '{' || c == '[' { depth = depth + 1 }
+        if c == '}' || c == ']' { depth = depth - 1 }
+        if c != '"' { at = at + 1; continue }
+        let end = std.bytes.find_byte(bytes, at + 1, bytes.len(), '"')
+        if depth == 1 && end + 1 < bytes.len() && bytes[end + 1] == ':' { out.push(text[at + 1..end].clone()) }
+        at = end + 1
+    }
+    out
+}
+
+/// The value with a name, which has to be an object.
+priv fn inner(text: str, name: str) -> str {
+    let bytes: [u8] = text
+    let from = (std.text.find(text, "\"$name\":{") ?? { return "" }) + name.len() + 3
+    let (at, depth) = (from, 0u64)
+    while at < bytes.len() {
+        if bytes[at] == '{' { depth = depth + 1 }
+        if bytes[at] == '}' { depth = depth - 1; if depth == 0 { return text[from..at + 1].clone() } }
+        at = at + 1
+    }
+    ""
+}
+
+test "requests are told apart by the address that they belong to" {
+    let r = Routes.new()
+    for (method, path, method_name, address) in [
+        (http.Method.Get, "/collections/a", "GET", "/collections/{collection_name}"),
+        (http.Method.Post, "/collections/a/points/query", "POST", "/collections/{collection_name}/points/query"),
+        (http.Method.Delete, "/collections/a/index/b", "DELETE", "/collections/{collection_name}/index/{field_name}"),
+        (http.Method.Get, "/collections/a/points/7", "GET", "/collections/{collection_name}/points/{id}"),
+        // The address is there, but not with this method.
+        (http.Method.Patch, "/telemetry", "PATCH", "/telemetry"),
+        (http.Method.Get, "/nowhere", "GET", "unknown"),
+        (http.Method.Post, "/a/b/c/d/e/f/g/h/i/j/k/l", "POST", "unknown"),
+    ] {
+        let label = r.find(method, parts_of(path)).label
+        assert r.label(label) == (method_name.clone(), address.clone())
+        assert r.has_collection(label) == std.text.contains(address, "collection_name")
+    }
+}
+
+test "the more is asked for, the more the server tells" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        let short = ask(s, .Get, "/telemetry", "")
+        assert keys(short) == ["id", "app", "collections", "cluster", "requests", "quota"]
+        assert keys(inner(short, "app")) == ["name", "version", "startup"]
+        assert inner(short, "collections") == "{\"number_of_collections\":1}"
+        assert inner(short, "cluster") == "{\"enabled\":false,\"resharding_enabled\":false}"
+        let one = ask(s, .Get, "/telemetry?details_level=1", "")
+        assert keys(one) == ["id", "app", "collections", "cluster", "requests", "memory", "hardware", "search_pool", "quota"]
+        assert keys(inner(one, "app")) == ["name", "version", "features", "runtime_features", "low_memory_mode", "hnsw_global_config", "system", "startup"]
+        // Five points with two dense vectors, but one of them has only one, and two have a sparse one.
+        assert std.text.contains(one, "\"collections\":[{\"vectors\":11,\"optimizers_status\":\"ok\",\"params\":{")
+        assert std.text.contains(one, "\"snapshots\":[]")
+        assert !std.text.contains(one, "\"shards\"")
+        let two = ask(s, .Get, "/telemetry?details_level=2", "")
+        assert std.text.contains(two, "\"collections\":[{\"id\":\"c\",\"init_time_ms\":")
+        assert std.text.contains(two, "\"rescoring_strategy\":\"auto\"}")
+        assert !std.text.contains(two, "\"shards\"")
+        let three = ask(s, .Get, "/telemetry?details_level=3", "")
+        assert std.text.contains(three, "\"num_points\":5,\"num_vectors\":11,\"num_vectors_by_name\":{\"a\":4,\"b\":5,\"s\":2}")
+        assert std.text.contains(three, "\"consensus\":{\"max_message_queue_size\":100")
+        assert !std.text.contains(three, "\"segments\"")
+        let four = ask(s, .Get, "/telemetry?details_level=4", "")
+        assert std.text.contains(four, "\"index_schema\":{\"g\":{\"data_type\":\"keyword\",\"points\":4},\"n\":{\"data_type\":\"integer\",\"points\":4}")
+        assert std.text.contains(four, "\"indexed_only_excluded_vectors\":{\"a\":0,\"b\":0}")
+        assert std.text.contains(four, "\"log\":[]")
+    }
+}
+
+test "a question that can't be understood is refused" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = Server.new(Setup { processors: 2 })
+        defer s.close()
+        for address in ["/telemetry", "/metrics"] {
+            assert ask(s, .Get, "$address?timeout=0", "") == "422 Validation error in query parameters: [timeout: value 0 invalid, must be 1 or larger]"
+            assert ask(s, .Get, "$address?anonymize=1", "") == "400 Deserialize error in query parameters: provided string was not `true` or `false`"
+            assert ask(s, .Get, "$address?timeout=x", "") == "400 Deserialize error in query parameters: invalid digit found in string"
+        }
+        assert ask(s, .Get, "/telemetry?details_level=-1", "") == "400 Deserialize error in query parameters: invalid digit found in string"
+    }
+}
+
+test "answers are counted for all collections and for each one" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        counted(s)
+        let short = inner(ask(s, .Get, "/telemetry", ""), "rest")
+        assert short == "{\"responses\":{\"GET unknown\":{\"404\":{\"count\":1,\"avg_duration_micros\":1.0}},\"POST /collections/{collection_name}/points/query\":{\"200\":{\"count\":2,\"avg_duration_micros\":1250.0},\"404\":{\"count\":1,\"avg_duration_micros\":100.0}}}}"
+        let long = ask(s, .Get, "/telemetry?details_level=1&per_collection=true", "")
+        assert keys(inner(long, "per_collection_responses")) == ["c", "gone"]
+        assert std.text.contains(long, "\"min_duration_micros\":500.0,\"max_duration_micros\":1500.0,\"total_duration_micros\":2000,\"last_responded\":\"")
+        // What a collection was given counts under its name, and the time under the one that was asked for.
+        assert std.text.contains(long, "\"gone\":{\"cpu\":100,\"payload_io_read\":0,\"payload_io_write\":0,")
+        assert std.text.contains(long, "\"c\":{\"cpu\":2000,")
+        assert !std.text.contains(inner(long, "hardware"), "\"vector_io_write\":0,\"remote_io_cached_read\":0,\"remote_io_non_cached_read\":0},\"gone\"")
+    }
+}
+
+test "a hidden report has no names" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = Server.new(Setup { processors: 2 })
+        defer s.close()
+        assert ask(s, .Put, "/collections/secret_cats", r#"{"vectors": {"secret_a": {"size": 2, "distance": "Dot"}}, "sparse_vectors": {"secret_s": {}}, "metadata": {"secret_key": 1},
+            "strict_mode_config": {"enabled": false, "multivector_config": {"secret_m": {"max_vectors": 3}}, "sparse_config": {"secret_n": {"max_length": 3}}}}"#) == "true"
+        assert std.text.contains(ask(s, .Put, "/collections/secret_cats/index?wait=true", r#"{"field_name": "secret_f", "field_schema": {"type": "text", "stopwords": {"custom": ["secret_word"]}}}"#), "completed")
+        s.tallies.add(0, "secret_dogs", blooddb.watch.Kind { label: s.routes.find(.Get, parts_of("/collections/secret_dogs")).label, status: 404 }, 10, 1)
+        for address in ["/telemetry?details_level=10&per_collection=true", "/metrics?per_collection=true"] {
+            assert std.text.contains(ask(s, .Get, address, ""), "secret_dogs")
+            let hidden = ask(s, .Get, "$address&anonymize=true", "")
+            assert hidden.len() > 1000
+            assert !std.text.contains(hidden, "secret")
+        }
+    }
+}
+
+test "metrics tell the same numbers" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = filled()
+        defer s.close()
+        counted(s)
+        let all = std.text.lines(ask(s, .Get, "/metrics", ""))
+        let wanted = [
+            "app_info{name=\"qdrant\",version=\"$API_VERSION\"} 1", "collections_total 1", "collections_vector_total 11", "collection_vectors{collection=\"c\",vector=\"a\"} 4", "collection_points{id=\"c\"} 5",
+            "collection_active_replicas_min 1", "collection_active_replicas_max 1", "collection_dead_replicas 0", "collection_indexed_only_excluded_points{id=\"c\",vector=\"b\"} 0", "cluster_enabled 0",
+            "rest_responses_total{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"200\"} 2",
+            "rest_responses_total{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"404\"} 1",
+            "rest_responses_avg_duration_seconds{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"200\"} 0.00125",
+            "rest_responses_duration_seconds_bucket{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"200\",le=\"0.001\"} 1",
+            "rest_responses_duration_seconds_count{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"200\"} 2",
+            "collection_hardware_metric_cpu{id=\"c\"} 2000",
+        ]
+        let missing: Vec<str> = [line.clone() for line in wanted if !all.contains(line)]
+        assert std.text.join(missing, "; ") == ""
+        // Nothing about addresses that nobody needs to know of, and nothing about limits that aren't there.
+        for word in ["unknown", "quota_exceeded", "grpc_", ",status=\"404\"} 0.0001"] { assert !all.any(|line: str| -> bool { std.text.contains(line, word) }) }
+        let each = std.text.lines(ask(s, .Get, "/metrics?per_collection=true", ""))
+        assert each.contains("rest_responses_total{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"404\",collection=\"gone\"} 1")
+        assert !each.contains("rest_responses_total{method=\"POST\",endpoint=\"/collections/{collection_name}/points/query\",status=\"200\"} 2")
+    }
+}
+
+test "every kind of number is described once and comes right after that" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = Server.new(Setup { processors: 2, metrics_prefix: "db_", storage: blooddb.store.Storage { quotas: blooddb.api.QuotaConfig { enabled: true, max_resident_memory_percent: .Some(100) } } })
+        defer s.close()
+        counted(s)
+        let (names, now): (std.Set<str>, str) = (std.Set.new(), "")
+        for line in std.text.lines(ask(s, .Get, "/metrics", "")) {
+            let words = std.text.split(line, " ")
+            if words[0] == "#" && words[1] == "HELP" { now = words[2].clone(); assert names.insert(words[2].clone()); continue }
+            if words[0] == "#" { assert words[2] == now; continue }
+            assert std.text.starts_with(line, now)
+        }
+        assert names.contains("db_app_info")
+        assert names.contains("db_quota_exceeded")
+        assert names.len() > 20
+    }
+}
+
+/// The bytes that a number of points with vectors of [[DIM]] numbers takes at least.
+priv fn bytes_of(points: u64) -> u64 { points * DIM * 4 }
+
+@timeout(ms: 120000)
+test "a report about linked vectors names the work in the background, and doesn't copy what it tells of" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let random = std.rand.seeded(1)
+        let c = Cloud.new(mut random)
+        assert ask(s, .Put, "/collections/c", quoted("{'vectors':{'size':${DIM},'distance':'Dot'},'hnsw_config':{'full_scan_threshold':10},'optimizers_config':{'indexing_threshold':10}}")) == "true"
+        assert std.text.contains(ask(s, .Put, "/collections/c/index?wait=true", r#"{"field_name": "k", "field_schema": "integer"}"#), "completed")
+        for i in 0..MANY / BLOCK { assert std.text.contains(post_points(s, c.points(mut random, i * BLOCK, (i + 1) * BLOCK)), "completed") }
+        let before = ask(s, .Get, "/telemetry?details_level=4", "")
+        // The points are in no file yet, or in one without links.
+        assert std.text.contains(before, "\"indexed_only_excluded_vectors\":{\"\":$MANY}")
+        assert !std.text.contains(before, "\"name\":\"indexing\"")
+        assert s.improve_all() > 0
+        let _ = ask(s, .Get, "/telemetry?details_level=4", "")
+        let used = std.perf.heap_bytes()
+        let after = s.telemetry(Question { level: 4, is_hidden: false, by_collection: false })
+        assert std.perf.heap_bytes() - used < bytes_of(MANY) / 8
+        let text = blooddb.json.to_text(after)
+        let wanted = [
+            "\"indexed_only_excluded_vectors\":{\"\":0}", "\"total_optimized_points\":$MANY", "\"name\":\"indexing\",\"uuid\":\"", "\"status\":\"done\"", "\"segment_type\":\"indexed\"", "\"num_indexed_vectors\":$MANY",
+            "\"index\":{\"type\":\"hnsw\",\"options\":{\"m\":16,", "\"field_name\":\"k\",\"index_type\":\"mmap_numeric\",\"points_values_count\":$MANY,\"points_count\":$MANY",
+        ]
+        let missing: Vec<str> = [part.clone() for part in wanted if !std.text.contains(text, part)]
+        assert std.text.join(missing, "; ") == ""
+        let numbers = ask(s, .Get, "/metrics", "")
+        assert std.text.contains(numbers, "collection_running_optimizations{id=\"c\"} 0\n")
+        assert std.text.contains(numbers, "collection_indexed_only_excluded_points{id=\"c\",vector=\"\"} 0\n")
+    }
+}
+
+test "every change of a shard has the next number" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = Server.new(Setup { processors: 2 })
+        defer s.close()
+        assert ask(s, .Put, "/collections/c", r#"{"vectors": {"size": 2, "distance": "Dot"}}"#) == "true"
+        for n in 0u64..3 {
+            assert std.text.contains(ask(s, .Get, "/telemetry?details_level=10", ""), "\"update_queue\":{\"length\":0,\"op_num\":$n}")
+            assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", r#"{"points": [{"id": 1, "vector": [1, 2]}]}"#), "completed")
+        }
+    }
+}
+
+/// What a client gets for a request without a body.
+priv fn served(s: Server, worker: u64, line: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let text = "$line HTTP/1.1\r\nhost: here\r\n\r\n"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head: Option<http.RequestHead> = try http.parse_head(text, text.len())
+    if head is .Some(h) { s.serve(worker, http.WireRequest { head: h, body: std.bytes.Span { off: 0, len: 0 } }, text, "", false, mut out) }
+    out.into_str_lossy()
+}
+
+test "every answer is counted, whatever it says" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = Server.new(Setup { processors: 2, workers: 3 })
+        defer s.close()
+        assert ask(s, .Put, "/collections/c", MADE) == "true"
+        for worker in 0u64..3 { assert std.text.starts_with(served(s, worker, "GET /collections/c"), "HTTP/1.1 200 OK") }
+        assert std.text.starts_with(served(s, 1, "GET /collections/gone?x=1"), "HTTP/1.1 404 ")
+        assert std.text.starts_with(served(s, 1, "POST /collections/c/index"), "HTTP/1.1 405 ")
+        assert std.text.starts_with(served(s, 2, "GET /collections"), "HTTP/1.1 200 OK")
+        assert std.text.starts_with(served(s, 2, "GET /telemetry?timeout=0"), "HTTP/1.1 422 ")
+        let all: Vec<str> = []
+        for e in s.tallies.entries() {
+            let (method, address) = s.routes.label(e.kind.label)
+            all.push("${e.name}: $method $address ${e.kind.status} x${e.summary.count}")
+        }
+        all.sort()
+        assert all == [
+            ": GET /collections 200 x1", ": GET /telemetry 422 x1", "c: GET /collections/{collection_name} 200 x3", "c: POST /collections/{collection_name}/index 405 x1", "gone: GET /collections/{collection_name} 404 x1",
+        ]
+    }
+}

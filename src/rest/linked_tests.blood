@@ -6,25 +6,25 @@ priv const MANY: u64 = 3000
 priv const BLOCK: u64 = 500
 
 /// Vectors around a few centres, like those of texts on a few subjects.
-priv struct Cloud { centres: Vec<Vec<f32>> }
+struct Cloud { centres: Vec<Vec<f32>> }
 
-priv fn Cloud.new(mut random: std.rand.Rng) -> Cloud { Cloud { centres: [[random.normal_f32() for _ in 0..DIM] for _ in 0..30] } }
+fn Cloud.new(mut random: std.rand.Rng) -> Cloud { Cloud { centres: [[random.normal_f32() for _ in 0..DIM] for _ in 0..30] } }
 
 /// One of the vectors as JSON. Some are much longer than others.
-priv fn Cloud.pick(c: Cloud, mut random: std.rand.Rng) -> str {
+fn Cloud.pick(c: Cloud, mut random: std.rand.Rng) -> str {
     let centre = c.centres[random.below(c.centres.len())].clone()
     let length = random.range_f32(0.5, 2.0)
     let parts: Vec<str> = [blooddb.json.to_text<f32>((x + random.normal_f32() * 0.6) * length) for x in centre]
     "[${std.text.join(parts, ",")}]"
 }
 
-priv fn Cloud.points(c: Cloud, mut random: std.rand.Rng, from: u64, to: u64) -> str {
+fn Cloud.points(c: Cloud, mut random: std.rand.Rng, from: u64, to: u64) -> str {
     let all: Vec<str> = [quoted("{'id':$id,'vector':${c.pick(mut random)},'payload':{'k':${random.below(20)}}}") for id in from..to]
     "{\"points\":[${std.text.join(all, ",")}]}"
 }
 
 /// Works in the background until there's nothing left to do.
-priv fn Server.improve_all(s: Server) -> u64 needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
+fn Server.improve_all(s: Server) -> u64 needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } {
     let (n, now) = (0u64, 1_000_000_000u64)
     for _ in 0..4 {
         while s.store.improve(now, u64.MAX) { n = n + 1 }

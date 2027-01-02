@@ -1,0 +1,143 @@
+/// What the segments of a shard tell those who look after the server.
+namespace blooddb.store
+
+/// An identifier that's always the same for the same numbers. `base`: the one of the collection.
+fn derived_uuid(base: std.Uuid, shard: u32, number: u64) -> std.Uuid {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(shard)
+    bytes.push_u64_be(number)
+    let (high, low) = (std.crypto.siphash24(base.hi, base.lo, bytes), std.crypto.siphash24(base.lo, base.hi, bytes))
+    // The marks of a UUID that's made in a way of one's own.
+    std.Uuid { hi: high & 0xFFFF_FFFF_FFFF_0FFF | 0x8000, lo: low & 0x3FFF_FFFF_FFFF_FFFF | 0x8000_0000_0000_0000 }
+}
+
+/// How many vectors with a name a segment has, also those of points that are gone by now.
+fn stored(p: blooddb.shard.Part, spec: blooddb.segment.VectorSpec) -> u64 { if p.table.vectors(spec) is .Some(v) { v.count(p.table) } else { 0 } }
+
+/// How many of them can be found without looking at all of them.
+priv fn indexed(p: blooddb.shard.Part, spec: blooddb.segment.VectorSpec) -> u64 {
+    if spec.form is .Sparse { .. } { return stored(p, spec) }
+    if p.piece.index_of(spec.number) is .Some(at) { return p.piece.indexes[at].count }
+    if p.piece.many_at(spec.number) is .Some(at) { return p.piece.many[at].points }
+    0
+}
+
+/// How many of them belong to points that are gone.
+priv fn stored_in_vain(p: blooddb.shard.Part, spec: blooddb.segment.VectorSpec) -> u64 {
+    let v = p.table.vectors(spec) ?? { return 0 }
+    p.table.gone_rows().count(|row: u32| -> bool { v.slot(row) != blooddb.segment.NOWHERE })
+}
+
+/// How vectors are kept that are only in memory, and those in a file.
+priv const IN_MEMORY: str = "InRamChunkedMmap"
+priv const IN_FILE: str = "Mmap"
+
+priv fn Config.dense_shown(c: Config, p: blooddb.shard.Part, name: str, v: blooddb.api.VectorParams, number: u32) -> blooddb.api.VectorDataConfig {
+    let is_linked = p.piece.index_of(number) is .Some(_) || p.piece.many_at(number) is .Some(_)
+    let h = if c.own_hnsw(name) is .Some(d) { merged_hnsw(c.hnsw_config, d) } else { c.hnsw_config.clone() }
+    let wanted = if v.quantization_config is .Some(_) { v.quantization_config.clone() } else { c.quantization_config.clone() }
+    blooddb.api.VectorDataConfig {
+        size: v.size,
+        distance: v.distance.clone(),
+        storage_type: if p.piece.is_saved { IN_FILE } else { IN_MEMORY },
+        index: if is_linked { .Hnsw(blooddb.api.HnswConfig { ef_construct: .Some(construction(h)), ..h.clone() }) } else { .Plain(blooddb.api.NoOptions { }) },
+        quantization_config: if is_linked { wanted } else { .None },
+        multivector_config: v.multivector_config.clone(),
+        datatype: v.datatype.clone(),
+    }
+}
+
+priv fn sparse_shown(p: blooddb.shard.Part, s: blooddb.api.SparseVectorParams, number: u32) -> blooddb.api.SparseVectorDataConfig {
+    let index_type = if p.piece.sparse_at(number) is .Some(_) { "Mmap" } else { "MutableRam" }
+    let (least, datatype): (Option<u64>, Option<blooddb.api.Datatype>) = if s.index is .Some(x) { (x.full_scan_threshold, x.datatype.clone()) } else { (.None, .None) }
+    blooddb.api.SparseVectorDataConfig { index: blooddb.api.SparseIndexConfig { full_scan_threshold: least, index_type, datatype }, modifier: s.modifier.clone() }
+}
+
+priv fn State.segment_config(s: State, p: blooddb.shard.Part, mask: blooddb.watch.Mask) -> blooddb.api.SegmentConfig {
+    let vector_data: blooddb.json.Named<blooddb.api.VectorDataConfig> = blooddb.json.Named.none()
+    for (name, v) in dense_of(s.config.params.vectors) {
+        if s.schema.vector(name) is .Some(at) { vector_data.set(mask.name(name), s.config.dense_shown(p, name, v, s.schema.vectors[at].number)) }
+    }
+    let sparse: blooddb.json.Named<blooddb.api.SparseVectorDataConfig> = blooddb.json.Named.none()
+    if s.config.params.sparse_vectors is .Some(all) {
+        for (name, v) in all.items { if s.schema.vector(name) is .Some(at) { sparse.set(mask.name(name), sparse_shown(p, v, s.schema.vectors[at].number)) } }
+    }
+    blooddb.api.SegmentConfig { vector_data, sparse_vector_data: if sparse.items.len() > 0 { .Some(sparse) } else { .None } }
+}
+
+/// What Qdrant calls an index in a file that answers the same conditions.
+priv fn index_type(k: blooddb.field.Kind) -> str {
+    match k {
+        .Word | .Uuid => "mmap_map",
+        .Whole { ranges, .. } => if ranges { "mmap_numeric" } else { "mmap_map" },
+        .Float | .Date => "mmap_numeric",
+        .Bool => "mmap_bool",
+        .Place => "mmap_geo",
+        .Text { .. } => "mmap_full_text",
+    }
+}
+
+priv fn field_indexes(o: blooddb.shard.Opened, p: blooddb.shard.Part, mask: blooddb.watch.Mask) -> Vec<blooddb.api.PayloadIndexTelemetry> {
+    let out: Vec<blooddb.api.PayloadIndexTelemetry> = []
+    for f in o.schema.fields {
+        let at = p.piece.field_at(f.mark) ?? { continue }
+        let field_name: Option<str> = if mask.hides() { .None } else { .Some(f.path.text()) }
+        out.push(blooddb.api.PayloadIndexTelemetry { field_name, index_type: index_type(f.kind), points_values_count: mask.number(p.piece.fields[at].pairs), points_count: mask.number(p.piece.fields[at].kept_rows) })
+    }
+    out
+}
+
+/// What a report calls a segment.
+priv fn kind_of(p: blooddb.shard.Part) -> blooddb.api.SegmentType {
+    let indexes = p.piece.indexes.len() + p.piece.many.len() + p.piece.fields.len() + p.piece.sparse.len()
+    if indexes > 0 { .Indexed } else { .Plain }
+}
+
+priv fn segment_info(o: blooddb.shard.Opened, p: blooddb.shard.Part, uuid: std.Uuid, mask: blooddb.watch.Mask) -> blooddb.api.SegmentInfo {
+    let vector_data: blooddb.json.Named<blooddb.api.VectorDataInfo> = blooddb.json.Named.none()
+    let (vectors, found) = (0u64, 0u64)
+    for spec in o.schema.vectors {
+        let (n, m) = (stored(p, spec), indexed(p, spec))
+        vectors = vectors + n
+        found = found + m
+        vector_data.set(mask.name(spec.name), blooddb.api.VectorDataInfo { num_vectors: mask.number(n), num_indexed_vectors: mask.number(m), num_deleted_vectors: mask.number(stored_in_vain(p, spec)) })
+    }
+    let index_schema: blooddb.json.Named<blooddb.api.PayloadIndexInfo> = blooddb.json.Named.none()
+    for f in o.schema.fields {
+        let x = index_info(f.schema, mask.number(values_in(p, f)))
+        // Parameters can have words in them that say what the texts are about.
+        index_schema.set(mask.name(f.path.text()), if mask.hides() { blooddb.api.PayloadIndexInfo { params: .None, ..x } } else { x })
+    }
+    let sizes = p.piece.segment.sizes()
+    blooddb.api.SegmentInfo {
+        uuid: mask.uuid(uuid),
+        segment_type: kind_of(p),
+        num_vectors: mask.number(vectors),
+        num_points: mask.number(p.table.visible_count()),
+        num_indexed_vectors: mask.number(found),
+        num_deleted_vectors: mask.number(p.table.gone_rows().len()),
+        vectors_size_bytes: mask.number(sizes.vectors),
+        payloads_size_bytes: mask.number(sizes.payload_blocks * blooddb.segment.PAYLOAD_BLOCK),
+        index_schema,
+        vector_data,
+    }
+}
+
+/// Everything about the segments of a shard. `shard`: its number.
+fn State.segments(s: State, shard: u32, o: blooddb.shard.Opened, mask: blooddb.watch.Mask) -> Vec<blooddb.api.SegmentTelemetry> {
+    let out: Vec<blooddb.api.SegmentTelemetry> = []
+    for p in o.parts {
+        let uuid = derived_uuid(s.config.uuid ?? std.Uuid.nil(), shard, p.piece.number)
+        let names: Vec<blooddb.api.IndexSearchesTelemetry> = [blooddb.api.IndexSearchesTelemetry { index_name: if mask.hides() { .None } else { .Some(v.name.clone()) } } for v in o.schema.vectors]
+        out.push(blooddb.api.SegmentTelemetry { info: segment_info(o, p, uuid, mask), config: s.segment_config(p, mask), vector_index_searches: names, payload_field_indices: field_indexes(o, p, mask) })
+    }
+    out
+}
+
+test "identifiers of segments stay the same and differ from each other" {
+    let base = std.Uuid { hi: 1, lo: 2 }
+    let id = derived_uuid(base, 3, 4)
+    assert id == derived_uuid(base, 3, 4)
+    for other in [derived_uuid(base, 3, 5), derived_uuid(base, 4, 4), derived_uuid(std.Uuid { hi: 1, lo: 3 }, 3, 4)] { assert other != id }
+    assert id.version() == 8
+}

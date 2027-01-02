@@ -75,14 +75,14 @@ pub fn send(mut tx: std.bytes.Bytes, status: u16, content_type: str, body: [u8],
 const JSON: str = "application/json"
 const TEXT: str = "text/plain; charset=utf-8"
 
-/// Appends the answer to a request that got no result.
-pub fn send_refusal(mut tx: std.bytes.Bytes, r: Refusal, from: u64, w: Wish) needs { std.sys.Clock } {
+/// Appends the answer to a request that got no result. Returns its status.
+pub fn send_refusal(mut tx: std.bytes.Bytes, r: Refusal, from: u64, w: Wish) -> u16 needs { std.sys.Clock } {
     match r {
-        .NoPath => send(mut tx, 404, "", [], w),
-        .WrongMethod { allowed } => send_head(mut tx, 405, "", 0, "allow: $allowed\r\n", w),
-        .Unreadable { status, why } => send(mut tx, status, JSON, mistake(why, 0.0).view_of(), w),
-        .Plain { status, why } => send(mut tx, status, TEXT, why, w),
-        .Failed(f) => send_failure(mut tx, f, seconds(from), w),
+        .NoPath => { send(mut tx, 404, "", [], w); 404 }
+        .WrongMethod { allowed } => { send_head(mut tx, 405, "", 0, "allow: $allowed\r\n", w); 405 }
+        .Unreadable { status, why } => { send(mut tx, status, JSON, mistake(why, 0.0).view_of(), w); status }
+        .Plain { status, why } => { send(mut tx, status, TEXT, why, w); status }
+        .Failed(f) => { send_failure(mut tx, f, seconds(from), w); f.kind.status() }
     }
 }
 

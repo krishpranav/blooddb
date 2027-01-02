@@ -1,0 +1,140 @@
+/// How often something happened and how long it took.
+namespace blooddb.watch
+
+/// Averages are about so many of the latest times.
+priv const LATEST: u64 = 128
+
+/// The average of the averages of each time and so many before it. That's how Qdrant does it.
+priv const SMOOTHED: u64 = 8
+
+/// Up to these times, in microseconds, things are counted together.
+const LIMITS: [u64; 11] = [1000, 5000, 10_000, 20_000, 50_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_000_000, 50_000_000]
+
+/// Counts one kind of thing.
+pub struct Timing {
+    count: u64 = 0,
+    /// All times together, the shortest and the longest. Times are in microseconds.
+    total: u64 = 0,
+    least: u64 = u64.MAX,
+    most: u64 = 0,
+    /// The latest times. Once there are [[LATEST]], the next one replaces the oldest at `oldest`.
+    latest: Vec<u32> = [],
+    oldest: u64 = 0,
+    /// How many times were within each of [[LIMITS]], but not within a smaller one.
+    within: Vec<u64> = [],
+    /// When the last one ended, in the server's own time.
+    last: u64 = 0,
+}
+
+pub fn Timing.new() -> Timing { Timing { } }
+
+/// Counts something that took `micros` and ended at `now`.
+pub fn Timing.add(mut t: Timing, micros: u64, now: u64) {
+    if t.count == 0 { t.within = [0u64 for _ in 0..LIMITS.len()] }
+    t.count = t.count + 1
+    t.total = t.total + micros
+    t.least = std.num.min<u64>(t.least, micros)
+    t.most = std.num.max<u64>(t.most, micros)
+    t.last = now
+    let short = std.num.min<u64>(micros, u32.MAX.to_u64()).to_u32()
+    if t.latest.len() < LATEST { t.latest.push(short) } else { t.latest[t.oldest] = short; t.oldest = (t.oldest + 1) % LATEST }
+    for i in 0..LIMITS.len() { if micros <= LIMITS[i] { t.within[i] = t.within[i] + 1; return } }
+}
+
+priv fn mean(all: [f32]) -> f32 {
+    let sum = 0.0f32
+    for x in all { sum = sum + x }
+    sum / all.len().to_f32()
+}
+
+/// The smoothed average of the latest times.
+priv fn Timing.average(t: Timing) -> f32 {
+    let n = t.latest.len()
+    let all: Vec<f32> = [t.latest[(t.oldest + i) % n].to_f32() for i in 0..n]
+    mean([mean(all[i.saturating_sub(SMOOTHED)..i + 1]) for i in 0..n])
+}
+
+/// What's known about things of one kind. Several of these can be put together.
+@derive(Eq, Show)
+pub struct Summary {
+    pub count: u64,
+    pub average: f32,
+    pub least: u64,
+    pub most: u64,
+    pub total: u64,
+    /// When the last one ended, in the server's own time.
+    pub last: u64,
+    /// How many were within each of the limits. Every limit includes the smaller ones.
+    pub within: Vec<u64>,
+}
+
+/// Nothing if nothing has happened yet.
+pub fn Timing.summary(t: Timing) -> Option<Summary> {
+    if t.count == 0 { return .None }
+    let (within, sum): (Vec<u64>, u64) = ([], 0)
+    for n in t.within { sum = sum + n; within.push(sum) }
+    .Some(Summary { count: t.count, average: t.average(), least: t.least, most: t.most, total: t.total, last: t.last, within })
+}
+
+/// Puts what two threads have counted together.
+pub fn Summary.with(a: Summary, b: Summary) -> Summary {
+    let (n, m) = (a.count.to_f32(), b.count.to_f32())
+    Summary {
+        count: a.count + b.count,
+        average: (a.average * n + b.average * m) / (n + m),
+        least: std.num.min<u64>(a.least, b.least),
+        most: std.num.max<u64>(a.most, b.most),
+        total: a.total + b.total,
+        last: std.num.max<u64>(a.last, b.last),
+        within: [a.within[i] + b.within[i] for i in 0..a.within.len()],
+    }
+}
+
+/// What's counted after each of these times.
+priv fn counted(times: [u64]) -> Summary {
+    let t = Timing.new()
+    for i in 0..times.len() { t.add(times[i], 1000 + i) }
+    t.summary() ?? Summary { count: 0, average: 0.0, least: 0, most: 0, total: 0, last: 0, within: [] }
+}
+
+test "nothing is known before something happens" { assert Timing.new().summary() is .None }
+
+test "times are counted, added up and compared" {
+    let s = counted([70, 1000, 1001, 60_000_000])
+    assert s.count == 4
+    assert s.least == 70
+    assert s.most == 60_000_000
+    assert s.total == 60_002_071
+    assert s.last == 1003
+    // The longest one is beyond all limits.
+    assert s.within == [2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3]
+}
+
+test "averages are smoothed like Qdrant's" {
+    assert counted([1750]).average == 1750.0
+    assert counted([220415, 628379]).average == 322406.0
+    // Each average includes up to eight times before it: 1, 1.5, 2, … 5, then 6.
+    assert counted([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).average == 3.3
+}
+
+test "averages forget old times" {
+    let t = Timing.new()
+    for _ in 0u64..1000 { t.add(1_000_000, 0) }
+    for _ in 0u64..LATEST { t.add(10, 0) }
+    let s = t.summary() ?? { assert false; return }
+    assert s.average == 10.0
+    assert s.most == 1_000_000
+    assert s.count == 1000 + LATEST
+}
+
+test "what two threads count can be put together" {
+    let s = counted([100, 200, 300]).with(counted([2000]))
+    assert s.count == 4
+    assert s.least == 100
+    assert s.most == 2000
+    assert s.total == 2600
+    assert s.last == 1002
+    assert s.average == (counted([100, 200, 300]).average * 3.0 + 2000.0) / 4.0
+    assert s.within[0] == 3
+    assert s.within[1] == 4
+}

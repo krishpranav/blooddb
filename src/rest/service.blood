@@ -57,6 +57,7 @@ pub fn Server.about_service(s: Server, t: ServiceTask, r: Request, mut reply: Re
             if r.read<blooddb.api.UpdateQuotas>()?.config is .Some(c) { if (try s.set_quotas(c)) is .Err(e) { fail failed(e.clone()) } }
             reply.result(true)
         }
-        .Telemetry | .Metrics => fail .NoPath,
+        .Telemetry => s.tell(r, mut reply)?,
+        .Metrics => s.measure(r, mut reply)?,
     }
 }

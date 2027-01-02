@@ -50,6 +50,8 @@ priv fn let_go(move s: std.sync.Shared<State>) needs { std.sys.Fs } { s.release_
 
 pub struct Collection {
     pub name: str,
+    /// How long it took to open or to make it.
+    opening_ms: u64,
     priv now: std.sync.Mutex<std.sync.Shared<State>>,
     /// Held by whoever changes the settings, so that no change gets lost.
     priv changing: std.sync.Mutex<()>,
@@ -61,14 +63,16 @@ fn first_shards(c: Config) -> Vec<u32> { if c.params.sharding_method is .Some(.C
 
 /// An empty collection that's only in memory.
 pub fn Collection.new(name: str, config: Config) -> Collection {
+    let began = std.perf.now_ns()
     let schema = first_schema(config)
     let slots: Vec<Slot> = Vec.new_linear<Slot>()
     for number in first_shards(config) { slots.push_linear(Slot { number, key: .None, shard: std.sync.Shared.new<blooddb.shard.Shard>(blooddb.shard.Shard.new(schema)) }) }
-    Collection.of(name, State.with(config, schema, move slots, schema.vectors.len().to_u32(), .None))
+    Collection.of(name, State.with(config, schema, move slots, schema.vectors.len().to_u32(), .None), began)
 }
 
-fn Collection.of(name: str, move s: State) -> Collection {
-    Collection { name: name.clone(), now: std.sync.Mutex.new<std.sync.Shared<State>>(std.sync.Shared.new<State>(move s)), changing: std.sync.Mutex.new<()>(()) }
+/// `began`: when somebody started to make it.
+fn Collection.of(name: str, move s: State, began: u64) -> Collection {
+    Collection { name: name.clone(), opening_ms: (std.perf.now_ns() - began) / 1_000_000, now: std.sync.Mutex.new<std.sync.Shared<State>>(std.sync.Shared.new<State>(move s)), changing: std.sync.Mutex.new<()>(()) }
 }
 
 /// Frees everything that nobody reads any more.

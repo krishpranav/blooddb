@@ -1,0 +1,229 @@
+/// What the collections tell those who look after the server.
+namespace blooddb.store
+
+/// From these levels on, a report says more: each collection in a few words, everything about its settings,
+/// its shards, and the segments of each of them.
+const BRIEF: u64 = 1
+const SETTINGS_TOO: u64 = 2
+pub const SHARDS_TOO: u64 = 3
+const SEGMENTS_TOO: u64 = 4
+
+/// How somebody wants to have a report.
+@derive(Copy)
+pub struct Wanted {
+    pub level: u64,
+    pub mask: blooddb.watch.Mask,
+    /// For times as [[std.perf.now_ns]] has them.
+    pub dates: blooddb.watch.Dates,
+    /// The number of the server.
+    pub peer: u64,
+    /// Metrics need some things of the deepest level, but not all of it.
+    pub is_for_metrics: bool = false,
+}
+
+/// The same things with hidden names.
+priv fn renamed<T: std.Clone>(all: blooddb.json.Named<T>, mask: blooddb.watch.Mask) -> blooddb.json.Named<T> {
+    let out: blooddb.json.Named<T> = blooddb.json.Named.none()
+    for (name, x) in all.items { out.set(mask.name(name), x.clone()) }
+    out
+}
+
+priv fn some_renamed<T: std.Clone>(all: Option<blooddb.json.Named<T>>, mask: blooddb.watch.Mask) -> Option<blooddb.json.Named<T>> { if all is .Some(x) { .Some(renamed<T>(x, mask)) } else { .None } }
+
+priv fn params_shown(p: blooddb.api.CollectionParams, mask: blooddb.watch.Mask) -> blooddb.api.CollectionParams {
+    if !mask.hides() { return p.clone() }
+    let vectors: blooddb.api.VectorsConfig = match p.vectors { .Single(v) => .Single(v.clone()), .Multi(all) => .Multi(renamed<blooddb.api.VectorParams>(all, mask)) }
+    blooddb.api.CollectionParams { vectors, sparse_vectors: some_renamed<blooddb.api.SparseVectorParams>(p.sparse_vectors, mask), ..p.clone() }
+}
+
+priv fn strictness_shown(c: Option<blooddb.api.StrictModeConfig>, mask: blooddb.watch.Mask) -> Option<blooddb.api.StrictModeConfig> {
+    let x = c.clone()?
+    if !mask.hides() { return .Some(x) }
+    .Some(blooddb.api.StrictModeConfig { multivector_config: some_renamed<blooddb.api.StrictModeMultivector>(x.multivector_config, mask), sparse_config: some_renamed<blooddb.api.StrictModeSparse>(x.sparse_config, mask), ..x.clone() })
+}
+
+priv fn Config.reported(c: Config, mask: blooddb.watch.Mask) -> blooddb.api.CollectionConfigTelemetry {
+    let x = c.shown()
+    let is_open = !mask.hides()
+    blooddb.api.CollectionConfigTelemetry {
+        params: params_shown(x.params, mask),
+        hnsw_config: x.hnsw_config.clone(),
+        optimizer_config: x.optimizer_config.clone(),
+        wal_config: c.wal_config.clone(),
+        quantization_config: x.quantization_config.clone(),
+        strict_mode_config: strictness_shown(x.strict_mode_config, mask),
+        uuid: if is_open { c.uuid } else { .None },
+        metadata: if is_open { c.metadata.clone() } else { .None },
+        rescoring_strategy: c.rescoring_strategy.clone(),
+    }
+}
+
+/// How often something was done and how long it took. `is_full`: with more than the average.
+pub fn statistics(x: blooddb.watch.Summary, is_full: bool, mask: blooddb.watch.Mask, dates: blooddb.watch.Dates) -> blooddb.api.DurationStatistics {
+    blooddb.api.DurationStatistics {
+        count: mask.number(x.count),
+        avg_duration_micros: .Some(x.average),
+        min_duration_micros: if is_full { .Some(x.least.to_f32()) } else { .None },
+        max_duration_micros: if is_full { .Some(x.most.to_f32()) } else { .None },
+        total_duration_micros: if is_full { .Some(x.total) } else { .None },
+        last_responded: if is_full { .Some(dates.of(x.last)) } else { .None },
+        within: x.within.clone(),
+    }
+}
+
+/// The names that Qdrant has for the reasons of work in the background.
+priv fn optimizer_name(w: blooddb.shard.Why) -> str { match w { .Links => "indexing", .Gone => "vacuum", .Many => "merge", .Fields => "config mismatch" } }
+
+priv fn job_shown(j: blooddb.shard.Job, base: std.Uuid, shard: u32, w: Wanted) -> blooddb.api.TrackerTelemetry {
+    let status: blooddb.api.TrackerStatus = match j.stage {
+        .Running => .Optimizing,
+        .Done => .Done,
+        .Stopped => .Cancelled("something else came first"),
+        .Failed(why) => .Error(w.mask.name(why)),
+    }
+    blooddb.api.TrackerTelemetry {
+        name: optimizer_name(j.why),
+        uuid: w.mask.uuid(derived_uuid(base, shard, j.number)),
+        segment_ids: [x.number for x in j.sources],
+        segment_uuids: [w.mask.uuid(derived_uuid(base, shard, x.number)) for x in j.sources],
+        status,
+        start_at: w.dates.of(j.start),
+        end_at: if j.stage == .Running { .None } else { .Some(w.dates.of(j.end)) },
+    }
+}
+
+priv fn work_shown(all: blooddb.shard.Jobs, status: blooddb.api.OptimizersStatus, base: std.Uuid, shard: u32, w: Wanted) -> blooddb.api.OptimizerTelemetry {
+    let optimizations = if all.timing.summary() is .Some(x) { statistics(x, true, w.mask, w.dates) }
+        else { blooddb.api.DurationStatistics { count: 0, total_duration_micros: .Some(0), last_responded: .Some(w.dates.of(all.start)) } }
+    let log: Vec<blooddb.api.TrackerTelemetry> = [job_shown(j, base, shard, w) for j in all.log]
+    log.reverse()
+    blooddb.api.OptimizerTelemetry { status: hidden_trouble(status, w.mask), optimizations, log: if w.level >= SEGMENTS_TOO || w.is_for_metrics { .Some(log) } else { .None } }
+}
+
+/// Descriptions of errors can have names in them.
+priv fn hidden_trouble(s: blooddb.api.OptimizersStatus, mask: blooddb.watch.Mask) -> blooddb.api.OptimizersStatus { match s { .Ok => .Ok, .Error(why) => .Error(mask.name(why)) } }
+
+/// For each dense vector name, how many points a search doesn't see that only wants what's indexed.
+priv fn State.left_out(s: State, o: blooddb.shard.Opened, mask: blooddb.watch.Mask) -> blooddb.json.Named<u64> {
+    let out: blooddb.json.Named<u64> = blooddb.json.Named.none()
+    for spec in o.schema.vectors {
+        if spec.form is .Sparse { .. } { continue }
+        let (n, large) = (0u64, std.num.max<u64>(s.config.full_scan_bytes(spec.name), s.config.indexing_bytes() ?? u64.MAX))
+        for p in o.parts {
+            let is_bare = p.piece.index_of(spec.number) is .None && p.piece.many_at(spec.number) is .None
+            if is_bare && p.table.vectors(spec) is .Some(v) && v.rows.bytes.len() > large { n = n + p.table.visible_count() }
+        }
+        out.set(mask.name(spec.name), mask.number(n))
+    }
+    out
+}
+
+priv fn vectors_by_name(o: blooddb.shard.Opened) -> Vec<(str, u64)> {
+    [(spec.name.clone(), std.Vec.fold<u64, u64>([stored(p, spec) for p in o.parts], 0, |sum: u64, n: u64| -> u64 { sum + n })) for spec in o.schema.vectors]
+}
+
+priv fn total(all: [(str, u64)]) -> u64 { let sum = 0u64; for (_, n) in all { sum = sum + n }; sum }
+
+priv fn State.shard_shown(s: State, at: u64, w: Wanted) -> blooddb.api.ReplicaSetTelemetry {
+    let (shard, base) = (s.slots[at].number, s.config.uuid ?? std.Uuid.nil())
+    let (jobs, op) = std.sync.Shared.with<blooddb.shard.Shard, (blooddb.shard.Jobs, u64)>(s.slots[at].shard, |x: blooddb.shard.Shard| -> (blooddb.shard.Jobs, u64) { (x.jobs(), x.last_op()) })
+    let state = s.slot_progress(at)
+    let (names, points, left): (Vec<(str, u64)>, u64, blooddb.json.Named<u64>) = ([], 0, blooddb.json.Named.none())
+    let sizes = blooddb.segment.Sizes { points: 0, vectors: 0, payload_blocks: 0 }
+    let segments: Vec<blooddb.api.SegmentTelemetry> = []
+    s.read([at], |o: blooddb.shard.Opened| -> () {
+        names = vectors_by_name(o)
+        points = o.count()
+        left = s.left_out(o, w.mask)
+        for p in o.parts { let x = p.piece.segment.sizes(); sizes = blooddb.segment.Sizes { points, vectors: sizes.vectors + x.vectors, payload_blocks: sizes.payload_blocks + x.payload_blocks } }
+        if w.level >= SEGMENTS_TOO { segments = s.segments(shard, o, w.mask) }
+    })
+    let num_vectors_by_name: blooddb.json.Named<u64> = blooddb.json.Named.none()
+    for (name, n) in names { num_vectors_by_name.set(w.mask.name(name), w.mask.number(n)) }
+    let is_deep = w.level >= SEGMENTS_TOO
+    let local = blooddb.api.LocalShardTelemetry {
+        status: state.status.clone(),
+        total_optimized_points: w.mask.number(jobs.points),
+        vectors_size_bytes: w.mask.number(sizes.vectors),
+        payloads_size_bytes: w.mask.number(sizes.payload_blocks * blooddb.segment.PAYLOAD_BLOCK),
+        num_points: w.mask.number(points),
+        num_vectors: w.mask.number(total(names)),
+        num_vectors_by_name,
+        segments: if is_deep { .Some(segments) } else { .None },
+        optimizations: work_shown(jobs, state.optimizer, base, shard, w),
+        indexed_only_excluded_vectors: if is_deep || w.is_for_metrics { .Some(left) } else { .None },
+        update_queue: blooddb.api.ShardUpdateQueueInfo { op_num: op, deferred_points: if s.config.optimizer_config.prevent_unoptimized ?? false { .Some(0) } else { .None } },
+        history: blooddb.api.ShardHistory { version: op, generations: [blooddb.api.ShardGeneration { id: w.mask.uuid(derived_uuid(base, shard, u64.MAX)) }] },
+    }
+    let key: Option<blooddb.api.ShardKey> = match s.slots[at].key { .Some(.Keyword(k)) => .Some(.Keyword(w.mask.name(k))), .Some(.Number(n)) => .Some(.Number(n)), .None => .None }
+    let replicate_states: blooddb.json.Named<blooddb.api.ReplicaState> = blooddb.json.Named.none()
+    replicate_states.set("${w.peer}", .Active)
+    blooddb.api.ReplicaSetTelemetry { id: shard, key, local: .Some(local), replicate_states }
+}
+
+/// A collection in a few words.
+priv fn State.brief(s: State, w: Wanted) -> blooddb.api.CollectionAggregatedTelemetry {
+    let (vectors, optimizers_status): (u64, blooddb.api.OptimizersStatus) = (0, .Ok)
+    for i in 0..s.slots.len() {
+        if s.slot_progress(i).optimizer is .Error(why) { optimizers_status = hidden_trouble(.Error(why.clone()), w.mask) }
+        s.read([i], |o: blooddb.shard.Opened| -> () { vectors = vectors + total(vectors_by_name(o)) })
+    }
+    blooddb.api.CollectionAggregatedTelemetry { vectors: w.mask.number(vectors), optimizers_status, params: params_shown(s.config.params, w.mask) }
+}
+
+priv fn Collection.reported(c: Collection, w: Wanted) -> blooddb.api.CollectionTelemetryEnum needs { std.sys.Fs } {
+    c.with<blooddb.api.CollectionTelemetryEnum>(|s: State| -> blooddb.api.CollectionTelemetryEnum {
+        if w.level < SETTINGS_TOO { return .Aggregated(s.brief(w)) }
+        let has_shards = w.level >= SHARDS_TOO
+        let shards: Vec<blooddb.api.ReplicaSetTelemetry> = if has_shards { [s.shard_shown(i, w) for i in 0..s.slots.len()] } else { [] }
+        .Full(blooddb.api.CollectionTelemetry {
+            id: w.mask.name(c.name),
+            init_time_ms: c.opening_ms,
+            config: s.config.reported(w.mask),
+            shards: if has_shards { .Some(shards) } else { .None },
+            transfers: if has_shards { .Some([]) } else { .None },
+            resharding: if has_shards { .Some([]) } else { .None },
+        })
+    })
+}
+
+/// What all collections together tell.
+pub fn Store.report(s: Store, w: Wanted) -> blooddb.api.CollectionsTelemetry needs { std.sys.Fs } {
+    let names = s.names()
+    let (collections, snapshots): (Vec<blooddb.api.CollectionTelemetryEnum>, Vec<blooddb.api.CollectionSnapshotTelemetry>) = ([], [])
+    if w.level >= BRIEF {
+        for name in names {
+            // It may be gone by now.
+            let one: Option<blooddb.api.CollectionTelemetryEnum> = try s.with<blooddb.api.CollectionTelemetryEnum>(name, |c: Collection| -> blooddb.api.CollectionTelemetryEnum { c.reported(w) })
+            if one is .Some(x) { collections.push(x.clone()) } else { continue }
+            if w.level >= SETTINGS_TOO { snapshots.push(blooddb.api.CollectionSnapshotTelemetry { id: w.mask.name(name) }) }
+        }
+    }
+    let is_brief = w.level >= BRIEF
+    blooddb.api.CollectionsTelemetry {
+        number_of_collections: names.len(),
+        max_collections: s.storage.max_collections,
+        collections: if is_brief { .Some(collections) } else { .None },
+        snapshots: if is_brief { .Some(snapshots) } else { .None },
+    }
+}
+
+/// How many bytes of vectors and of payloads each collection was given since the server started.
+pub fn Store.added(s: Store) -> Vec<(str, u64, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64, u64)> = []
+    for name in s.names() {
+        let both: Option<(u64, u64)> = try s.with<(u64, u64)>(name, |c: Collection| -> (u64, u64) { c.with<(u64, u64)>(|now: State| -> (u64, u64) { now.added() }) })
+        if both is .Some((vectors, payloads)) { out.push((name.clone(), vectors, payloads)) }
+    }
+    out
+}
+
+priv fn State.added(s: State) -> (u64, u64) {
+    let (vectors, payloads) = (0u64, 0u64)
+    for i in 0..s.slots.len() {
+        let (v, p) = std.sync.Shared.with<blooddb.shard.Shard, (u64, u64)>(s.slots[i].shard, |x: blooddb.shard.Shard| -> (u64, u64) { x.added() })
+        vectors = vectors + v
+        payloads = payloads + p
+    }
+    (vectors, payloads)
+}

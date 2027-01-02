@@ -32,6 +32,7 @@ fn State.save(s: State) needs { std.sys.Fs } fails { Failure } {
 
 /// Makes the shards of a new collection in `folder`, and then the file that makes it count.
 fn Collection.create(name: str, config: Config, folder: str) -> Collection needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
+    let began = std.perf.now_ns()
     let schema = first_schema(config)
     let slots: Vec<Slot> = Vec.new_linear<Slot>()
     for n in first_shards(config) {
@@ -42,11 +43,12 @@ fn Collection.create(name: str, config: Config, folder: str) -> Collection needs
     }
     let next_number = schema.vectors.len().to_u32()
     let state = State.with(config, schema, move slots, next_number, .Some(Place { folder: folder.clone(), name: name.clone() }))
-    match try state.save() { .Ok(_) => Collection.of(name, move state), .Err(e) => { drop_state(move state); fail e } }
+    match try state.save() { .Ok(_) => Collection.of(name, move state, began), .Err(e) => { drop_state(move state); fail e } }
 }
 
 /// Opens the collection in a folder.
 fn Collection.open(folder: str) -> Collection needs { std.sys.Fs, blooddb.disk.Files } fails { Failure } {
+    let began = std.perf.now_ns()
     let m = read_json<SavedCollection>("$folder/$SETTINGS")?
     if m.format != FORMAT { fail service_error("the files have the form ${m.format}, but this program only knows $FORMAT: $folder") }
     let schema = m.schema.schema()
@@ -57,7 +59,7 @@ fn Collection.open(folder: str) -> Collection needs { std.sys.Fs, blooddb.disk.F
             .Err(t) => { drop_slots(move slots); fail trouble(t) }
         }
     }
-    Collection.of(m.name, State.with(m.config, schema, move slots, m.next_number, .Some(Place { folder: folder.clone(), name: m.name.clone() })))
+    Collection.of(m.name, State.with(m.config, schema, move slots, m.next_number, .Some(Place { folder: folder.clone(), name: m.name.clone() })), began)
 }
 
 /// Opens a shard. If a new schema didn't get there any more, it gets it now.

@@ -1,0 +1,189 @@
+/// Numbers about the server, for Prometheus and whatever reads the same form.
+namespace blooddb.rest
+
+/// Only these answers are told of. Others would be too many, or nobody needs them.
+priv fn known_addresses() -> Vec<str> {
+    let after = [
+        "facet", "index", "index/{field_name}", "points", "points/batch", "points/count", "points/delete", "points/discover", "points/discover/batch", "points/payload",
+        "points/payload/clear", "points/payload/delete", "points/query", "points/query/batch", "points/query/groups", "points/recommend", "points/recommend/batch", "points/recommend/groups",
+        "points/scroll", "points/search", "points/search/batch", "points/search/groups", "points/search/matrix/offsets", "points/search/matrix/pairs", "points/vectors", "points/vectors/delete",
+        "vectors/{vector_name}",
+    ]
+    ["/collections/{collection_name}/$x" for x in after]
+}
+
+priv fn one(move labels: Vec<(str, str)>, n: u64) -> blooddb.watch.Sample { blooddb.watch.Sample { labels, value: n.to_f64() } }
+priv fn with_id(id: str, n: u64) -> blooddb.watch.Sample { one([("id", id.clone())], n) }
+
+/// Numbers about answers, sorted by what they are.
+priv struct Sorted { totals: Vec<blooddb.watch.Sample> = [], averages: Vec<blooddb.watch.Sample> = [], shortest: Vec<blooddb.watch.Sample> = [], longest: Vec<blooddb.watch.Sample> = [], spreads: Vec<blooddb.watch.Spread> = [] }
+
+priv fn seconds_of(labels: Vec<(str, str)>, micros: Option<f32>) -> blooddb.watch.Sample { blooddb.watch.Sample { labels: labels.clone(), value: blooddb.watch.in_seconds((micros ?? 0.0).to_f64()) } }
+
+/// `collection`: which one the answers are about, if that's told.
+priv fn Sorted.add(mut a: Sorted, answers: blooddb.json.Named<blooddb.json.Named<blooddb.api.DurationStatistics>>, collection: Option<str>, known: [str]) {
+    for (what, by_status) in answers.items {
+        let (method, address) = halves(what)
+        if !known.to_vec().contains(address) { continue }
+        for (status, x) in by_status.items {
+            let labels = [("method", method.clone()), ("endpoint", address.clone()), ("status", status.clone())].to_vec()
+            if collection is .Some(name) { labels.push(("collection", name.clone())) }
+            a.totals.push(one(labels.clone(), x.count))
+            // How long it takes to refuse something says nothing about the work.
+            if status != "200" { continue }
+            a.averages.push(seconds_of(labels, x.avg_duration_micros))
+            a.shortest.push(seconds_of(labels, x.min_duration_micros))
+            a.longest.push(seconds_of(labels, x.max_duration_micros))
+            a.spreads.push(blooddb.watch.Spread { labels, count: x.count, total: x.total_duration_micros ?? 0, within: x.within.clone() })
+        }
+    }
+}
+
+/// The method and the address of something like `GET /collections`.
+priv fn halves(what: str) -> (str, str) {
+    let at = std.text.find(what, " ") ?? { return (what.clone(), "") }
+    (what[0..at].clone(), what[at + 1..what.len()].clone())
+}
+
+priv fn push_answers(mut m: blooddb.watch.Metrics, t: blooddb.api.ApiTelemetry, kind: str) {
+    let (a, known) = (Sorted { }, known_addresses())
+    if t.per_collection_responses is .Some(all) { for (name, answers) in all.items { a.add(answers, .Some(name.clone()), known) } } else { a.add(t.responses, .None, known) }
+    m.add("${kind}_responses_total", "total number of responses", .Counter, a.totals)
+    m.add("${kind}_responses_avg_duration_seconds", "average response duration", .Gauge, a.averages)
+    m.add("${kind}_responses_min_duration_seconds", "minimum response duration", .Gauge, a.shortest)
+    m.add("${kind}_responses_max_duration_seconds", "maximum response duration", .Gauge, a.longest)
+    m.add_spread("${kind}_responses_duration_seconds", "response duration histogram", a.spreads)
+}
+
+/// Numbers about the collections, sorted by what they are.
+priv struct Sums {
+    vectors: Vec<blooddb.watch.Sample> = [],
+    left_out: Vec<blooddb.watch.Sample> = [],
+    running: Vec<blooddb.watch.Sample> = [],
+    points: Vec<blooddb.watch.Sample> = [],
+    waiting: Vec<blooddb.watch.Sample> = [],
+    hidden: Vec<blooddb.watch.Sample> = [],
+    nothing: Vec<blooddb.watch.Sample> = [],
+    /// The fewest and the most good copies that a shard has, and how many shards have a bad one.
+    fewest: u64 = u64.MAX,
+    most: u64 = 0,
+    dead: u64 = 0,
+}
+
+priv fn add_to(mut all: blooddb.json.Named<u64>, more: blooddb.json.Named<u64>) { for (name, n) in more.items { all.set(name, (all.get(name) ?? 0) + n) } }
+
+priv fn Sums.add(mut s: Sums, c: blooddb.api.CollectionTelemetry) {
+    let (points, running, waiting, hidden) = (0u64, 0u64, 0u64, 0u64)
+    let (by_name, left): (blooddb.json.Named<u64>, blooddb.json.Named<u64>) = (blooddb.json.Named.none(), blooddb.json.Named.none())
+    for shard in c.shards ?? [] {
+        let good = shard.replicate_states.items.count(|x: (str, blooddb.api.ReplicaState)| -> bool { x.1 == .Active })
+        s.fewest = std.num.min<u64>(s.fewest, good)
+        s.most = std.num.max<u64>(s.most, good)
+        if good < shard.replicate_states.items.len() { s.dead = s.dead + 1 }
+        if shard.local is .Some(x) {
+            points = points + x.num_points
+            waiting = waiting + x.update_queue.length
+            hidden = hidden + (x.update_queue.deferred_points ?? 0)
+            running = running + (x.optimizations.log ?? []).count(|j: blooddb.api.TrackerTelemetry| -> bool { j.status == .Optimizing })
+            add_to(mut by_name, x.num_vectors_by_name)
+            if x.indexed_only_excluded_vectors is .Some(more) { add_to(mut left, more) }
+        }
+    }
+    s.running.push(with_id(c.id, running))
+    s.points.push(with_id(c.id, points))
+    s.waiting.push(with_id(c.id, waiting))
+    s.hidden.push(with_id(c.id, hidden))
+    s.nothing.push(with_id(c.id, 0))
+    for (name, n) in by_name.items { s.vectors.push(one([("collection", c.id.clone()), ("vector", name.clone())], n)) }
+    for (name, n) in left.items { s.left_out.push(one([("id", c.id.clone()), ("vector", name.clone())], n)) }
+}
+
+priv fn push_collections(mut m: blooddb.watch.Metrics, t: blooddb.api.CollectionsTelemetry) {
+    m.add_one("collections_total", "number of collections", t.number_of_collections.to_f64())
+    let s = Sums { }
+    for c in t.collections ?? [] { if c is .Full(x) { s.add(x) } }
+    let all = 0.0f64
+    for x in s.vectors { all = all + x.value }
+    m.add_one("collections_vector_total", "total number of vectors in all collections", all)
+    m.add("collection_vectors", "amount of vectors grouped by vector name", .Gauge, s.vectors)
+    m.add("collection_indexed_only_excluded_points", "amount of points excluded in indexed_only requests", .Gauge, s.left_out)
+    m.add_one("collection_active_replicas_min", "minimum number of active replicas across all shards", if s.fewest == u64.MAX { 0.0 } else { s.fewest.to_f64() })
+    m.add_one("collection_active_replicas_max", "maximum number of active replicas across all shards", s.most.to_f64())
+    m.add("collection_running_optimizations", "number of currently running optimization tasks per collection", .Gauge, s.running)
+    m.add("collection_points", "approximate amount of points per collection", .Gauge, s.points)
+    m.add_one("collection_dead_replicas", "total amount of shard replicas in non-active state", s.dead.to_f64())
+    push_snapshots(mut m, t.snapshots ?? [])
+    m.add("collection_shard_transfer_incoming", "incoming shard transfers currently running", .Gauge, s.nothing)
+    m.add("collection_shard_transfer_outgoing", "outgoing shard transfers currently running", .Gauge, s.nothing)
+    m.add("collection_shard_transfer_failed", "number of failed shard transfers", .Gauge, s.nothing)
+    m.add("collection_update_queue_length", "number of pending operations in update queues per collection", .Gauge, s.waiting)
+    m.add("collection_update_queue_deferred_points", "number of points currently hidden during read operations as they're not yet optimized", .Gauge, s.hidden)
+}
+
+priv fn push_snapshots(mut m: blooddb.watch.Metrics, all: [blooddb.api.CollectionSnapshotTelemetry]) {
+    m.add("snapshot_creation_running", "amount of snapshot creations that are currently running", .Gauge, [with_id(x.id, x.running_snapshots) for x in all])
+    m.add("snapshot_recovery_running", "amount of snapshot recovery operations currently running", .Gauge, [with_id(x.id, x.running_snapshot_recovery) for x in all])
+    m.add("snapshot_created_total", "total amount of snapshots created", .Counter, [with_id(x.id, x.total_snapshot_creations) for x in all])
+}
+
+priv fn push_hardware(mut m: blooddb.watch.Metrics, all: [(str, blooddb.api.HardwareUsage)]) {
+    m.add("collection_hardware_metric_cpu", "CPU measurements of a collection", .Counter, [with_id(id, x.cpu) for (id, x) in all])
+    m.add("collection_hardware_metric_payload_io_read", "Total IO payload read metrics of a collection", .Counter, [with_id(id, x.payload_io_read) for (id, x) in all])
+    m.add("collection_hardware_metric_payload_index_io_read", "Total IO payload index read metrics of a collection", .Counter, [with_id(id, x.payload_index_io_read) for (id, x) in all])
+    m.add("collection_hardware_metric_payload_index_io_write", "Total IO payload index write metrics of a collection", .Counter, [with_id(id, x.payload_index_io_write) for (id, x) in all])
+    m.add("collection_hardware_metric_payload_io_write", "Total IO payload write metrics of a collection", .Counter, [with_id(id, x.payload_io_write) for (id, x) in all])
+    m.add("collection_hardware_metric_vector_io_read", "Total IO vector read metrics of a collection", .Counter, [with_id(id, x.vector_io_read) for (id, x) in all])
+    m.add("collection_hardware_metric_vector_io_write", "Total IO vector write metrics of a collection", .Counter, [with_id(id, x.vector_io_write) for (id, x) in all])
+}
+
+priv fn push_memory(mut m: blooddb.watch.Metrics, x: blooddb.api.MemoryTelemetry) {
+    m.add_one("memory_active_bytes", "Total number of bytes in active pages allocated by the application", x.active_bytes.to_f64())
+    m.add_one("memory_allocated_bytes", "Total number of bytes allocated by the application", x.allocated_bytes.to_f64())
+    m.add_one("memory_metadata_bytes", "Total number of bytes dedicated to metadata", x.metadata_bytes.to_f64())
+    m.add_one("memory_resident_bytes", "Maximum number of bytes in physically resident data pages mapped", x.resident_bytes.to_f64())
+    m.add_one("memory_retained_bytes", "Total number of bytes in virtual memory mappings", x.retained_bytes.to_f64())
+}
+
+priv fn push_process(mut m: blooddb.watch.Metrics, x: blooddb.machine.Process) {
+    m.add_one("process_threads", "count of active threads", x.threads.to_f64())
+    m.add_one("process_open_mmaps", "count of open mmaps", x.maps.to_f64())
+    m.add_one("system_max_mmaps", "system wide limit of open mmaps", x.most_maps.to_f64())
+    m.add_one("process_open_fds", "count of currently open file descriptors", x.files.to_f64())
+    m.add_one("process_max_fds", "limit for open file descriptors", x.most_files.to_f64())
+    m.add("process_minor_page_faults_total", "count of minor page faults which didn't cause a disk access", .Counter, [one([], x.light_faults)])
+    m.add("process_major_page_faults_total", "count of disk accesses caused by a mmap page fault", .Counter, [one([], x.heavy_faults)])
+}
+
+/// A limit that isn't there has no number. 0 would look as if something was watched that isn't.
+priv fn push_quota(mut m: blooddb.watch.Metrics, x: blooddb.api.QuotaExceeded) {
+    let all: Vec<blooddb.watch.Sample> = []
+    if x.resident_memory is .Some(is_over) { all.push(one([("resource", "memory")], if is_over { 1 } else { 0 })) }
+    if x.disk_usage is .Some(is_over) { all.push(one([("resource", "disk")], if is_over { 1 } else { 0 })) }
+    m.add("quota_exceeded", "whether this node is at or over the configured quota for a resource", .Gauge, all)
+}
+
+/// All numbers that a report has.
+fn metrics_of(t: blooddb.api.Telemetry, process: Option<blooddb.machine.Process>, prefix: str) -> blooddb.watch.Metrics {
+    let m = blooddb.watch.Metrics.new(prefix)
+    m.add("app_info", "information about qdrant server", .Gauge, [one([("name", t.app.name.clone()), ("version", t.app.version.clone())], 1)])
+    m.add_one("app_status_recovery_mode", "features enabled in qdrant server", 0.0)
+    push_collections(mut m, t.collections)
+    m.add_one("cluster_enabled", "is cluster support enabled", if t.cluster.enabled { 1.0 } else { 0.0 })
+    push_answers(mut m, t.requests.rest, "rest")
+    push_answers(mut m, t.requests.grpc, "grpc")
+    if t.hardware is .Some(x) { push_hardware(mut m, x.collection_data.items) }
+    if t.memory is .Some(x) { push_memory(mut m, x) }
+    push_quota(mut m, t.quota.exceeded)
+    if process is .Some(x) { push_process(mut m, x) }
+    m
+}
+
+fn Server.measure(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs, blooddb.machine.Computer } fails { Refusal } {
+    let o = Options.of(r.query)
+    let is_hidden = o.flag("anonymize")? ?? false
+    let by_collection = o.flag("per_collection")? ?? false
+    let _ = o.at_least_one("timeout")?
+    let t = s.telemetry(Question { level: blooddb.store.SHARDS_TOO, is_hidden, by_collection, is_for_metrics: true })
+    reply.unwrapped(TEXT)
+    reply.body.push_bytes(metrics_of(t, blooddb.machine.process_now(), s.birth.prefix).text().view_of())
+}

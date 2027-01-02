@@ -1,0 +1,101 @@
+/// Hides what nobody else should see in a report about a server: names, exact numbers and dates.
+namespace blooddb.watch
+
+/// Shows everything as it is, or only what doesn't tell anything about the data.
+@derive(Copy, Eq, Show)
+pub struct Mask {
+    /// None if there's nothing to hide. Otherwise the same name always looks the same with the same key.
+    priv key: Option<u64>,
+}
+
+/// Numbers keep about so many digits.
+priv const DIGITS: u64 = 4
+/// Dates are off by up to so many seconds, and up to so many times this.
+priv const SHIFT_SECONDS: u64 = 10
+priv const SECOND: i64 = 1_000_000
+
+pub fn Mask.none() -> Mask { Mask { key: .None } }
+
+pub fn Mask.with(key: u64) -> Mask { Mask { key: .Some(key) } }
+
+pub fn Mask.hides(m: Mask) -> bool { m.key is .Some(_) }
+
+/// Names become numbers.
+pub fn Mask.name(m: Mask, name: str) -> str { if m.key is .Some(k) { "${std.crypto.siphash24(k, 0, std.bytes.of_str(name))}" } else { name.clone() } }
+
+pub fn Mask.uuid(m: Mask, id: std.Uuid) -> std.Uuid {
+    let k = m.key ?? { return id }
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(id.hi)
+    bytes.push_u64_be(id.lo)
+    std.Uuid { hi: 0, lo: std.crypto.siphash24(k, 1, bytes) }
+}
+
+/// Large numbers lose their last digits.
+pub fn Mask.number(m: Mask, n: u64) -> u64 {
+    if m.key is .None { return n }
+    let (unit, rest) = (1u64, n)
+    while rest >= 31623 { unit = unit * 10; rest = rest / 10 }
+    n / unit * unit
+}
+
+pub fn Mask.date(m: Mask, d: blooddb.api.Moment) -> blooddb.api.Moment {
+    let k = m.key ?? { return d }
+    let bytes: Vec<u8> = []
+    bytes.push_u64_be(d.micros.to_u64())
+    let shift = std.crypto.siphash24(k, 2, bytes) % (2 * SHIFT_SECONDS + 1)
+    blooddb.api.Moment { micros: d.micros + (shift.to_i64() - SHIFT_SECONDS.to_i64()) * SECOND }
+}
+
+/// Turns the server's own time into dates.
+@derive(Copy)
+pub struct Dates { mask: Mask, own: u64, wall: i64 }
+
+/// Dates in reports don't tell more than hundredths of a second.
+priv const DATE_STEP: i64 = 10_000
+
+/// `own`: what the server's own clock shows now, in nanoseconds. `wall`: the date now, in microseconds.
+pub fn Dates.new(mask: Mask, own: u64, wall: i64) -> Dates { Dates { mask, own, wall } }
+
+/// The date of something that happened when the server's own clock showed `at`.
+pub fn Dates.of(d: Dates, at: u64) -> blooddb.api.Moment { d.mask.date(rounded(d.wall - (d.own.saturating_sub(at) / 1000).to_i64())) }
+
+/// A date without what's less than a hundredth of a second.
+pub fn rounded(micros: i64) -> blooddb.api.Moment { blooddb.api.Moment { micros: (micros + DATE_STEP / 2) / DATE_STEP * DATE_STEP } }
+
+test "without a key everything stays as it is" {
+    let m = Mask.none()
+    assert !m.hides()
+    assert m.name("cats") == "cats"
+    assert m.number(123_456_789) == 123_456_789
+    assert m.uuid(std.Uuid { hi: 1, lo: 2 }) == std.Uuid { hi: 1, lo: 2 }
+    assert m.date(blooddb.api.Moment { micros: 5 }).micros == 5
+}
+
+test "a key hides names, digits and dates" {
+    let m = Mask.with(7)
+    assert m.hides()
+    assert m.name("cats") == m.name("cats")
+    assert m.name("cats") != m.name("dogs")
+    assert m.name("cats") != Mask.with(8).name("cats")
+    assert (std.num.parse_u64(m.name("cats")) ?? 0) > 0
+    assert m.uuid(std.Uuid { hi: 1, lo: 2 }) != m.uuid(std.Uuid { hi: 2, lo: 1 })
+    // The same as what Qdrant makes of these numbers.
+    for (n, seen) in [(0u64, 0u64), (18, 18), (9_999, 9_999), (16_777, 16_777), (16_777_216, 16_777_000), (482_797_652, 482_700_000)] { assert m.number(n) == seen }
+}
+
+test "hidden dates are off by whole seconds, and not by many" (seed: u64) {
+    let d = blooddb.api.Moment { micros: 1_798_859_568_520_000 + seed.to_i64() }
+    let off = Mask.with(seed).date(d).micros - d.micros
+    assert off % SECOND == 0
+    assert off <= 10 * SECOND
+    assert off >= -10 * SECOND
+}
+
+test "the server's own time becomes a date" {
+    let d = Dates.new(Mask.none(), 5_000_000_000, 1_798_859_568_523_456)
+    assert d.of(5_000_000_000).micros == 1_798_859_568_520_000
+    assert d.of(3_500_000_000).micros == 1_798_859_567_020_000
+    // Nothing can have happened later than now.
+    assert d.of(6_000_000_000).micros == 1_798_859_568_520_000
+}

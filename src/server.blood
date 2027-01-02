@@ -3,7 +3,8 @@ namespace blooddb
 
 /// What a thread of the server does.
 priv enum Duty {
-    Answering,
+    /// As the thread with this number of those who do it.
+    Answering(u64),
     /// Looking after the server every now and then.
     Caring,
     /// Making searches faster, with so many bytes at once at most.
@@ -20,8 +21,8 @@ priv fn Job.finish(move j: Job) needs { std.sys.Fs, std.sys.Net } {
 
 priv fn release_hub(move h: std.sync.Shared<blooddb.net.Hub>) needs { std.sys.Net } { h.release_with({ move x => x.close() }) }
 
-priv fn answer(j: Job) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random } {
-    provide { blooddb.rest.Answers(j.server) } { std.sync.Shared.with<blooddb.net.Hub, ()>(j.hub, |h: blooddb.net.Hub| -> () { h.work() }) }
+priv fn answer(j: Job, worker: u64) needs { std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random } {
+    provide { blooddb.rest.Answers(j.server, worker) } { std.sync.Shared.with<blooddb.net.Hub, ()>(j.hub, |h: blooddb.net.Hub| -> () { h.work() }) }
 }
 
 /// How often there's a look whether something has to be done.
@@ -57,7 +58,7 @@ priv fn improve(s: blooddb.rest.Server, h: blooddb.net.Hub, most: u64) needs { s
 }
 
 priv fn work(move j: Job) needs { std.tasks.Tasks, std.os.Libc, std.sys.Clock, std.sys.Net, std.sys.Fs, blooddb.disk.Files, blooddb.machine.Computer, std.sys.Random } {
-    if j.duty is .Answering { answer(j); j.finish(); return }
+    if j.duty is .Answering(worker) { answer(j, worker); j.finish(); return }
     std.sync.Shared.with<blooddb.net.Hub, ()>(j.hub, |h: blooddb.net.Hub| -> () {
         std.sync.Shared.with<blooddb.rest.Server, ()>(j.server, |s: blooddb.rest.Server| -> () {
             if j.duty is .Improving(most) { improve(s, h, most) } else { care(s, h) }
@@ -91,7 +92,7 @@ priv fn serve_with(move server: blooddb.rest.Server, move hub: blooddb.net.Hub, 
     let hub = std.sync.Shared.new<blooddb.net.Hub>(move hub)
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     let duties: Vec<Duty> = [.Caring, .Improving(SMALL_WORK), .Improving(u64.MAX)]
-    for _ in 0..workers { duties.push(.Answering) }
+    for worker in 0..workers { duties.push(.Answering(worker)) }
     for duty in move duties {
         match std.sys.Thread.spawn(move Job { server: shared.share(), hub: hub.share(), duty }, { move j => work(move j) }) {
             .Ok(t) => threads.push_linear(move t),

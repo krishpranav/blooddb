@@ -138,6 +138,9 @@ pub fn Segment.sizes(s: Segment) -> Sizes {
     Sizes { points, vectors: bytes / s.count * points + bytes % s.count * points / s.count, payload_blocks: s.blocks.saturating_sub(s.gone_blocks.load(.Relaxed)) }
 }
 
+/// The bytes of all payloads, also of those that are gone.
+pub fn Segment.payload_bytes(s: Segment) -> u64 { s.parts.at(s.places.payloads).len() }
+
 /// A segment as it is after one change and before the next one.
 pub struct Table {
     pub segment: view Segment,

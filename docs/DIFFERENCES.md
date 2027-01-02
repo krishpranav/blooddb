@@ -58,6 +58,24 @@ still missing is in [PROGRESS.md](PROGRESS.md).
   `indexing_threshold` on. So `indexed_vectors_count` can be higher than Qdrant's.
 - `full_scan_threshold` is compared with all vectors of a name in a shard, not with those of one segment.
 
+## Telemetry and metrics
+
+`/telemetry` and `/metrics` have the same names, labels and levels of detail as Qdrant's, so that dashboards and alerts
+keep working. `app` is called `qdrant` there as well. Some numbers mean something else, because the two programs work
+in different ways:
+
+- **Segments** are the pieces that BloodDB really has. Nothing is ever added to a piece, so `is_appendable` is always
+  `false`. An index of a field is listed once the piece has a file for it, which small pieces don't get, and has no
+  `histogram_bucket_size`.
+- **`collection_hardware_metric_cpu`** is the time that requests took, in microseconds, whoever did the work. What was
+  written counts as the bytes of the vectors and payloads that came in. Reading isn't counted.
+- **Memory** is what the operating system and its allocator say. There's no number for `metadata`.
+- **`search_pool`** tells the number of threads that answer requests. There are no others that wait for the disk.
+- **`runtime_features`** are all off. They are switches of Qdrant's for parts that BloodDB doesn't have, or not as an
+  option.
+- **With `anonymize=true`**, the numbers that stand for names are made with a key that's drawn at each start. Qdrant
+  always makes the same ones, so whoever guesses a name can check it.
+
 ## Strict mode
 
 - Limits on the size of a collection count at once. Qdrant looks at the size again after every 32 checks.

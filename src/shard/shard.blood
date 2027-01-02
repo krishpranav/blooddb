@@ -32,6 +32,11 @@ pub struct Shard {
     /// Ends the work in the background, for a shard that nobody needs any more.
     pub stop: blooddb.graph.Stopper,
     priv pulse: std.sync.Mutex<Pulse>,
+    /// What was done in the background.
+    priv jobs: std.sync.Mutex<Jobs>,
+    /// The bytes of all vectors and payloads that were added since the shard was opened.
+    priv added_vectors: std.sync.Atomic<u64>,
+    priv added_payloads: std.sync.Atomic<u64>,
     /// Grows whenever there's something new to see.
     priv turns: std.sync.Atomic<u64>,
     /// The blocks that payloads took which are gone since [[Shard.settle]].
@@ -61,6 +66,9 @@ fn Shard.with(move pieces: Vec<Piece>, schema: blooddb.segment.Schema, move m: M
         trouble: std.sync.Mutex.new<Option<Trouble>>(.None),
         stop: blooddb.graph.Stopper.new(),
         pulse: std.sync.Mutex.new<Pulse>(Pulse.new(op)),
+        jobs: std.sync.Mutex.new<Jobs>(Jobs { start: std.perf.now_ns() }),
+        added_vectors: std.sync.Atomic.new<u64>(0),
+        added_payloads: std.sync.Atomic.new<u64>(0),
         turns: std.sync.Atomic.new<u64>(0),
         replaced: std.sync.Atomic.new<u64>(0),
         reads: Meter.new(),
@@ -70,12 +78,13 @@ fn Shard.with(move pieces: Vec<Piece>, schema: blooddb.segment.Schema, move m: M
 
 /// Frees everything. Views that are still being read stay.
 pub fn Shard.close(move s: Shard) needs { std.sys.Fs } {
-    let Shard { now, writer, saved, sync, trouble, pulse, .. } = move s
+    let Shard { now, writer, saved, sync, trouble, pulse, jobs, .. } = move s
     let Writer { log, .. } = std.sync.Mutex.into_inner<Writer>(move writer)
     if move log is .Some(l) { l.close() }
     let _ = std.sync.Mutex.into_inner<Manifest>(move saved)
     let _ = std.sync.Mutex.into_inner<Option<Trouble>>(move trouble)
     let _ = std.sync.Mutex.into_inner<Pulse>(move pulse)
+    let _ = std.sync.Mutex.into_inner<Jobs>(move jobs)
     sync.close()
     let_go(std.sync.Mutex.into_inner<std.sync.Shared<View>>(move now))
 }
@@ -171,6 +180,7 @@ priv fn Shard.carry_out(s: Shard, mut w: Writer, view: std.sync.Shared<View>, go
     if points.len() > 0 {
         // The rows that are gone needn't be told of: there are new ones with the same ids.
         let added = make<blooddb.segment.NewPoints>(blooddb.segment.NewPoints.new(move points, w.op), specs)?
+        s.count_added(added)
         s.write_entry(mut w, head_of([], schema), added.parts().bytes())?
         s.show(mut w, view, gone, .Some(move added), schema)
     } else if gone.len() > 0 || schema is .Some(_) {
@@ -182,6 +192,14 @@ priv fn Shard.carry_out(s: Shard, mut w: Writer, view: std.sync.Shared<View>, go
         s.write_entry(mut w, head_of([], .None), [])?
     }
 }
+
+priv fn Shard.count_added(s: Shard, added: blooddb.segment.Segment) {
+    let _ = std.sync.Atomic.fetch_add<u64>(s.added_vectors, added.sizes().vectors, .Relaxed)
+    let _ = std.sync.Atomic.fetch_add<u64>(s.added_payloads, added.payload_bytes(), .Relaxed)
+}
+
+/// How many bytes of vectors and of payloads were added since the shard was opened.
+pub fn Shard.added(s: Shard) -> (u64, u64) { (std.sync.Atomic.load<u64>(s.added_vectors, .Relaxed), std.sync.Atomic.load<u64>(s.added_payloads, .Relaxed)) }
 
 /// Writes the change `w.op` into the log, if the shard has one.
 priv fn Shard.write_entry(s: Shard, mut w: Writer, head: [u8], body: [u8]) needs { std.sys.Fs } fails { Trouble } {
