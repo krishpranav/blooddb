@@ -52,7 +52,7 @@ def start(server, folder, keep=False):
         if process.poll() is not None:
             raise SystemExit(f"{server} stopped at once: see {folder / 'server.log'}")
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}/collections", timeout=1):
+            with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}/healthz", timeout=1):
                 return process
         except OSError:
             time.sleep(0.1)
