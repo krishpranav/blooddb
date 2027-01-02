@@ -1,0 +1,54 @@
+/// What the server tells about slow requests, and about what could make them faster.
+namespace blooddb.api
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SlowRequest {
+    pub collection_name: str,
+    /// In seconds.
+    pub duration: f64,
+    /// Time of the slowest request in this group
+    pub datetime: Moment,
+    /// Time of the oldest request in this group
+    pub datetime_first: Moment,
+    /// Time of the newest request in this group
+    pub datetime_last: Moment,
+    pub request_name: str,
+    pub approx_count: u64,
+    pub request_body: Json,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct SlowRequestsResponse { pub requests: Vec<SlowRequest> }
+
+/// A request that would help.
+@derive(blooddb.json.Write, Eq, Show)
+pub struct Action {
+    pub method: str,
+    pub uri: str,
+    pub headers: blooddb.json.Named<str>,
+    pub body: Json,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct ImmediateSolution { pub message: str, pub action: Action }
+
+@derive(blooddb.json.Write, Eq, Show)
+@blooddb.json.Read(rename_all: "snake_case")
+pub enum Solution {
+    /// A solution that can be applied immediately
+    Immediate(ImmediateSolution),
+    /// Two or more solutions to choose from
+    ImmediateChoice(Vec<ImmediateSolution>),
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct IssueRecord {
+    pub id: str,
+    pub description: str,
+    pub solution: Solution,
+    pub timestamp: Moment,
+    pub related_collection: Option<str>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct IssuesReport { pub issues: Vec<IssueRecord> }

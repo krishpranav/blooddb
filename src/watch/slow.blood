@@ -1,0 +1,118 @@
+/// The requests that took longest.
+namespace blooddb.watch
+
+/// Requests that take less time aren't slow, in microseconds.
+pub const SLOW: u64 = 50_000
+
+/// For each kind of request so many are kept: the slowest ones.
+priv const KEPT: u64 = 32
+
+/// Requests that are all the same. Dates are in microseconds.
+@derive(Eq, Show)
+pub struct SlowOnes {
+    pub collection: str,
+    /// What was done, like `query`.
+    pub name: str,
+    /// The body without vectors and the like, see [[gist_of]].
+    pub gist: str,
+    /// How long the slowest one took, in microseconds, and when that was.
+    pub micros: u64,
+    pub at: i64,
+    /// When the first and the latest one were.
+    pub first: i64,
+    pub latest: i64,
+    /// About how many there were since the server started.
+    pub count: u64,
+    priv hash: u64,
+}
+
+/// Counts many different things in little room. Some may seem to be more than they are, and none fewer.
+priv struct Sketch { rows: Vec<Vec<u64>> }
+
+priv const SKETCH_ROWS: u64 = 4
+priv const SKETCH_WIDTH: u64 = 1024
+
+priv fn Sketch.new() -> Sketch { Sketch { rows: [std.Vec.filled<u64>(SKETCH_WIDTH, 0u64) for _ in 0..SKETCH_ROWS] } }
+
+/// Counts something, and returns how often it was counted.
+priv fn Sketch.add(mut s: Sketch, hash: u64) -> u64 {
+    let least = u64.MAX
+    for i in 0..SKETCH_ROWS {
+        let at = (hash >> (i * 16).to_u32()) % SKETCH_WIDTH
+        s.rows[i][at] = s.rows[i][at] + 1
+        least = std.num.min<u64>(least, s.rows[i][at])
+    }
+    least
+}
+
+/// Remembers the slowest requests of each kind.
+pub struct SlowLog { priv all: Vec<SlowOnes>, priv counts: Sketch }
+
+pub fn SlowLog.new() -> SlowLog { SlowLog { all: [], counts: Sketch.new() } }
+
+/// The place of the quickest request of a kind if no more of them are kept, otherwise None.
+priv fn SlowLog.quickest(s: SlowLog, name: str) -> Option<u64> {
+    let (n, place, least) = (0u64, 0u64, u64.MAX)
+    for i in 0..s.all.len() {
+        if s.all[i].name != name { continue }
+        n = n + 1
+        if s.all[i].micros < least { place = i; least = s.all[i].micros }
+    }
+    if n < KEPT { .None } else { .Some(place) }
+}
+
+/// Notes that a request took `micros` and was over at the date `at`.
+pub fn SlowLog.add(mut s: SlowLog, collection: str, name: str, gist: str, micros: u64, at: i64) {
+    let hash = std.hash.wyhash(std.bytes.of_str(gist), std.hash.wyhash(std.bytes.of_str("$collection/$name"), 0))
+    let count = s.counts.add(hash)
+    let same = s.all.find_index(|x: SlowOnes| -> bool { x.hash == hash && x.collection == collection && x.name == name && x.gist == gist })
+    if same is .Some(i) {
+        s.all[i].count = count
+        s.all[i].first = std.num.min<i64>(s.all[i].first, at)
+        s.all[i].latest = std.num.max<i64>(s.all[i].latest, at)
+        if micros > s.all[i].micros { s.all[i].micros = micros; s.all[i].at = at }
+        return
+    }
+    if s.quickest(name) is .Some(i) {
+        if micros <= s.all[i].micros { return }
+        let _ = s.all.swap_remove(i) ?? { return }
+    }
+    s.all.push(SlowOnes { collection: collection.clone(), name: name.clone(), gist: gist.clone(), micros, at, first: at, latest: at, count, hash })
+}
+
+/// The slowest requests first, at most `limit`, of the kinds with `part` in their name.
+pub fn SlowLog.slowest(s: SlowLog, limit: u64, part: str) -> Vec<SlowOnes> {
+    let out: Vec<SlowOnes> = [x.clone() for x in s.all if std.text.contains(x.name, part)]
+    out.sort_by(|a: SlowOnes, b: SlowOnes| -> std.Ordering { b.micros.cmp(a.micros) })
+    out.truncate(std.num.min<u64>(limit, out.len()))
+    out
+}
+
+test "the same request is there once, with its longest time" {
+    let s = SlowLog.new()
+    s.add("c", "query", "{}", 70, 1000)
+    s.add("c", "query", "{}", 90, 3000)
+    s.add("c", "query", "{}", 80, 2000)
+    s.add("d", "query", "{}", 60, 4000)
+    s.add("c", "count", "{}", 95, 5000)
+    assert ["${x.collection} ${x.name} ${x.micros} ${x.at} ${x.first} ${x.latest} ${x.count}" for x in s.slowest(10, "")]
+        == ["c count 95 5000 5000 5000 1", "c query 90 3000 1000 3000 3", "d query 60 4000 4000 4000 1"]
+    assert [x.name.clone() for x in s.slowest(1, "")] == ["count"]
+    assert [x.collection.clone() for x in s.slowest(10, "uer")] == ["c", "d"]
+    assert s.slowest(10, "upd").len() == 0
+}
+
+test "only the slowest of each kind are kept" {
+    let s = SlowLog.new()
+    s.add("c", "count", "{}", 1, 0)
+    for i in 0u64..100 { s.add("c", "query", "$i", 1000 + (i * 37) % 100, 0) }
+    let all = s.slowest(1000, "")
+    assert all.len() == KEPT + 1
+    assert [x.micros for x in all][..KEPT].to_vec() == [1099 - i for i in 0..KEPT]
+    // One that comes back is still counted.
+    s.add("c", "query", "0", 5000, 0)
+    assert s.slowest(1, "")[0].count >= 2
+    // As slow as the quickest one isn't slow enough.
+    s.add("c", "query", "new", 1069, 0)
+    assert s.slowest(1000, "").len() == KEPT + 1 && !s.slowest(1000, "").any(|x: SlowOnes| -> bool { x.gist == "new" })
+}

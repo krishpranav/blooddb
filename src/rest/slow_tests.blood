@@ -1,0 +1,130 @@
+/// Tests of what the server tells about slow requests. All requests are slow here.
+namespace blooddb.rest
+
+/// A server that notes every request and gives a hint for every search.
+priv fn impatient() -> Server needs { std.sys.Clock, std.sys.Random } { Server.new(Setup { processors: 2, slow_request: 0, slow_search: 0 }) }
+
+/// Sends a request the way a client does. Returns the first line of the answer.
+priv fn send_it(s: Server, line: str, body: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let start = "$line HTTP/1.1\r\nhost: here\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n"
+    let text = "$start$body"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head: Option<http.RequestHead> = try http.parse_head(text, start.len())
+    if head is .Some(h) {
+        s.serve(0, http.WireRequest { head: h, body: std.bytes.Span { off: start.len().to_u32(), len: body.len().to_u32() } }, text, "", false, mut out)
+    }
+    std.text.trim(std.text.lines(out.into_str_lossy())[0]).clone()
+}
+
+priv const FINE: str = "HTTP/1.1 200 OK"
+
+/// What's between the name of a field and the next comma.
+priv fn value_of(text: str, name: str) -> str { std.text.split(std.text.split(text, "\"$name\":")[1], ",")[0].clone() }
+
+/// The noted requests of a kind: collection, number and body, sorted.
+priv fn noted(s: Server, part: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let answer = ask(s, .Get, "/profiler/slow_requests?limit=100&request=$part", "")
+    let out: Vec<str> = []
+    for one in std.text.split(answer, "{\"collection_name\":")[1..] {
+        let body = std.text.split(one, "\"request_body\":")[1]
+        out.push("${std.text.split(one, ",")[0]} ${value_of(one, "request_name")} ${value_of(one, "approx_count")} ${body[..body.len() - if std.text.ends_with(body, "]}") { 3 } else { 2 }]}")
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+test "slow requests are noted without their vectors" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = impatient()
+        defer s.close()
+        assert send_it(s, "PUT /collections/c", MADE) == FINE
+        assert send_it(s, "POST /collections/aliases", quoted("{'actions':[{'create_alias':{'collection_name':'c','alias_name':'also'}}]}")) == FINE
+        assert send_it(s, "PUT /collections/c/points?wait=true", quoted("{'points':[{'id':7,'vector':{'a':[1,2]},'payload':{'n':1,'g':'x'}}]}")) == FINE
+        for (name, x) in [("c", 1u64), ("also", 2), ("c", 3)] { assert send_it(s, "POST /collections/$name/points/query", quoted("{'query':[$x,0],'using':'a','limit':3}")) == FINE }
+        assert send_it(s, "POST /collections/c/points/query", quoted("{'query':[1,0],'using':'a','limit':4}")) == FINE
+        assert send_it(s, "POST /collections/c/points/count", "{}") == FINE
+        assert send_it(s, "GET /collections/c/points/7", "") == FINE
+        assert send_it(s, "POST /collections/c/points/scroll", "{}") == FINE
+        // Requests that fail aren't noted, nor those that aren't about points.
+        assert send_it(s, "POST /collections/c/points/query", quoted("{'query':[1,0],'using':'z'}")) == "HTTP/1.1 400 Bad Request"
+        assert send_it(s, "GET /collections/c", "") == FINE
+        assert noted(s, "query") == quoted("'c' 'query' 1 {'query':[2.0],'using':'a','limit':4}\n'c' 'query' 3 {'query':[2.0],'using':'a','limit':3}")
+        assert noted(s, "points-up") == quoted("'c' 'points-update' 1 {'points':[{'id':0,'vector':{'a':[2.0]},'payload':{'keys':['g','n']}}]}")
+        assert noted(s, "") == std.text.join([quoted("'c' 'count' 1 {}"), noted(s, "points-up"), noted(s, "query"), quoted("'c' 'retrieve' 1 null"), quoted("'c' 'scroll' 1 {}")], "\n")
+        let first = ask(s, .Get, "/profiler/slow_requests?limit=1", "")
+        assert std.text.split(first, "collection_name").len() == 2
+        assert value_of(first, "datetime_first") == value_of(first, "datetime") && std.text.starts_with(first, "{\"requests\":[{\"collection_name\":\"c\",\"duration\":0.")
+        assert std.text.starts_with(ask(s, .Get, "/profiler/slow_requests?limit=x", ""), "400 ")
+    }
+}
+
+/// The fields that hints are about, each with the kinds of indexes that would help.
+priv fn hinted(s: Server) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let out: Vec<str> = []
+    for one in std.text.split(ask(s, .Get, "/issues", ""), "{\"id\":")[1..] {
+        let kinds: Vec<str> = [std.text.split(x, "}")[0].clone() for x in std.text.split(one, "\"field_schema\":")[1..]]
+        out.push("${std.text.split(one, ",")[0]} ${std.text.join(kinds, " ")}")
+    }
+    out.sort()
+    std.text.join(out, "\n").replace("\"", "")
+}
+
+priv const LOOKING: str = r#"{"query":[1,0],"using":"a","filter":{"must":[{"key":"n","range":{"gte":1}},{"key":"g","match":{"value":"x"}}]},"prefetch":[{"query":[1,0],"using":"a","filter":{"must_not":[{"key":"u","match":{"value":"c0ffee00-0000-4000-8000-000000000000"}}]}}]}"#
+
+test "slow searches with filters on fields without an index give hints" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = impatient()
+        defer s.close()
+        for name in ["a%20b", "d"] { assert send_it(s, "PUT /collections/$name", MADE) == FINE }
+        assert ask(s, .Get, "/issues", "") == quoted("{'issues':[]}")
+        // Only searches give hints.
+        assert send_it(s, "POST /collections/d/points/count", quoted("{'filter':{'must':[{'key':'n','match':{'value':1}}]}}")) == FINE
+        assert hinted(s) == ""
+        for _ in 0..2 { assert send_it(s, "POST /collections/a%20b/points/query", LOOKING) == FINE }
+        assert hinted(s) == "UNINDEXED_FIELD/a b/g keyword\nUNINDEXED_FIELD/a b/n float integer\nUNINDEXED_FIELD/a b/u keyword"
+        assert send_it(s, "PUT /collections/a%20b/index?wait=true", quoted("{'field_name':'n','field_schema':'keyword'}")) == FINE
+        assert hinted(s) == "UNINDEXED_FIELD/a b/g keyword\nUNINDEXED_FIELD/a b/u keyword"
+        // An index of the wrong kind doesn't help. An index of the right kind does.
+        assert send_it(s, "PUT /collections/a%20b/index?wait=true", quoted("{'field_name':'g','field_schema':'keyword'}")) == FINE
+        assert send_it(s, "POST /collections/a%20b/points/query", LOOKING) == FINE
+        assert send_it(s, "POST /collections/d/points/query", LOOKING) == FINE
+        assert hinted(s) == "UNINDEXED_FIELD/a b/n float integer\nUNINDEXED_FIELD/a b/u keyword\nUNINDEXED_FIELD/d/g keyword\nUNINDEXED_FIELD/d/n float integer\nUNINDEXED_FIELD/d/u keyword"
+        assert send_it(s, "DELETE /collections/a%20b", "") == FINE
+        assert hinted(s) == "UNINDEXED_FIELD/d/g keyword\nUNINDEXED_FIELD/d/n float integer\nUNINDEXED_FIELD/d/u keyword"
+        assert ask(s, .Delete, "/issues", "") == "true"
+        assert hinted(s) == ""
+    }
+}
+
+test "a hint says what to do in words and as a request" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        let s = impatient()
+        defer s.close()
+        assert send_it(s, "PUT /collections/a%20b", MADE) == FINE
+        let search = "{'query':[1,0],'using':'a','filter':{'must':[{'key':'FIELD','match':{'value':'x'}}]}}"
+        assert send_it(s, "POST /collections/a%20b/points/query", quoted(search.replace("FIELD", "g.h"))) == FINE
+        let answer = ask(s, .Get, "/issues", "")
+        let before = std.text.split(answer, "\"timestamp\":\"")[0].clone()
+        assert before == r#"{"issues":[{"id":"UNINDEXED_FIELD/a b/g.h","description":"Unindexed field 'g.h' might be slowing queries down in collection 'a b'","solution":{"immediate":{"message":"Create an index on field 'g.h' of schema \"keyword\" in collection 'a b'. Check the documentation for more details: https://qdrant.tech/documentation/concepts/indexing/#payload-index","action":{"method":"PUT","uri":"/collections/a%20b/index","headers":{"content-type":"application/json"},"body":{"field_name":"g.h","field_schema":"keyword"}}}},"#
+        assert std.text.ends_with(answer, "\"related_collection\":\"a b\"}]}")
+        // What the hint says can be sent as it is.
+        assert send_it(s, "PUT /collections/a%20b/index", quoted("{'field_name':'g.h','field_schema':'keyword'}")) == FINE
+        assert ask(s, .Get, "/issues", "") == quoted("{'issues':[]}")
+        assert send_it(s, "POST /collections/a%20b/points/query", quoted(search.replace("'match':{'value':'x'}", "'is_null':true").replace("FIELD", "m"))) == FINE
+        assert hinted(s) == "UNINDEXED_FIELD/a b/m bool datetime float geo integer keyword text"
+        assert std.text.contains(ask(s, .Get, "/issues", ""), "\"solution\":{\"immediate_choice\":[{\"message\":")
+    }
+}
+
+test "quick requests aren't noted" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer } {
+        for (slow_request, slow_search) in [(u64.MAX, 0u64), (0, u64.MAX)] {
+            let s = Server.new(Setup { processors: 2, slow_request, slow_search })
+            defer s.close()
+            assert send_it(s, "PUT /collections/d", MADE) == FINE
+            assert send_it(s, "POST /collections/d/points/query", LOOKING) == FINE
+            assert (noted(s, "") == "") == (slow_request > 0)
+            assert (hinted(s) == "") == (slow_search > 0)
+        }
+    }
+}

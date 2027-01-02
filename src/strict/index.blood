@@ -81,6 +81,14 @@ pub struct Gap { pub path: blooddb.api.Path, pub needs: u32 }
 /// The names of the indexes that would fill the gap.
 pub fn Gap.names(g: Gap) -> str { std.text.join(names_of(g.needs), ", ") }
 
+/// The kinds of indexes that would fill the gap, as they're called in requests. An index for ids isn't among them, as
+/// one for words does the same.
+pub fn Gap.kinds(g: Gap) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in names_of(g.needs & ~UUIDS) { let kind = std.text.split(name, " ")[0].clone(); if !out.contains(kind) { out.push(kind) } }
+    out
+}
+
 /// Collects gaps.
 priv struct Search { fields: [blooddb.field.FieldSpec], gaps: Vec<Gap> }
 
@@ -112,6 +120,13 @@ pub fn gap_of_filter(fields: [blooddb.field.FieldSpec], f: blooddb.api.Filter) -
     let s = Search { fields, gaps: [] }
     f.each(|c: blooddb.api.Condition| -> () { if s.gaps.len() == 0 { s.condition(.None, c) } })
     if s.gaps.len() > 0 { .Some(s.gaps[0].clone()) } else { .None }
+}
+
+/// All fields of a filter that lack an index.
+pub fn gaps_of_filter(fields: [blooddb.field.FieldSpec], f: blooddb.api.Filter) -> Vec<Gap> {
+    let s = Search { fields, gaps: [] }
+    s.filter(.None, f)
+    s.gaps.clone()
 }
 
 priv fn Search.expressions(mut s: Search, all: [blooddb.api.Expression]) { for x in all { s.expression(x) } }

@@ -39,7 +39,7 @@ pub fn Server.about_collection(s: Server, t: CollectionTask, r: Request, mut rep
         .Drop => {
             let name = r.collection_name()?
             let _ = Options.of(r.query).at_least_one("timeout")?
-            match try s.store.delete(name) { .Ok(is_there) => reply.result(is_there), .Err(e) => fail failed(move e) }
+            match try s.store.delete(name) { .Ok(is_there) => { s.watch.collection_is_gone(name); reply.result(is_there) }, .Err(e) => fail failed(move e) }
         }
         .AllAliases => reply.result(blooddb.api.CollectionsAliasesResponse { aliases: s.store.aliases() }),
         .Aliases => {
@@ -143,7 +143,9 @@ priv fn Server.create_index(s: Server, r: Request, mut reply: Reply) needs { std
             // Programs ask for their indexes again and again, to be sure that they're there. That
             // must go well always.
             if !c.has_index(wanted.field_name, wanted.field_schema) { s.check_growth<blooddb.api.CreateFieldIndex>(c, wanted, options.timeout)? }
-            c.create_index(wanted.field_name, wanted.field_schema)?
+            let made = c.create_index(wanted.field_name, wanted.field_schema)?
+            s.watch.field_is_indexed(c.name, wanted.field_name)
+            made
         }
     })?
     reply.outcome(outcome, options.is_waiting)?

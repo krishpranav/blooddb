@@ -16,11 +16,8 @@ priv struct VersionInfo { title: str, version: str }
 @derive(blooddb.json.Write)
 priv struct Stacks { threads: Vec<str> }
 
-@derive(blooddb.json.Write)
-priv struct IssuesReport { issues: Vec<str> }
-
-@derive(blooddb.json.Write)
-priv struct SlowRequests { requests: Vec<str> }
+/// So many slow requests are shown if nobody says how many.
+priv const USUAL_SLOW_ONES: u64 = 10
 
 priv fn Reply.plain(mut reply: Reply, text: str) {
     reply.unwrapped(TEXT)
@@ -42,11 +39,14 @@ pub fn Server.about_service(s: Server, t: ServiceTask, r: Request, mut reply: Re
             std.sync.Mutex.with<blooddb.api.LoggerConfig, ()>(s.logger, |mut c: blooddb.api.LoggerConfig| -> () { c = c.changed(wanted) })
             reply.result(true)
         }
-        .Issues => reply.result(IssuesReport { issues: [] }),
-        .ClearIssues => reply.result(true),
+        .Issues => reply.result(s.watch.hints()),
+        .ClearIssues => { s.watch.forget_hints(|_: blooddb.api.IssueRecord| -> bool { true }); reply.result(true) }
         .Debugger => reply.result(blooddb.api.DebuggerConfig { pyroscope: .None }),
         .SetDebugger => { let _ = r.read_plainly<blooddb.api.DebugConfigPatch>()?; reply.result(false) }
-        .SlowRequests => { let _ = Options.of(r.query).number("limit")?; reply.result(SlowRequests { requests: [] }) }
+        .SlowRequests => {
+            let options = Options.of(r.query)
+            reply.result(s.watch.slowest(options.number("limit")? ?? USUAL_SLOW_ONES, options.get("request") ?? ""))
+        }
         .AuditLogs => {
             let _ = (Options.of(r.query).at_least_one("timeout")?, r.read<blooddb.api.AuditLogRequest>()?)
             fail failed(blooddb.store.bad_request("Audit logging is not configured"))
