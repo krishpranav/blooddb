@@ -72,6 +72,23 @@ def steady(info):
     return kept
 
 
+def steady_segments(result):
+    """How many points wait for nothing. In how many segments they are depends on the server and the moment."""
+    kept = {**result, "summary": {**result["summary"], "idle_segments": "some"}}
+    if "idle_segments" in result:
+        kept["idle_segments"] = sum(segment["points_count"] for segment in result["idle_segments"])
+    return kept
+
+
+def without_sizes(report):
+    """What a report about memory is about. How many bytes that takes depends on the server."""
+    if isinstance(report, dict):
+        return {key: without_sizes(value) for key, value in report.items()}
+    if isinstance(report, list):
+        return sorted((without_sizes(value) for value in report), key=lambda value: value["name"])
+    return "some" if isinstance(report, int) else report
+
+
 def some_percentage(value):
     """How full the disk or the memory is depends on the day."""
     return "some" if isinstance(value, int) and 0 <= value <= 100 else value
@@ -85,6 +102,10 @@ def without_noise(answer):
     result = kept.get("result")
     if isinstance(result, dict) and "optimizer_status" in result:
         kept["result"] = steady(result)
+    if isinstance(result, dict) and isinstance(result.get("summary"), dict) and "idle_segments" in result["summary"]:
+        kept["result"] = steady_segments(result)
+    if isinstance(result, dict) and "total" in result and "payload_index" in result:
+        kept["result"] = without_sizes(result)
     if isinstance(result, dict) and "peer_id" in result:
         kept["result"] = {**result, "peer_id": "some"}
     if isinstance(result, dict) and isinstance(result.get("usage"), dict):

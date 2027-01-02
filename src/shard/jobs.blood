@@ -16,6 +16,30 @@ pub enum Stage {
 @derive(Copy, Eq, Show)
 pub struct Source { pub number: u64, pub points: u64 }
 
+/// What some work consists of.
+@derive(Copy, Eq, Show)
+pub enum Chore {
+    /// Writing all rows as one piece.
+    Rows,
+    /// The index of a payload field.
+    Field,
+    /// The index of some sparse vectors.
+    Sparse,
+    /// The links or the index of some other vectors.
+    Vectors,
+}
+
+/// One of the things that some work consists of.
+@derive(Eq, Show)
+pub struct Step {
+    pub chore: Chore,
+    /// The field or the vectors that it's about.
+    pub name: str = "",
+    /// When it started and when it ended, as [[std.perf.now_ns]] has it.
+    pub start: Option<u64> = .None,
+    pub end: Option<u64> = .None,
+}
+
 /// A piece of work.
 @derive(Eq, Show)
 pub struct Job {
@@ -25,6 +49,7 @@ pub struct Job {
     pub sources: Vec<Source>,
     /// The number of the piece that it makes.
     pub number: u64,
+    pub steps: Vec<Step> = [],
     /// When it started and when it ended, as [[std.perf.now_ns]] has it.
     pub start: u64,
     pub end: u64 = 0,
@@ -59,16 +84,27 @@ priv fn Jobs.forget(mut j: Jobs) {
 }
 
 /// Notes that some work starts. Returns its id.
-fn Jobs.begin(mut j: Jobs, why: Why, sources: Vec<Source>, number: u64, now: u64) -> u64 {
+fn Jobs.begin(mut j: Jobs, why: Why, sources: Vec<Source>, number: u64, steps: Vec<Step>, now: u64) -> u64 {
     j.next = j.next + 1
-    j.log.push(Job { id: j.next, why, sources: sources.clone(), number, start: now })
+    j.log.push(Job { id: j.next, why, sources: sources.clone(), number, steps: steps.clone(), start: now })
     j.forget()
     j.next
 }
 
-/// Notes how some work ended.
+/// Notes that a step of some work starts or ends.
+fn Jobs.note(mut j: Jobs, id: u64, chore: Chore, name: str, is_over: bool, now: u64) {
+    let i = j.log.find_index(|x: Job| -> bool { x.id == id }) ?? { return }
+    let k = j.log[i].steps.find_index(|x: Step| -> bool { x.chore == chore && x.name == name }) ?? { return }
+    if is_over { j.log[i].steps[k].end = .Some(now) } else { j.log[i].steps[k].start = .Some(now) }
+}
+
+/// Notes how some work ended. Steps that didn't come to their end are over as well.
 fn Jobs.end(mut j: Jobs, id: u64, stage: Stage, now: u64) {
     let i = j.log.find_index(|x: Job| -> bool { x.id == id }) ?? { return }
+    for k in 0..j.log[i].steps.len() {
+        if j.log[i].steps[k].start is .None { j.log[i].steps[k].start = .Some(now) }
+        if j.log[i].steps[k].end is .None { j.log[i].steps[k].end = .Some(now) }
+    }
     j.log[i].end = now
     j.log[i].stage = stage.clone()
     if stage != .Done { return }
@@ -83,9 +119,9 @@ priv fn ids(j: Jobs) -> Vec<u64> { [x.id for x in j.log] }
 
 test "finished work is counted and the oldest is forgotten" {
     let j = Jobs { }
-    let first = j.begin(.Links, [Source { number: 1, points: 10 }], 1, 1000)
+    let first = j.begin(.Links, [Source { number: 1, points: 10 }], 1, [], 1000)
     assert j.log[0].stage == .Running
-    for i in 0u64..20 { let id = j.begin(.Many, [Source { number: i, points: 1 }, Source { number: i + 1, points: 2 }], 50 + i, 2000); j.end(id, .Done, 7000) }
+    for i in 0u64..20 { let id = j.begin(.Many, [Source { number: i, points: 1 }, Source { number: i + 1, points: 2 }], 50 + i, [], 2000); j.end(id, .Done, 7000) }
     // What is still running stays, however old it is.
     assert ids(j) == [1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
     j.end(first, .Done, 4_001_000)
@@ -98,13 +134,27 @@ test "finished work is counted and the oldest is forgotten" {
 
 test "work that fails or stops isn't counted as done" {
     let j = Jobs { }
-    let (a, b) = (j.begin(.Gone, [Source { number: 1, points: 10 }], 2, 0), j.begin(.Fields, [], 3, 0))
+    let (a, b) = (j.begin(.Gone, [Source { number: 1, points: 10 }], 2, [], 0), j.begin(.Fields, [], 3, [], 0))
     j.end(a, .Failed("no space"), 5)
     j.end(b, .Stopped, 6)
     j.end(99, .Done, 7)
     assert j.timing.summary() is .None
     assert j.points == 0
     assert [x.stage.clone() for x in j.log] == [.Failed("no space"), .Stopped]
-    for _ in 0u64..200 { j.end(j.begin(.Links, [], 4, 0), .Failed("again"), 1) }
+    for _ in 0u64..200 { j.end(j.begin(.Links, [], 4, [], 0), .Failed("again"), 1) }
     assert j.log.len() == KEPT_FAILURES
+}
+
+test "the steps of some work have times, also those that it didn't get to" {
+    let j = Jobs { }
+    let id = j.begin(.Links, [], 1, [Step { chore: .Rows }, Step { chore: .Field, name: "a" }, Step { chore: .Field, name: "b" }, Step { chore: .Vectors, name: "a" }], 10)
+    j.note(id, .Rows, "", false, 11)
+    j.note(id, .Rows, "", true, 12)
+    j.note(id, .Field, "b", false, 13)
+    // Nobody knows of these.
+    j.note(id, .Sparse, "a", false, 14)
+    j.note(99, .Field, "a", false, 14)
+    assert [(x.start, x.end) for x in j.log[0].steps] == [(.Some(11u64), .Some(12u64)), (.None, .None), (.Some(13u64), .None), (.None, .None)]
+    j.end(id, .Stopped, 20)
+    assert [(x.start, x.end) for x in j.log[0].steps] == [(.Some(11u64), .Some(12u64)), (.Some(20u64), .Some(20u64)), (.Some(13u64), .Some(20u64)), (.Some(20u64), .Some(20u64))]
 }

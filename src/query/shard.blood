@@ -79,7 +79,9 @@ pub fn OneShard.search(s: OneShard, r: Ready, scope: Scope, limit: u64, threshol
     let (parts, best): (Vec<u64>, Vec<u64>) = (s.largest_first(r.spec), [])
     for i in parts {
         let v = s.o.parts[i].table.vectors(r.spec) ?? { continue }
-        let found = s.best_in(r, i, v, scope, limit, how)
+        let (start, kind) = (std.perf.now_ns(), blooddb.watch.SearchKind.Plain)
+        let found = s.best_in(r, i, v, scope, limit, how, mut kind)
+        s.o.parts[i].piece.searched(r.spec.number, kind, start)
         s.add_hits(r, i, found, mut out)
         if parts.len() == 1 { break }
         best.append_move(move found)

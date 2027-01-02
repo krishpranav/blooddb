@@ -307,11 +307,30 @@ pub struct SparseIndexConfig {
     pub datatype: Option<Datatype>,
 }
 
-/// BloodDB doesn't count searches by segment, so there's only the name.
+/// How often a segment was searched for the vectors of one name, in each of the ways to do that. Those that never
+/// happened are left out.
 @derive(blooddb.json.Write, Eq, Show)
 pub struct IndexSearchesTelemetry {
     @blooddb.json.Read(omit: true)
     pub index_name: Option<str>,
+    @blooddb.json.Read(omit: true)
+    pub unfiltered_plain: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub unfiltered_hnsw: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub unfiltered_sparse: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub filtered_plain: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub filtered_small_cardinality: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub filtered_large_cardinality: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub filtered_exact: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub filtered_sparse: Option<DurationStatistics> = .None,
+    @blooddb.json.Read(omit: true)
+    pub unfiltered_exact: Option<DurationStatistics> = .None,
 }
 
 @derive(blooddb.json.Write, Eq, Show)

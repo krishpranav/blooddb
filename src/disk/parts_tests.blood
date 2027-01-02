@@ -55,3 +55,52 @@ test "damaged files are refused" {
     wrong[at] = wrong[at] ^ 1u8
     assert (try Parts.new(Block.kept(wrong))) is .Err(_)
 }
+
+test "the system knows which bytes of a file are in memory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Pages, Mapped } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        let path = "${folder.path()}/f"
+        std.sys.Fs.write(path, std.Vec.filled<u8>(200_000, 7))?
+        let b = Files.open(path, .Often)?
+        // Whoever reads a byte has its page in memory.
+        let sum = 0u64
+        for x in b.view_of() { sum = sum + x.to_u64() }
+        assert sum == 1_400_000 && b.is_mapped()
+        for (from, len) in [(0u64, 200_000u64), (100, 50), (16_300, 200), (199_999, 1), (40_000, 100_000), (5, 0)] { assert Files.cached(b, from, len) == len }
+        let kept = Block.kept([1, 2, 3])
+        assert Files.cached(kept, 0, 3) == 0 && !kept.is_mapped()
+    }
+}
+
+priv fn add_sizes(mut w: PartsWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (kind, index, len) in [(1u32, 0u32, 100u64), (2, 0, 30), (2, 1, 7), (3, 1, 500)] {
+        w.begin(Key { kind, index })
+        w.add(Vec.filled<u8>(len, 1u8))?
+    }
+}
+
+priv fn write_sizes(move writer: PartsWriter) -> Parts needs { std.sys.Fs, Files } fails { std.sys.IoError, Damaged } {
+    let w = writer
+    match try add_sizes(mut w) {
+        .Ok(_) => w.finish(.Often)?,
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
+test "parts tell how much room they take, by kind and by index" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Pages, Mapped } {
+        let folder = std.test.TempDir.new()?
+        defer folder.close_quiet()
+        for is_saved in [true, false] {
+            let p = if is_saved { write_sizes(PartsWriter.to_file("${folder.path()}/p")?)? } else { write_sizes(PartsWriter.in_memory(1000))? }
+            for (kinds, index, len) in [([1u32, 2].to_vec(), Option<u32>.None, 137u64), ([2u32].to_vec(), .Some(1u32), 7), ([2u32, 3].to_vec(), .Some(1u32), 507), ([9u32].to_vec(), .None, 0)] {
+                let u = p.usage(kinds, index, is_saved)
+                assert (u.files, u.own) == if is_saved { (len, 0) } else { (0, len) }
+                assert u.cached <= u.files
+            }
+            let all = p.whole_usage(is_saved)
+            assert all.files + all.own == p.len() && (all.own == 0) == is_saved
+        }
+    }
+}

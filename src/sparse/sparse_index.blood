@@ -27,6 +27,9 @@ pub struct SparseIndex {
     places: Places,
 }
 
+/// How much room the index takes. `is_saved`: whether it comes from a file.
+pub fn SparseIndex.usage(x: SparseIndex, is_saved: bool) -> blooddb.disk.Usage needs { blooddb.disk.Files } { x.parts.whole_usage(is_saved) }
+
 @derive(Copy)
 struct Places { dims: blooddb.disk.Place, holders: blooddb.disk.Place, lists: blooddb.disk.Place, bounds: blooddb.disk.Place }
 

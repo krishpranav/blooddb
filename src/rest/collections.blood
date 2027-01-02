@@ -48,7 +48,10 @@ pub fn Server.about_collection(s: Server, t: CollectionTask, r: Request, mut rep
         }
         .ChangeAliases => s.change_aliases(r, mut reply)?,
         .Optimizations => s.optimizations(r, mut reply)?,
-        .Memory => fail .NoPath,
+        .Memory => {
+            let name = r.collection_name()?
+            reply.result(s.with<blooddb.api.CollectionMemoryReport>(name, |c: blooddb.store.State| -> blooddb.api.CollectionMemoryReport { c.memory() })?)
+        }
         .DropUnappliedLog => s.drop_unapplied_log(r, mut reply)?,
         .CreateIndex => s.create_index(r, mut reply)?,
         .DropIndex => s.drop_index(r, mut reply)?,
@@ -89,13 +92,13 @@ priv fn Server.change_aliases(s: Server, r: Request, mut reply: Reply) needs { s
 /// So many finished optimizations are shown if nobody says how many.
 priv const USUAL_COMPLETED: u64 = 16
 
-priv fn Server.optimizations(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs } fails { Refusal } {
+priv fn Server.optimizations(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs } fails { Refusal } {
     let name = r.collection_name()?
     let o = Options.of(r.query)
     let most = o.number("completed_limit")? ?? USUAL_COMPLETED
-    let wanted = blooddb.store.OptimizationsWanted { queued: false, completed: .None, idle: false }
+    let wanted = blooddb.store.OptimizationsWanted { queued: false, completed: .None, idle: false, dates: s.dates() }
     for part in std.text.split(o.get("with") ?? "", ",") {
-        match part {
+        match std.text.trim(part) {
             "" => (),
             "queued" => { wanted.queued = true }
             "completed" => { wanted.completed = .Some(most) }
@@ -103,7 +106,7 @@ priv fn Server.optimizations(s: Server, r: Request, mut reply: Reply) needs { st
             _ => fail failed(blooddb.store.bad_input("Unknown field in 'with' parameter: $part")),
         }
     }
-    reply.result(s.with<blooddb.api.OptimizationsResponse>(name, |c: blooddb.store.State| -> blooddb.api.OptimizationsResponse { c.optimizations(wanted, s.processors) })?)
+    reply.result(s.with<blooddb.api.OptimizationsResponse>(name, |c: blooddb.store.State| -> blooddb.api.OptimizationsResponse { c.optimizations(wanted) })?)
 }
 
 /// Every change is applied before its answer, so there's never anything to drop.

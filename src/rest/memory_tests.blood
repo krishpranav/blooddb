@@ -1,0 +1,98 @@
+/// Tests for how much room a collection takes.
+namespace blooddb.rest
+
+priv const WHERE: str = "/collections/c/memory"
+
+/// The sum of everything in an answer except its total, which comes first.
+priv fn all_but_total(text: str, name: str) -> (u64, u64) {
+    let (total, sum) = (0u64, 0u64)
+    let all = field(text, name)
+    for i in 0..all.len() {
+        let n = std.num.parse_u64(all[i]) ?? 0
+        if i == 0 { total = n } else { sum = sum + n }
+    }
+    (total, sum)
+}
+
+priv const ROOMY: str = r#"{"vectors":{"a":{"size":24,"distance":"Dot"},"m":{"size":4,"distance":"Cosine","on_disk":true,"multivector_config":{"comparator":"max_sim"}}},"sparse_vectors":{"s":{}},"on_disk_payload":false}"#
+
+/// Points with everything that a collection can keep.
+priv fn rich_points(from: u64, to: u64) -> str {
+    let all: Vec<str> = []
+    for i in from..to {
+        let numbers: Vec<str> = ["${(i * 7 + k * 3) % 11}.5" for k in 0u64..24]
+        all.push("{\"id\":$i,\"vector\":{\"a\":[${std.text.join(numbers, ",")}],\"m\":[[1,2,3,$i],[4,$i,2,1],[5,5,1,1]],\"s\":{\"indices\":[${i % 9},70],\"values\":[1.5,2]}},\"payload\":{\"n\":$i,\"city\":\"x$i\"}}")
+    }
+    "{\"points\":[${std.text.join(all, ",")}]}"
+}
+
+@timeout(ms: 120000)
+test "sketches are shown apart from links if somebody asked for quantization" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let points: Vec<str> = []
+        for i in 0u64..800 {
+            let numbers: Vec<str> = ["${(i * 7919 + k * k * 31 + i * k) % 97}" for k in 0u64..64]
+            points.push("{\"id\":$i,\"vector\":[${std.text.join(numbers, ",")}]}")
+        }
+        let indexes: Vec<u64> = []
+        for (name, rest) in [("c", ""), ("d", ",\"quantization_config\":{\"scalar\":{\"type\":\"int8\"}}")] {
+            assert ask(s, .Put, "/collections/$name", "{\"vectors\":{\"size\":64,\"distance\":\"Dot\"},\"hnsw_config\":{\"full_scan_threshold\":10},\"optimizers_config\":{\"indexing_threshold\":10}$rest}") == "true"
+            assert std.text.contains(ask(s, .Put, "/collections/$name/points?wait=true", "{\"points\":[${std.text.join(points, ",")}]}"), "completed")
+            s.store.save_all()
+            let _ = s.improve_all()
+            let all = field(ask(s, .Get, "/collections/$name/memory", ""), "disk_bytes")
+            // The total, the vectors, their index, and the sketches if they are shown.
+            indexes.push(std.num.parse_u64(all[2]) ?? 0)
+            if name == "d" { indexes.push(std.num.parse_u64(all[3]) ?? 0) }
+        }
+        assert !std.text.contains(ask(s, .Get, WHERE, ""), "quantized")
+        assert std.text.contains(ask(s, .Get, "/collections/d/memory", ""), ",\"quantized\":{\"disk_bytes\":")
+        // 800 sketches of 512 bits and more.
+        assert indexes[0] == indexes[1] + indexes[2] && indexes[2] >= 800 * 64 && indexes[1] > 0
+        let (total, sum) = all_but_total(ask(s, .Get, "/collections/d/memory", ""), "disk_bytes")
+        assert total == sum
+    }
+}
+
+@timeout(ms: 120000)
+test "a collection tells how much room each part of it takes" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        assert ask(s, .Put, "/collections/c", ROOMY) == "true"
+        let none = quoted("{'disk_bytes':0,'ram_bytes':0,'cached_bytes':0,'expected_cache_bytes':0}")
+        let empty = ask(s, .Get, WHERE, "")
+        assert empty == "{\"total\":$none,\"vectors\":[{\"name\":\"a\",\"storage\":$none,\"index\":$none},{\"name\":\"m\",\"storage\":$none,\"index\":$none}],\"sparse_vectors\":[{\"name\":\"s\",\"storage\":$none,\"index\":$none}],\"payload\":$none,\"payload_index\":[],\"other\":{\"id_tracker\":$none}}"
+        for body in [r#"{"field_name": "city", "field_schema": "keyword"}"#, r#"{"field_name": "n", "field_schema": "integer"}"#] { assert std.text.contains(ask(s, .Put, "/collections/c/index?wait=true", body), "completed") }
+        assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", rich_points(0, 600)), "completed")
+        // At first everything is only in memory.
+        let fresh = ask(s, .Get, WHERE, "")
+        assert all_but_total(fresh, "disk_bytes") == (0, 0)
+        let (own, parts) = all_but_total(fresh, "ram_bytes")
+        assert own == parts && own > 600 * (24 * 4 + 3 * 4 * 4)
+        s.store.save_all()
+        let _ = s.improve_all()
+        let saved = ask(s, .Get, WHERE, "")
+        for name in ["disk_bytes", "ram_bytes", "cached_bytes", "expected_cache_bytes"] {
+            let (total, sum) = all_but_total(saved, name)
+            assert total == sum && total > 0
+        }
+        let (files, left) = (all_but_total(saved, "disk_bytes").0, all_but_total(saved, "ram_bytes").0)
+        assert files >= parts - 16384 && left < 32768
+        assert all_but_total(saved, "cached_bytes").0 <= files
+        // Vectors that were asked to stay on the disk needn't be cached.
+        let many = std.text.split(saved, "\"name\":\"m\"")
+        assert many.len() == 2
+        assert std.text.starts_with(many[1], ",\"storage\":{\"disk_bytes\":") && field(many[1], "expected_cache_bytes")[0] == "0"
+        assert std.text.join(field(saved, "name"), " ") == r#""a" "m" "s" "city" "n""#
+        assert std.text.contains(ask(s, .Post, "/collections/aliases", r#"{"actions":[{"create_alias":{"collection_name":"c","alias_name":"other"}}]}"#), "true")
+        assert std.text.contains(ask(s, .Get, "/collections/other/memory", ""), "\"payload_index\":[{\"name\":\"city\"")
+        assert std.text.contains(ask(s, .Get, "/collections/nope/memory", ""), "Collection `nope` doesn't exist!")
+    }
+}

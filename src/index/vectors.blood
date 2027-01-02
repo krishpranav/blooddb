@@ -49,6 +49,12 @@ pub struct VectorIndex {
     priv walkers: std.sync.Mutex<Vec<blooddb.graph.Walker>>,
 }
 
+/// How much room the links take. `is_saved`: whether they come from a file.
+pub fn VectorIndex.usage(x: VectorIndex, is_saved: bool) -> blooddb.disk.Usage needs { blooddb.disk.Files } { x.parts.whole_usage(is_saved) }
+
+/// How much of that is for the sketches of all vectors.
+pub fn VectorIndex.sketch_usage(x: VectorIndex, is_saved: bool) -> blooddb.disk.Usage needs { blooddb.disk.Files } { x.parts.usage([CENTRE, SKETCHES], .None, is_saved) }
+
 /// The counts of vectors, links and effort, whether there are sketches, and as the bits of 32-bit floats
 /// the length of the longest vector (only for `Dot`) and the usual error of the sketches, and whether the
 /// lengths of the vectors matter. All of them are numbers of 8 bytes.

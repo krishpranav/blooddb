@@ -1,0 +1,49 @@
+/// How much room a collection takes, and where.
+namespace blooddb.api
+
+@derive(blooddb.json.Write, Copy, Eq, Show)
+pub struct MemoryUsageReport {
+    /// Total size on disk.
+    pub disk_bytes: u64 = 0,
+    /// Memory of the program's own, which nobody else can use.
+    pub ram_bytes: u64 = 0,
+    /// What the operating system has in memory of the files. It can take that away at any time.
+    pub cached_bytes: u64 = 0,
+    /// How much of the files has to be in memory for the best speed.
+    pub expected_cache_bytes: u64 = 0,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct NamedVectorMemoryReport {
+    pub name: str,
+    pub storage: MemoryUsageReport,
+    pub index: MemoryUsageReport,
+    @blooddb.json.Read(omit: true)
+    pub quantized: Option<MemoryUsageReport>,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct NamedSparseVectorMemoryReport {
+    pub name: str,
+    pub storage: MemoryUsageReport,
+    pub index: MemoryUsageReport,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct NamedPayloadIndexMemoryReport {
+    pub name: str,
+    pub usage: MemoryUsageReport,
+}
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct OtherMemoryReport { pub id_tracker: MemoryUsageReport }
+
+@derive(blooddb.json.Write, Eq, Show)
+pub struct CollectionMemoryReport {
+    pub total: MemoryUsageReport,
+    pub vectors: Vec<NamedVectorMemoryReport>,
+    pub sparse_vectors: Vec<NamedSparseVectorMemoryReport>,
+    pub payload: MemoryUsageReport,
+    pub payload_index: Vec<NamedPayloadIndexMemoryReport>,
+    pub other: OtherMemoryReport,
+}

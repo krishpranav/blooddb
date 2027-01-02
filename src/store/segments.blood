@@ -123,12 +123,32 @@ priv fn segment_info(o: blooddb.shard.Opened, p: blooddb.shard.Part, uuid: std.U
     }
 }
 
+/// How a segment was searched for the vectors of one name.
+priv fn searches_shown(p: blooddb.shard.Piece, v: blooddb.segment.VectorSpec, mask: blooddb.watch.Mask, dates: blooddb.watch.Dates) -> blooddb.api.IndexSearchesTelemetry {
+    let out = blooddb.api.IndexSearchesTelemetry { index_name: if mask.hides() { .None } else { .Some(v.name.clone()) } }
+    for (kind, x) in p.searches_of(v.number) {
+        let all: Option<blooddb.api.DurationStatistics> = .Some(statistics(x, true, mask, dates))
+        match kind {
+            .Plain => { out.unfiltered_plain = all }
+            .FilteredPlain => { out.filtered_plain = all }
+            .Exact => { out.unfiltered_exact = all }
+            .FilteredExact => { out.filtered_exact = all }
+            .Indexed => { out.unfiltered_hnsw = all }
+            .FilteredFew => { out.filtered_small_cardinality = all }
+            .FilteredMany => { out.filtered_large_cardinality = all }
+            .Sparse => { out.unfiltered_sparse = all }
+            .FilteredSparse => { out.filtered_sparse = all }
+        }
+    }
+    out
+}
+
 /// Everything about the segments of a shard. `shard`: its number.
-fn State.segments(s: State, shard: u32, o: blooddb.shard.Opened, mask: blooddb.watch.Mask) -> Vec<blooddb.api.SegmentTelemetry> {
+fn State.segments(s: State, shard: u32, o: blooddb.shard.Opened, mask: blooddb.watch.Mask, dates: blooddb.watch.Dates) -> Vec<blooddb.api.SegmentTelemetry> {
     let out: Vec<blooddb.api.SegmentTelemetry> = []
     for p in o.parts {
         let uuid = derived_uuid(s.config.uuid ?? std.Uuid.nil(), shard, p.piece.number)
-        let names: Vec<blooddb.api.IndexSearchesTelemetry> = [blooddb.api.IndexSearchesTelemetry { index_name: if mask.hides() { .None } else { .Some(v.name.clone()) } } for v in o.schema.vectors]
+        let names: Vec<blooddb.api.IndexSearchesTelemetry> = [searches_shown(p.piece, v, mask, dates) for v in o.schema.vectors]
         out.push(blooddb.api.SegmentTelemetry { info: segment_info(o, p, uuid, mask), config: s.segment_config(p, mask), vector_index_searches: names, payload_field_indices: field_indexes(o, p, mask) })
     }
     out

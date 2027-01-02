@@ -32,8 +32,8 @@ priv fn share_that_fits(m: blooddb.filter.Matcher) -> f32 {
     about.to_f32() / std.num.max<u64>(count, 1).to_f32()
 }
 
-/// The best points of a part that fit, and some others.
-priv fn Wanted.best_of(w: Wanted, m: blooddb.filter.Matcher, v: blooddb.segment.Vectors, effort: blooddb.many.Effort, aim: blooddb.many.Aim) -> Vec<blooddb.graph.Hit> {
+/// The best points of a part that fit, and some others. `kind` is changed if all that fit had to be looked at.
+priv fn Wanted.best_of(w: Wanted, m: blooddb.filter.Matcher, v: blooddb.segment.Vectors, effort: blooddb.many.Effort, aim: blooddb.many.Aim, mut kind: blooddb.watch.SearchKind) -> Vec<blooddb.graph.Hit> {
     let t: view blooddb.segment.Table = m.table
     if effort.is_worth((v.rows.len().to_f32() * aim.fits).to_u64()) {
         let found = match m.glances() {
@@ -42,12 +42,13 @@ priv fn Wanted.best_of(w: Wanted, m: blooddb.filter.Matcher, v: blooddb.segment.
         }
         if found.hits.len() >= aim.limit || found.is_over { return found.hits }
     }
+    if kind == .FilteredMany { kind = .FilteredFew }
     w.near_those([id for id in [v.slot(row) for row in m.rows()] if id != blooddb.segment.NOWHERE])
 }
 
 /// The best rows of a part, packed like those of [[Ready.best_of]]. None if it has no index for several vectors, or
 /// if that's of no use.
-fn OneShard.by_matches(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
+fn OneShard.by_matches(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How, mut kind: blooddb.watch.SearchKind) -> Option<Vec<u64>> {
     if how.is_exact || !v.is_multi { return .None }
     let piece = s.o.parts[i].piece
     let x: view blooddb.many.ManyIndex = piece.many[piece.many_at(r.spec.number)?]
@@ -63,7 +64,7 @@ fn OneShard.by_matches(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors
     } else {
         .Mixed { all: blooddb.many.Mixture { x, rows: v.rows, probes: [p.values.clone() for p in r.probes], asked, aim }, by: ByMatches { way: r.way } }
     }
-    let hits = w.best_of(m, v, effort, aim)
+    let hits = w.best_of(m, v, effort, aim, mut kind)
     let (best, flip) = (blooddb.math.Best.new(limit), r.flip())
     for h in hits { best.see(blooddb.math.pack(v.row(h.id) ^ flip, h.score)) }
     .Some(best.list())

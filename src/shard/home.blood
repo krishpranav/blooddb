@@ -175,7 +175,7 @@ priv fn Home.open_into(h: Home, m: Manifest, mut out: Vec<Piece>) needs { bloodd
             let spec = schema.numbered(g.of) ?? { continue }
             if (try h.open_sparse(g.file, spec, segment)) is .Ok(x) { sparse.push(x) }
         }
-        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes, many, fields, sparse, gone: nothing_gone(), unfit: [] })
+        out.push_linear(Piece { number: p.number, segment, is_saved: true, indexes: move indexes, many, fields, sparse, gone: nothing_gone(), searches: never_searched(), unfit: [] })
     }
     h.mark_all(m, out.view_linear())?
 }

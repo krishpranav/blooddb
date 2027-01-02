@@ -75,6 +75,18 @@ in different ways:
   option.
 - **With `anonymize=true`**, the numbers that stand for names are made with a key that's drawn at each start. Qdrant
   always makes the same ones, so whoever guesses a name can check it.
+- **Searches of segments** have the names of what was really done. New sparse vectors have no index yet and are
+  counted as `plain`, where Qdrant always has one. Every query counts, also those that came together in a batch.
+
+`/collections/NAME/optimizations` and `/collections/NAME/memory` are about those pieces as well:
+
+- A collection without points has no segments at all, so there are no idle ones. Qdrant always keeps a few.
+- The steps `wait_cpu_permit`, `populate_vector_storages` and `quantization` don't exist. Work never waits for a
+  processor, and vectors and sketches are written together with the rest. There's no `done` or `total`.
+- New points are only in the log and in memory until they are saved, and count as `ram_bytes`. The log itself isn't in
+  the report, just like Qdrant's.
+- `quantized` is the part of the index file that has the sketches. It's only shown if the settings ask for quantization,
+  although there are always some for larger vectors.
 
 ## Strict mode
 

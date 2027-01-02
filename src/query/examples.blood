@@ -218,14 +218,14 @@ priv fn Exampled.find<A: blooddb.graph.Accept>(e: Exampled, accept: A, most: u64
 
 /// The best rows of a part for a query with examples, packed like those of [[Ready.best_of]]. None if it has no
 /// index, or if that's of no use.
-fn OneShard.by_examples(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
+fn OneShard.by_examples(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How, mut kind: blooddb.watch.SearchKind) -> Option<Vec<u64>> {
     if how.is_exact || v.is_multi || v.is_sparse || r.way is .Nearest || limit >= v.rows.len() / 4 { return .None }
     let (p, t) = (s.o.parts[i], s.o.parts[i].table)
     let x: view blooddb.index.VectorIndex = p.piece.indexes[p.piece.index_of(r.spec.number)?]
     // Sums can be a bit different if they are made in another order. So a few more are compared.
     let wanted = limit + limit / 4 + 10
     if wanted < v.rows.len() / 4 && r.blend(v.metric, v.rows.number) is .Some(one) {
-        return match (Linked { t, v, x, query: one.values, limit: wanted, ef: how.ef }).find(s.o, i, rule) {
+        return match (Linked { t, v, x, query: one.values, limit: wanted, ef: how.ef }).find(s.o, i, rule, mut kind) {
             .Left(rows) => .Some(r.best_of(v, rows, limit)),
             .Near(hits) => {
                 let near = blooddb.math.Best.new(wanted)
@@ -237,7 +237,7 @@ fn OneShard.by_examples(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vector
     let e = Exampled { r, v, x, examples: [p.values.clone() for p in r.probes], limit, ef: how.ef }
     let m = blooddb.filter.Matcher.new(rule, t, s.o.schema, p.piece.fields)
     let walk: Option<u64> = if rule.is_all() { .Some(u64.MAX) } else { walk_for(x, limit, how.ef, m) }
-    let most = walk ?? { return e.among(m.rows(), u64.MAX) }
+    let most = walk ?? { kind = .FilteredFew; return e.among(m.rows(), u64.MAX) }
     match m.glances() {
         .Some(checks) => e.find<Glancing>(Glancing { t, v, checks }, most, || -> Vec<u32> { m.rows() }),
         .None => e.find<Fitting>(Fitting { t, v, m }, most, || -> Vec<u32> { m.rows() }),

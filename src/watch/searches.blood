@@ -1,0 +1,51 @@
+/// How segments were searched.
+namespace blooddb.watch
+
+/// The ways to find points in a segment.
+@derive(Copy, Eq, Show)
+pub enum SearchKind {
+    /// By looking at everything, without an index or because there are so few points.
+    Plain, FilteredPlain,
+    /// The same although there's an index, because somebody wanted exact results.
+    Exact, FilteredExact,
+    /// With the help of the index, and for a filter that lets few points through by looking at all of those.
+    Indexed, FilteredFew, FilteredMany,
+    /// With the index of sparse vectors.
+    Sparse, FilteredSparse,
+}
+
+/// The searches for the vectors with one number in one way.
+priv struct Counted { of: u32, kind: SearchKind, timing: Timing }
+
+/// Counts the searches of one segment.
+pub struct Searches { priv all: Vec<Counted> = [] }
+
+pub fn Searches.new() -> Searches { Searches { } }
+
+/// Counts a search for the vectors with the number `of` that took so long and ended at `now`.
+pub fn Searches.add(mut s: Searches, of: u32, kind: SearchKind, micros: u64, now: u64) {
+    for i in 0..s.all.len() {
+        if s.all[i].of == of && s.all[i].kind == kind { s.all[i].timing.add(micros, now); return }
+    }
+    let timing = Timing.new()
+    timing.add(micros, now)
+    s.all.push(Counted { of, kind, timing })
+}
+
+/// What's known about the searches for the vectors with the number `of`.
+pub fn Searches.about(s: Searches, of: u32) -> Vec<(SearchKind, Summary)> {
+    let out: Vec<(SearchKind, Summary)> = []
+    for c in s.all { if c.of == of { if c.timing.summary() is .Some(x) { out.push((c.kind, x)) } } }
+    out
+}
+
+test "searches are counted for each name and each way" {
+    let s = Searches.new()
+    s.add(7, .Plain, 10, 1)
+    s.add(7, .Indexed, 20, 2)
+    s.add(8, .Plain, 30, 3)
+    s.add(7, .Plain, 40, 4)
+    assert [(x.0, x.1.count, x.1.total, x.1.last) for x in s.about(7)] == [(SearchKind.Plain, 2u64, 50u64, 4u64), (.Indexed, 1, 20, 2)]
+    assert [(x.0, x.1.count, x.1.total, x.1.last) for x in s.about(8)] == [(SearchKind.Plain, 1u64, 30u64, 3u64)]
+    assert s.about(9).len() == 0
+}

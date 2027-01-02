@@ -1,0 +1,100 @@
+/// Tests for how a server counts the searches of its segments.
+namespace blooddb.rest
+
+/// The ways in which the segments were searched for the vectors `name`, with how often: `plain 2 exact 1`.
+priv fn ways(s: Server, name: str) -> str needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let all = std.text.split(ask(s, .Get, "/telemetry?details_level=4", ""), "{\"index_name\":\"$name\"")
+    let out: Vec<str> = []
+    for i in 1..all.len() {
+        // What comes after that is about another name, or not about searches any more.
+        let about = std.text.split(std.text.split(all[i], "\"payload_field_indices\"")[0], "{\"index_name\"")
+        for way in ["unfiltered_plain", "unfiltered_hnsw", "unfiltered_sparse", "unfiltered_exact", "filtered_plain", "filtered_small_cardinality", "filtered_large_cardinality", "filtered_exact", "filtered_sparse"] {
+            let parts = std.text.split(about[0], "\"$way\":{\"count\":")
+            if parts.len() == 2 { out.push("$way ${std.text.split(parts[1], ",")[0]}") }
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+/// Searches for 5 points near `query`. `rest`: what else the request says.
+priv fn search(s: Server, query: str, rest: str) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    assert std.text.contains(post(s, "/collections/c/points/query", "{\"query\":$query,\"limit\":5$rest}"), "\"points\":[{")
+}
+
+@timeout(ms: 180000)
+test "each search of a segment is counted in the way in which it was done" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let random = std.rand.seeded(3)
+        let c = Cloud.new(mut random)
+        assert ask(s, .Put, "/collections/c", quoted("{'vectors':{'size':${DIM},'distance':'Dot'},'hnsw_config':{'full_scan_threshold':10},'optimizers_config':{'indexing_threshold':10}}")) == "true"
+        for i in 0..MANY / BLOCK { assert std.text.contains(post_points(s, c.points(mut random, i * BLOCK, (i + 1) * BLOCK)), "completed") }
+        assert ways(s, "") == ""
+        let query = c.pick(mut random)
+        let (everything, most) = (r#"{"must_not":[{"has_id":[1]}]}"#, r#"{"must":[{"has_id":[1,2,3]}]}"#)
+        search(s, query, "")
+        search(s, query, "")
+        search(s, query, ",\"params\":{\"exact\":true}")
+        search(s, query, ",\"filter\":$most")
+        // Every request with points has made a segment of its own, and each search looks at all of them.
+        assert ways(s, "") == std.text.join(["unfiltered_plain 3, filtered_plain 1" for _ in 0..MANY / BLOCK], ", ")
+        assert s.improve_all() > 0
+        // The new segment hasn't been searched yet.
+        assert ways(s, "") == ""
+        search(s, query, "")
+        search(s, query, "")
+        search(s, query, ",\"filter\":$everything")
+        search(s, query, ",\"filter\":$most")
+        search(s, query, ",\"filter\":$most")
+        search(s, query, ",\"params\":{\"exact\":true}")
+        search(s, query, ",\"params\":{\"exact\":true},\"filter\":$most")
+        assert ways(s, "") == "unfiltered_hnsw 2, unfiltered_exact 1, filtered_small_cardinality 2, filtered_large_cardinality 1, filtered_exact 1"
+    }
+}
+
+@timeout(ms: 180000)
+test "a few points that fit are looked at, whatever they are compared with" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let random = std.rand.seeded(4)
+        let c = Cloud.new(mut random)
+        assert ask(s, .Put, "/collections/c", quoted("{'vectors':{'a':{'size':${DIM},'distance':'Dot'},'m':{'size':${DIM},'distance':'Dot','multivector_config':{'comparator':'max_sim'}}},'hnsw_config':{'full_scan_threshold':10},'optimizers_config':{'indexing_threshold':10}}")) == "true"
+        let points: Vec<str> = []
+        for id in 0..MANY { points.push("{\"id\":$id,\"vector\":{\"a\":${c.pick(mut random)},\"m\":[${c.pick(mut random)},${c.pick(mut random)}]}}") }
+        assert std.text.contains(post_points(s, "{\"points\":[${std.text.join(points, ",")}]}"), "completed")
+        s.store.save_all()
+        assert s.improve_all() > 0
+        let (one, two, few) = (c.pick(mut random), c.pick(mut random), ",\"filter\":{\"must\":[{\"has_id\":[1,2,3]}]}")
+        let examples = "{\"recommend\":{\"positive\":[$one],\"negative\":[$two],\"strategy\":\"best_score\"}}"
+        for rest in ["", few.clone()] {
+            search(s, examples, ",\"using\":\"a\"$rest")
+            search(s, "[$one,$two]", ",\"using\":\"m\"$rest")
+        }
+        assert ways(s, "a") == "unfiltered_hnsw 1, filtered_small_cardinality 1"
+        assert ways(s, "m") == "unfiltered_hnsw 1, filtered_small_cardinality 1"
+    }
+}
+
+@timeout(ms: 120000)
+test "searches for sparse and for several vectors are counted as well" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        assert ask(s, .Put, "/collections/c", ROOMY) == "true"
+        assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", rich_points(0, 600)), "completed")
+        s.store.save_all()
+        let _ = s.improve_all()
+        for body in [r#"{"query":{"indices":[3,70],"values":[1,1]},"using":"s"}"#, r#"{"query":{"indices":[3],"values":[1]},"using":"s","filter":{"must":[{"has_id":[3]}]}}"#, r#"{"query":[[1,2,3,4],[1,1,1,1],[0,1,0,1]],"using":"m"}"#] { assert std.text.contains(post(s, "/collections/c/points/query", body), "\"points\":[{") }
+        assert ways(s, "s") == "unfiltered_sparse 1, filtered_small_cardinality 1"
+        assert ways(s, "m") == "unfiltered_plain 1"
+        assert ways(s, "a") == ""
+    }
+}

@@ -1,0 +1,87 @@
+/// Tests for what a collection tells about the work in the background.
+namespace blooddb.rest
+
+priv const EVERYTHING: str = "/collections/c/optimizations?with=queued,completed,idle_segments"
+
+/// The numbers after a name, added up.
+priv fn sum_of(text: str, name: str) -> u64 {
+    let sum = 0u64
+    for n in field(text, name) { sum = sum + (std.num.parse_u64(n) ?? 0) }
+    sum
+}
+
+@timeout(ms: 120000)
+test "work on segments is first queued and then completed, step by step" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let random = std.rand.seeded(1)
+        let c = Cloud.new(mut random)
+        assert ask(s, .Put, "/collections/c", quoted("{'vectors':{'size':${DIM},'distance':'Dot'},'hnsw_config':{'full_scan_threshold':10},'optimizers_config':{'indexing_threshold':10}}")) == "true"
+        assert ask(s, .Get, EVERYTHING, "") == quoted("{'summary':{'queued_optimizations':0,'queued_segments':0,'queued_points':0,'idle_segments':0},'running':[],'queued':[],'completed':[],'idle_segments':[]}")
+        assert std.text.contains(ask(s, .Put, "/collections/c/index?wait=true", r#"{"field_name": "k", "field_schema": "integer"}"#), "completed")
+        for i in 0..MANY / BLOCK { assert std.text.contains(post_points(s, c.points(mut random, i * BLOCK, (i + 1) * BLOCK)), "completed") }
+        let before = ask(s, .Get, EVERYTHING, "")
+        assert std.text.contains(before, "\"queued_optimizations\":1,")
+        assert std.text.contains(before, "\"queued_points\":$MANY,\"idle_segments\":0}")
+        assert std.text.contains(before, "\"queued\":[{\"optimizer\":\"indexing\",\"segments\":[{\"uuid\":\"")
+        assert sum_of(before, "points_count") == MANY
+        assert s.improve_all() > 0
+        let after = ask(s, .Get, EVERYTHING, "")
+        assert std.text.contains(after, "{\"summary\":{\"queued_optimizations\":0,\"queued_segments\":0,\"queued_points\":0,\"idle_segments\":1},\"running\":[],\"queued\":[],\"completed\":[{\"uuid\":\"")
+        assert std.text.contains(after, "\"status\":\"done\"")
+        assert std.text.contains(after, "\"progress\":{\"name\":\"Segment Optimizing\",\"started_at\":\"")
+        assert std.text.contains(after, "\"children\":[{\"name\":\"vector_index\",\"started_at\":\"")
+        // The segment that came out of it is the one that's idle now.
+        let ids = field(after, "uuid")
+        assert ids[0] == ids[ids.len() - 1]
+        let short = ask(s, .Get, "/collections/c/optimizations", "")
+        assert !std.text.contains(short, "\"queued\"") && !std.text.contains(short, "\"completed\"") && !std.text.contains(short, "\"idle_segments\":[")
+        assert std.text.contains(ask(s, .Get, "/collections/c/optimizations?with=completed&completed_limit=0", ""), "\"completed\":[]")
+    }
+}
+
+@timeout(ms: 180000)
+test "finished work is listed with the latest first, and says which indexes it made" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        let random = std.rand.seeded(2)
+        let c = Cloud.new(mut random)
+        assert ask(s, .Put, "/collections/c", quoted("{'vectors':{'size':${DIM},'distance':'Dot'},'hnsw_config':{'full_scan_threshold':10},'optimizers_config':{'indexing_threshold':10}}")) == "true"
+        for i in 0..MANY / BLOCK { assert std.text.contains(post_points(s, c.points(mut random, i * BLOCK, (i + 1) * BLOCK)), "completed") }
+        assert s.improve_all() > 0
+        assert std.text.contains(ask(s, .Put, "/collections/c/index?wait=true", r#"{"field_name": "k", "field_schema": "integer"}"#), "completed")
+        let _ = s.improve_all()
+        // Replacing most points leaves a segment that's hardly of any use.
+        for i in 0..MANY / BLOCK - 1 { assert std.text.contains(post_points(s, c.points(mut random, i * BLOCK, (i + 1) * BLOCK)), "completed") }
+        assert s.improve_all() > 0
+        let all = ask(s, .Get, "/collections/c/optimizations?with=%20completed%20,%20idle_segments", "")
+        let works = std.text.split(all, "\"optimizer\":")
+        assert works.len() > 2
+        let starts: Vec<str> = [field(works[i], "started_at")[0].clone() for i in 1..works.len()]
+        let sorted = starts.clone()
+        sorted.sort_by(|a: str, b: str| -> std.Ordering { b.cmp(a) })
+        assert starts == sorted
+        assert std.text.contains(all, "\"children\":[{\"name\":\"copy_data\",\"started_at\":\"")
+        assert std.text.contains(all, "{\"name\":\"payload_index\",") && std.text.contains(all, "\"children\":[{\"name\":\"integer:k\",\"started_at\":\"")
+        // Something was done in every step, and nothing ended with the whole work.
+        assert field(all, "started_at").len() == field(all, "finished_at").len()
+        let whole = field(works[1], "finished_at")
+        assert whole.len() > 3
+        for i in 1..whole.len() - 1 { assert whole[i] != whole[0] }
+        let latest = std.text.split(ask(s, .Get, "/collections/c/optimizations?with=completed&completed_limit=1", ""), "\"optimizer\":")
+        assert latest.len() == 2 && field(latest[1], "started_at")[0] == starts[0]
+        assert ask(s, .Get, "/collections/c/optimizations?with=queued,%20x", "") == "400 Wrong input: Unknown field in 'with' parameter:  x"
+    }
+}
+
+test "moments are exact to the microsecond" {
+    let dates = blooddb.watch.Dates.new(blooddb.watch.Mask.none(), 10_000_000_000, 20_000_000)
+    assert dates.exactly(10_000_000_000).micros == 20_000_000
+    assert dates.exactly(9_999_999_000).micros == 19_999_999
+}
