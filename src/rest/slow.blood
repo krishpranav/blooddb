@@ -87,9 +87,10 @@ fn Server.note_slow(s: Server, f: Target, r: Request, micros: u64) needs { std.s
     let name = slow_name(task) ?? { return }
     let now = wall_micros()
     let is_hint_wanted = micros >= s.watch.slow_search && name == "query"
+    let body = match r.unpacked() { .Ok(text) => text, .Err(_) => { return } }
     let _ = try s.read(r.path[1], |now_there: blooddb.store.State, collection: str| -> Result<(), blooddb.store.Failure> {
-        if micros >= s.watch.slow_request { s.watch.note(collection, name, r.body, micros, now) }
-        if is_hint_wanted { for hint in hints_for(collection, now_there.schema.fields, r.body, now) { s.watch.add_hint(hint) } }
+        if micros >= s.watch.slow_request { s.watch.note(collection, name, body, micros, now) }
+        if is_hint_wanted { for hint in hints_for(collection, now_there.schema.fields, body, now) { s.watch.add_hint(hint) } }
         .Ok(())
     })
 }

@@ -1,0 +1,33 @@
+/// Requests from web pages of other sites. Browsers first ask whether a page may send them.
+namespace blooddb.rest
+
+/// What answers depend on, for caches between the server and a page.
+pub const PAGE_HEADERS: str = "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+
+/// The methods that pages may use, which are all that there are.
+priv const PAGE_METHODS: [str; 9] = ["GET", "CONNECT", "DELETE", "TRACE", "PUT", "POST", "PATCH", "OPTIONS", "HEAD"]
+
+/// Whether `text` can be a method at all. Anything else is no question from a browser.
+priv fn is_word(text: str) -> bool {
+    if text == "" { return false }
+    let bytes: [u8] = text
+    for b in bytes { if !std.text.is_ascii_alnum(b) && std.bytes.find_byte_opt("!#$%&'*+-.^_`|~", b) is .None { return false } }
+    true
+}
+
+/// Appends the answer to a browser that asks whether a page may send a request with a `method` and some `headers`.
+/// Returns its status, or nothing if that isn't what the request is about.
+pub fn send_permission(mut tx: std.bytes.Bytes, method: Option<str>, headers: Option<str>, w: Wish) -> Option<u16> {
+    let wanted = method ?? { return .None }
+    if !is_word(wanted) { return .None }
+    if PAGE_METHODS.to_vec().contains(wanted) {
+        let more = "access-control-allow-methods: ${std.text.join(PAGE_METHODS.to_vec(), ", ")}\r\n"
+        let allowed = if headers is .Some(names) { "access-control-allow-headers: $names\r\n" } else { "" }
+        send_head(mut tx, 200, "", 0, "$more$allowed", .Plain, w)
+        return .Some(200)
+    }
+    let why = "Requested method is not allowed"
+    send_head(mut tx, 400, "", why.len(), "", .Plain, Wish { has_pages: false, origin: .None, ..w })
+    tx.push_str(why)
+    .Some(400)
+}

@@ -1,0 +1,182 @@
+/// Bodies that are compressed on their way, in both directions.
+namespace blooddb.rest
+
+/// How a body is written. Among those that a client likes equally, the earlier one is taken: the first is the
+/// fastest to write, and the last one takes ten times as long for hardly fewer bytes.
+@derive(Copy, Eq, Show)
+pub enum Coding { Plain, Gzip, Zstd, Deflate, Brotli }
+
+priv const PACKED: [Coding; 4] = [.Gzip, .Zstd, .Deflate, .Brotli]
+
+/// What a coding is called in headers.
+pub fn Coding.name(c: Coding) -> str {
+    match c { .Plain => "identity", .Gzip => "gzip", .Zstd => "zstd", .Deflate => "deflate", .Brotli => "br" }
+}
+
+/// What a client takes.
+@derive(Copy, Eq, Show)
+pub struct Packing {
+    /// How long answers are written.
+    pub coding: Coding = .Plain,
+    /// Whether the client refuses plain bodies, so that short answers have to be packed as well.
+    pub is_needed: bool = false,
+}
+
+/// Shorter answers fit into a few packets anyway. Packing them would take longer than sending them as they are.
+priv const WORTH_PACKING: u64 = 4096
+
+/// How an answer of `len` bytes is written.
+pub fn Packing.of_answer(p: Packing, len: u64) -> Coding { if len >= WORTH_PACKING || (p.is_needed && len > 0) { p.coding } else { .Plain } }
+
+/// The codings that can be had, as they are listed for a client that takes none of them.
+pub const ALL_CODINGS: str = "br, gzip, deflate, zstd"
+
+/// The longest way to say how much something is liked: `0.125`.
+priv const LONGEST_LIKING: u64 = 5
+priv const FULL_LIKING: u64 = 1000
+
+/// How much something is liked, in thousandths. None if that isn't written as it should be.
+priv fn liking(text: str) -> Option<u64> {
+    if text.len() > LONGEST_LIKING { return .None }
+    let x: Option<f64> = try std.num.parse_f64(text)
+    let share = x ?? { return .None }
+    if share >= 0.0 && share <= 1.0 { .Some((share * FULL_LIKING.to_f64() + 0.5).to_u64()) } else { .None }
+}
+
+/// A name from a list like `gzip;q=0.5`, in small letters, and how much it's liked.
+priv fn wish_in(item: str) -> Option<(str, u64)> {
+    let parts = std.text.split(item, ";")
+    let name = std.text.ascii_lower_str(std.text.trim(parts[0]))
+    if name == "" { return .None }
+    if parts.len() == 1 { return .Some((name, FULL_LIKING)) }
+    let word = std.text.ascii_lower_str(std.text.trim(parts[parts.len() - 1]))
+    if !std.text.starts_with(word, "q=") { return .Some((name, FULL_LIKING)) }
+    let much = liking(word[2..]) ?? { return .None }
+    .Some((name, much))
+}
+
+/// What a client takes that sends `accept-encoding: $text`. None if there's nothing that it would take.
+pub fn packing_for(text: str) -> Option<Packing> {
+    let (plain, others): (Option<u64>, Option<u64>) = (.None, .None)
+    let (best, most) = (Coding.Plain, 0u64)
+    for item in std.text.split(text, ",") {
+        let (name, much) = wish_in(item) ?? { continue }
+        if name == "identity" { plain = .Some(much) }
+        if name == "*" { others = .Some(much) }
+        for c in PACKED { if c.name() == name && (much > most || (much == most && much > 0 && c.place() < best.place())) { best = c; most = much } }
+    }
+    let is_plain_fine = (plain ?? others ?? FULL_LIKING) > 0
+    if best == .Plain { return if is_plain_fine { .Some(Packing { }) } else { .None } }
+    if (plain ?? 0) > most { return .Some(Packing { }) }
+    .Some(Packing { coding: best, is_needed: !is_plain_fine })
+}
+
+priv fn Coding.place(c: Coding) -> u64 {
+    for i in 0..PACKED.len() { if PACKED[i] == c { return i } }
+    PACKED.len()
+}
+
+/// The levels are the fastest ones. Higher ones take twice as long for a few percent.
+priv const FAST: u8 = 1
+
+/// Packs `body`.
+pub fn pack(body: [u8], coding: Coding) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(body.len() / 2)
+    match coding {
+        .Plain => out.push_bytes(body),
+        .Gzip => { let _ = std.compress.gzip.compress_level_into(body, FAST, mut out) }
+        .Zstd => { let _ = std.compress.zstd.compress_into(body, mut out) }
+        .Deflate => { let _ = std.compress.deflate.deflate_zlib_level_into(body, FAST, mut out) }
+        .Brotli => { let _ = brotli.compress_with_into(body, brotli.EncodeOptions { quality: FAST }, mut out) ?? 0 }
+    }
+    out
+}
+
+/// The coding of a request that says `content-encoding: $text`. Whatever isn't known is taken as it came.
+pub fn coding_of(text: str) -> Coding {
+    let name = std.text.ascii_lower_str(std.text.trim(text))
+    for c in PACKED { if c.name() == name { return c } }
+    .Plain
+}
+
+/// Why a body can't be unpacked.
+@derive(Eq, Show)
+pub enum Unpacked { TooLong, Broken { why: str } }
+
+/// Where a packed body ends too early or isn't what it claims to be, in the words that Qdrant uses for it.
+priv fn cut_off(c: Coding) -> Unpacked { .Broken { why: "Some(Custom { kind: UnexpectedEof, error: \"incomplete ${c.name()} stream\" })" } }
+priv fn corrupt(c: Coding) -> Unpacked { .Broken { why: "Some(Custom { kind: InvalidInput, error: \"corrupt ${c.name()} stream\" })" } }
+
+/// Unpacks `body`, which may become `most` bytes long.
+pub fn unpack(body: [u8], coding: Coding, most: u64) -> Result<Vec<u8>, Unpacked> {
+    let out: Vec<u8> = []
+    if body.len() == 0 { return .Ok(out) }
+    match coding {
+        .Plain => out.push_bytes(body),
+        .Gzip => match try std.compress.gzip.decompress_into(body, most, mut out) {
+            .Ok(_) => (),
+            .Err(.OutputTooLarge) => { return .Err(.TooLong) }
+            .Err(.Truncated) => { return .Err(cut_off(.Deflate)) }
+            .Err(_) => { return .Err(corrupt(.Deflate)) }
+        },
+        .Deflate => match try std.compress.deflate.inflate_zlib_into(body, std.compress.deflate.Options { max_out: most }, mut out) {
+            .Ok(_) => (),
+            .Err(.OutputTooLarge) => { return .Err(.TooLong) }
+            .Err(.Truncated) => { return .Err(cut_off(.Deflate)) }
+            .Err(_) => { return .Err(corrupt(.Deflate)) }
+        },
+        .Zstd => match try std.compress.zstd.decompress_into(body, most, mut out) {
+            .Ok(_) => (),
+            .Err(.OutputTooLarge) => { return .Err(.TooLong) }
+            .Err(.Truncated) => { return .Err(cut_off(.Zstd)) }
+            .Err(_) => { return .Err(corrupt(.Zstd)) }
+        },
+        .Brotli => match try brotli.decompress_into(body, most, mut out) {
+            .Ok(_) => (),
+            .Err(.OutputTooLarge) => { return .Err(.TooLong) }
+            .Err(.Truncated) => { return .Err(cut_off(.Brotli)) }
+            .Err(_) => { return .Err(corrupt(.Brotli)) }
+        },
+    }
+    .Ok(out)
+}
+
+test "clients get the coding that they like best, and the fastest of several" {
+    let wishes: Vec<(str, str)> = [
+        ("gzip", "gzip"), ("br", "br"), ("zstd", "zstd"), ("deflate", "deflate"), ("GZIP", "gzip"), (" gzip ", "gzip"),
+        ("", "identity"), ("*", "identity"), ("identity", "identity"), ("x-gzip", "identity"), ("foo", "identity"), ("foo, gzip", "gzip"),
+        ("gzip, deflate", "gzip"), ("gzip, deflate, br, zstd", "gzip"), ("br, zstd", "zstd"), ("br,deflate", "deflate"),
+        ("deflate, gzip;q=0.5", "deflate"), ("br;q=0.1, zstd;q=0.9", "zstd"), ("gzip;q=0.1,br;q=0.101", "br"), ("gzip; Q=0.3 , br;q=1", "br"),
+        ("gzip;q=0", "identity"), ("gzip;q=x", "identity"), ("gzip;q=2", "identity"), ("gzip;q=0.12345", "identity"), ("gzip;q=-1", "identity"),
+        ("identity, gzip;q=0.9", "identity"), ("identity;q=0.5, gzip", "gzip"), ("identity;q=0.5, gzip;q=0.5", "gzip"),
+        ("identity;q=0, gzip", "gzip!"), ("*;q=0, gzip", "gzip!"), ("*;q=0, identity", "identity"), ("identity;q=1, *;q=0", "identity"),
+        ("identity;q=0", "nothing"), ("*;q=0", "nothing"), ("identity;q=0, gzip;q=0", "nothing"),
+    ]
+    for (text, wanted) in wishes {
+        let got = match packing_for(text) { .None => "nothing", .Some(p) => "${p.coding.name()}${if p.is_needed { "!" } else { "" }}" }
+        assert "$text: $got" == "$text: $wanted"
+    }
+}
+
+test "what was packed can be unpacked, as long as it's whole and not too long" {
+    let text = std.bytes.of_str("vectors and words, ".repeat(500))
+    for c in PACKED {
+        let packed = pack(text, c)
+        assert packed.len() < text.len() / 10
+        assert unpack(packed, c, text.len()) == Result<Vec<u8>, Unpacked>.Ok(text.clone())
+        assert unpack(packed, c, text.len() - 1) == Result<Vec<u8>, Unpacked>.Err(.TooLong)
+        assert unpack(packed.view_of()[..packed.len() / 2], c, text.len()) is .Err(.Broken { .. })
+        assert unpack(text, c, text.len()) is .Err(.Broken { .. })
+        assert unpack([], c, 10) == Result<Vec<u8>, Unpacked>.Ok([])
+        assert coding_of(" ${c.name()}") == c
+    }
+    assert unpack(text, .Plain, 1) == Result<Vec<u8>, Unpacked>.Ok(text.clone())
+    assert coding_of("foo") == .Plain && coding_of("") == .Plain && coding_of("GZIP") == .Gzip
+}
+
+test "short answers are only packed for clients that insist on it" {
+    let (usual, strict) = (Packing { coding: .Gzip }, Packing { coding: .Gzip, is_needed: true })
+    assert usual.of_answer(WORTH_PACKING) == .Gzip && usual.of_answer(WORTH_PACKING - 1) == .Plain
+    assert strict.of_answer(1) == .Gzip && strict.of_answer(0) == .Plain
+    assert Packing { }.of_answer(1_000_000) == .Plain
+}

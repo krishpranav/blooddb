@@ -42,6 +42,22 @@ still missing is in [PROGRESS.md](PROGRESS.md).
   clients know what they can use. There's no `commit`.
 - **`PATCH /debugger`** answers `false`, because there is no profiler to switch on. Qdrant does the same on macOS.
 
+## Connections and compression
+
+- **Answers under 4 KiB aren't compressed,** unless the client refuses plain ones. Qdrant compresses even 20 bytes,
+  which takes longer than sending them as they are.
+- **If a client likes several codings equally,** it gets gzip, zstd, deflate or brotli, in this order. Qdrant prefers
+  brotli, the slowest one.
+- **Compressed answers have a `content-length`.** Qdrant sends them in chunks.
+- **A body may pause for 60 seconds,** and then the connection is closed. Qdrant goes on waiting. The limits for the head
+  of a request and for idle connections are those of the settings, as in Qdrant.
+- **A body in chunks that gets too long** ends the connection after the same answer that Qdrant gives. Qdrant reads
+  the rest of it and goes on.
+- **`expect: 100-continue`** isn't answered with `100 Continue` if the whole body is there already.
+- **Clients with HTTP 1.0** are told that the connection closes. Qdrant closes it without a word.
+- **A body that claims to be gzip and isn't** is called `corrupt gzip stream`. In Qdrant the words depend on where the
+  reading stopped.
+
 ## Settings and files
 
 - **Nothing is ever sent** to anybody. There's no usage report to switch off.

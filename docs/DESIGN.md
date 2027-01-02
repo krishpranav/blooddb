@@ -253,6 +253,12 @@ A thread takes one client and answers its requests for as long as they keep comi
 the one thread that watches all quiet ones, and comes back when it speaks again (`src/net/serve.blood`). A slow request
 holds up nobody else, and idle clients cost no thread.
 
+That thread also ends connections on which nothing comes any more: 5 seconds for a request's head, 60 between two parts of
+a body, and as long as `http_keep_alive_timeout_sec` says between two requests (`src/net/patience.blood`).
+
+Answers of 4 KiB and more are compressed if the client takes that (`src/rest/coding.blood`). On the same computer that costs more
+time than it saves, so it's only done for those who ask for it, at the fastest level of each method.
+
 ## Telling how it goes
 
 Each thread that answers requests counts them in a table of its own, by address, status and collection, with the time they took

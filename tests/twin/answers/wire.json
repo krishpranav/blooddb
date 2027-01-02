@@ -1,0 +1,2031 @@
+{
+ "preflight": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "preflight with headers": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-headers": "content-type, Api-Key",
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "preflight, no such address": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "preflight, strange method": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {},
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "Requested method is not allowed",
+  "closed": false
+ },
+ "preflight, no method word": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "access-control-allow-origin": "http://page.example",
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "preflight, strange headers": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-headers": "a b, ;",
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "preflight, empty headers": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-headers": "",
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "preflight with gzip": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "options without method": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "access-control-allow-origin": "http://page.example",
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "options without origin": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   "CONNECT",
+   "DELETE",
+   "GET",
+   "HEAD",
+   "OPTIONS",
+   "PATCH",
+   "POST",
+   "PUT",
+   "TRACE"
+  ],
+  "body": "",
+  "closed": false
+ },
+ "options alone": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "options star": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "get with origin": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "http://page.example",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "get with null origin": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "null",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "get with empty origin": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "get with strange origin": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "access-control-allow-origin": "a b",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "missing with origin": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "access-control-allow-origin": "http://page.example",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "nowhere with origin": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "access-control-allow-origin": "http://page.example"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "wrong method with origin": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "access-control-allow-origin": "http://page.example",
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "head with origin": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "access-control-allow-origin": "http://page.example",
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "head without a coding": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "head of a good answer": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'gzip' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'gzip' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'gzip' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'deflate' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'deflate' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'deflate' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'deflate' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept '*' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept '*' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept '*' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept '*' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'identity' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'identity' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip, deflate' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip, deflate' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'gzip, deflate' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'gzip, deflate' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'deflate, gzip;q=0.5' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'deflate, gzip;q=0.5' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'deflate, gzip;q=0.5' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'deflate, gzip;q=0.5' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip;q=0' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip;q=0' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'gzip;q=0' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'gzip;q=0' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity;q=0' /collections": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept 'identity;q=0' /collections/c/points/1": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept 'identity;q=0' /nowhere": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept 'identity;q=0' /collections/x": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept 'identity;q=0, gzip' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity;q=0, gzip' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'identity;q=0, gzip' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'identity;q=0, gzip' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'x-gzip' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'x-gzip' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'x-gzip' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'x-gzip' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'foo' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'foo' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'foo' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'foo' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'foo, gzip' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'foo, gzip' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'foo, gzip' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'foo, gzip' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept '' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept '' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept '' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept '' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip;q=x' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'gzip;q=x' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'gzip;q=x' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'gzip;q=x' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'GZIP' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'GZIP' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'GZIP' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'GZIP' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept '*;q=0' /collections": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept '*;q=0' /collections/c/points/1": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept '*;q=0' /nowhere": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept '*;q=0' /collections/x": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "br, gzip, deflate, zstd",
+  "closed": false
+ },
+ "accept 'identity, gzip;q=0.9' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity, gzip;q=0.9' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'identity, gzip;q=0.9' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'identity, gzip;q=0.9' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity;q=0.5, gzip' /collections": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "accept 'identity;q=0.5, gzip' /collections/c/points/1": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wor",
+  "closed": false
+ },
+ "accept 'identity;q=0.5, gzip' /nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {},
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "accept 'identity;q=0.5, gzip' /collections/x": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Not found: Collection `x` doesn't exist!\"},\"time\":0}",
+  "closed": false
+ },
+ "gzip body": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "deflate body": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "broken gzip body": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Error that occur during reading payload: Payload reached EOF before completing: Some(Custom { kind: UnexpectedEof, error: \\\"incomplete deflate stream\\\" })\"},\"time\":0}",
+  "closed": false
+ },
+ "cut gzip body": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Error that occur during reading payload: Payload reached EOF before completing: Some(Custom { kind: UnexpectedEof, error: \\\"incomplete deflate stream\\\" })\"},\"time\":0}",
+  "closed": false
+ },
+ "raw deflate body": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Error that occur during reading payload: Payload reached EOF before completing: Some(Custom { kind: InvalidInput, error: \\\"corrupt deflate stream\\\" })\"},\"time\":0}",
+  "closed": false
+ },
+ "gzip body called GZIP": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "empty gzip body": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"Format error in JSON body: EOF while parsing a value at line 1 column 0\"},\"time\":0}",
+  "closed": false
+ },
+ "plain body called identity": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "plain body called foo": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "too long when unpacked": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"JSON payload has exceeded limit (1048576 bytes)\"},\"time\":0}",
+  "closed": false
+ },
+ "chunked body": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "expects to go on": {
+  "first": "HTTP/1.1 100 Continue",
+  "headers": {},
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "HTTP/1.1 200 OK\n{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word w",
+  "closed": false
+ },
+ "said too long": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"JSON payload (1048577 bytes) is larger than allowed (limit: 1048576 bytes)\"},\"time\":0}",
+  "closed": false
+ },
+ "just fits": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"points\":[{\"id\":1,\"payload\":{\"text\":\"word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word wo",
+  "closed": false
+ },
+ "too long": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"JSON payload (1048577 bytes) is larger than allowed (limit: 1048576 bytes)\"},\"time\":0}",
+  "closed": false
+ },
+ "much too long": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"JSON payload (2097152 bytes) is larger than allowed (limit: 1048576 bytes)\"},\"time\":0}",
+  "closed": false
+ },
+ "too long in chunks": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"status\":{\"error\":\"JSON payload has exceeded limit (1048576 bytes)\"},\"time\":0}",
+  "closed": false
+ },
+ "too long for a get": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "connection": "close",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "too long for nowhere": {
+  "first": "HTTP/1.1 404 Not Found",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "no host": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true
+ },
+ "http 1.0": {
+  "first": "HTTP/1.0 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": true
+ },
+ "http 1.0 keep": {
+  "first": "HTTP/1.0 200 OK",
+  "headers": {
+   "connection": "keep-alive",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "close": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "connection": "close",
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": true
+ },
+ "whole address": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "two at once": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}HTTP/1.1 200 OK\n{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": false
+ },
+ "nonsense": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true
+ },
+ "bad header": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true
+ },
+ "http 3.1": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true
+ },
+ "long address": {
+  "first": "HTTP/1.1 400 Bad Request",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true
+ },
+ "100 headers": {
+  "first": "HTTP/1.1 431 Request Header Fields Too Large",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true
+ },
+ "half a head": {
+  "first": "HTTP/1.1 408 Request Timeout",
+  "headers": {
+   "connection": "close"
+  },
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true,
+  "seconds": 4.874646624999514
+ },
+ "half a body": {
+  "first": "",
+  "headers": {},
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false,
+  "seconds": 12.001817040999413
+ },
+ "nothing at all": {
+  "first": "",
+  "headers": {},
+  "vary": [],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": true,
+  "seconds": 5.002941708000435
+ },
+ "quiet after an answer": {
+  "first": "HTTP/1.1 200 OK",
+  "headers": {
+   "content-type": "application/json"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
+  "closed": true,
+  "seconds": 4.503021333000106
+ }
+}

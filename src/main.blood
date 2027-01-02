@@ -12,9 +12,15 @@ priv fn option(name: str) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-/// How big a head and a body may be, and how long clients may take.
-priv fn http_config(s: blooddb.settings.Service) -> http.Config {
-    http.Config { max_body: s.max_request_size_mb * 1024 * 1024 }
+priv const SECOND_MS: u64 = 1000
+
+/// How long clients may take.
+priv fn patience_of(s: blooddb.settings.Service) -> blooddb.net.Patience {
+    blooddb.net.Patience {
+        head: s.http_client_request_timeout_sec.saturating_mul(SECOND_MS),
+        next: s.http_keep_alive_timeout_sec.saturating_mul(SECOND_MS),
+        end: s.http_client_disconnect_timeout_sec.saturating_mul(SECOND_MS),
+    }
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Threads, std.sys.Signals } fails { std.sys.IoError, CantStart } {
@@ -37,11 +43,13 @@ priv fn run() needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.os.Libc, 
         workers,
         metrics_prefix: s.service.metrics_prefix.clone() ?? "",
         slow_search: s.service.slow_search() ?? blooddb.rest.VERY_SLOW,
+        has_pages: s.service.enable_cors,
+        most_body: s.service.most_body(),
         system: blooddb.machine.System.look(),
     }
     let server = match try blooddb.rest.Server.open(setup) {
         .Ok(x) => move x,
         .Err(e) => fail CantStart { why: e.text() },
     }
-    serve(move server, address, http_config(s.service), workers)?
+    serve(move server, address, http.Config { max_body: s.service.most_body() }, patience_of(s.service), workers)?
 }

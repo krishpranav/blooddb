@@ -46,6 +46,11 @@ pub fn Service.slow_search(s: Service) -> Option<u64> {
     if s.slow_query_secs is .Some(x) { .Some((x.to_f64() * 1_000_000.0).to_u64()) } else { .None }
 }
 
+priv const MEGABYTE: u64 = 1_048_576
+
+/// How many bytes the body of a request may have.
+pub fn Service.most_body(s: Service) -> u64 { s.max_request_size_mb.saturating_mul(MEGABYTE) }
+
 @derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
 pub struct Tls {
     pub cert: str,

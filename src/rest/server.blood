@@ -13,10 +13,14 @@ pub struct Server {
     priv tallies: blooddb.watch.Tallies,
     priv birth: Birth,
     priv watch: SlowWatch,
+    priv has_pages: bool,
+    priv most_body: u64,
 }
 
 /// The largest number that a server can have: JavaScript can't count further.
 priv const MOST_PEER: u64 = 9_007_199_254_740_991
+
+pub const USUAL_MOST_BODY: u64 = 33_554_432
 
 /// What decides how the server works.
 pub struct Setup {
@@ -31,6 +35,10 @@ pub struct Setup {
     /// hints about how to make it faster.
     pub slow_request: u64 = blooddb.watch.SLOW,
     pub slow_search: u64 = VERY_SLOW,
+    /// Whether web pages of other sites may use the server.
+    pub has_pages: bool = true,
+    /// How many bytes the body of a request may have.
+    pub most_body: u64 = USUAL_MOST_BODY,
     /// What the server runs on.
     pub system: blooddb.machine.System = blooddb.machine.System { },
 }
@@ -55,6 +63,8 @@ priv fn Server.with_store(setup: Setup, move store: blooddb.store.Store, m: bloo
         tallies: blooddb.watch.Tallies.new(setup.workers),
         birth: Birth.now(setup),
         watch: SlowWatch.new(setup),
+        has_pages: setup.has_pages,
+        most_body: setup.most_body,
     }
 }
 
@@ -135,12 +145,15 @@ priv fn header(rx: [u8], head: http.RequestHead, name: str) -> Option<str> {
     text
 }
 
-priv fn request_of(req: http.WireRequest, rx: [u8]) -> Request {
+priv fn request_of(req: http.WireRequest, rx: [u8], most: u64) -> Request {
     Request {
         method: req.head.method,
         path: parts_of(http.path(rx, req.head)),
         query: http.query_text(rx, req.head),
         body: rx[req.body.off.to_u64()..][..req.body.len.to_u64()],
+        coding: if header(rx, req.head, "content-encoding") is .Some(text) { coding_of(text) } else { .Plain },
+        length: req.head.content_length,
+        most,
         is_json: is_json(header(rx, req.head, "content-type") ?? ""),
     }
 }
@@ -153,7 +166,14 @@ priv fn is_json(kind: str) -> bool {
 
 /// Answers the requests of all clients. `worker`: the number of the thread that does it.
 pub layer Answers(server: std.sync.Shared<Server>, worker: u64): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
-    fn check_head(_head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool { true }
+    /// Nobody waits for a body that is too long. Its request is answered without it, and the connection closed.
+    fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        std.sync.Shared.with<Server, bool>(server, |s: Server| -> bool {
+            if head.content_length <= s.most_body { return true }
+            s.serve(worker, http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, date, true, mut tx)
+            false
+        })
+    }
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.serve(worker, req, rx, date, close, mut tx) })
     }
@@ -163,19 +183,31 @@ priv const MICROSECOND: u64 = 1000
 
 pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let from = std.sys.Clock.now()
-    let w = Wish { date, close, origin: header(rx, req.head, "origin") }
-    let r = request_of(req, rx)
+    let r = request_of(req, rx, s.most_body)
     let found = s.routes.find(r.method, r.path)
-    let reply = Reply.new()
-    let done = try s.respond(found, r, mut reply)
-    let status = match done {
-        .Err(why) => send_refusal(mut tx, why, from, w),
-        .Ok(_) => send_reply(mut tx, mut reply, from, w),
-    }
+    let packing: Option<Packing> = if header(rx, req.head, "accept-encoding") is .Some(text) { packing_for(text) } else { .Some(Packing { }) }
+    let w = Wish { date, close, origin: header(rx, req.head, "origin"), has_pages: s.has_pages, is_old: req.head.minor == 0, packing: packing ?? Packing { }, has_body: !(req.head.method is .Head) }
+    let status = s.send_permission(req.head, rx, mut tx, w) ?? if packing is .None { send_unacceptable(mut tx, w) } else { s.send_answer(found, r, from, mut tx, w) }
     let now = std.sys.Clock.now()
     let (kind, micros) = (blooddb.watch.Kind { label: found.label, status }, (now - from) / MICROSECOND)
     if s.routes.has_collection(found.label) { s.tallies.add(worker, r.path[1], kind, micros, now) } else { s.tallies.add(worker, "", kind, micros, now) }
     if micros >= s.watch.least() && status < 300 { s.note_slow(found, r, micros) }
+}
+
+/// Appends the answer to a browser that asks whether a page may send a request, if that's what this is about.
+priv fn Server.send_permission(s: Server, head: http.RequestHead, rx: [u8], mut tx: std.bytes.Bytes, w: Wish) -> Option<u16> {
+    if !s.has_pages || !(head.method is .Options) { return .None }
+    send_permission(mut tx, header(rx, head, "access-control-request-method"), header(rx, head, "access-control-request-headers"), w)
+}
+
+/// Carries out a request and appends the answer. Returns its status.
+priv fn Server.send_answer(s: Server, found: Target, r: Request, from: u64, mut tx: std.bytes.Bytes, w: Wish) -> u16 needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let reply = Reply.new()
+    let done = try s.respond(found, r, mut reply)
+    match done {
+        .Err(why) => send_refusal(mut tx, why, from, w),
+        .Ok(_) => send_reply(mut tx, mut reply, from, w),
+    }
 }
 
 /// Appends the answer to a request that could be carried out. Returns its status.

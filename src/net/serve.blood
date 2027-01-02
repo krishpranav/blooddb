@@ -9,19 +9,28 @@ namespace blooddb.net
 priv const PATIENCE_MS: i32 = 2
 /// Free space for one read. Most requests with a vector fit.
 priv const READ_ROOM: u64 = 65536
-/// How often deadlines of quiet clients are checked.
-priv const TICK_NS: u64 = 1_000_000_000
+/// How often somebody looks for clients that have been quiet for too long.
+priv const TICK_NS: u64 = 500_000_000
 /// Quiet clients are watched under their place in a list, so these numbers are never used by one.
 priv const LISTENER: u64 = 0xFFFF_FFFF_FFFF_0001
 priv const WAKE: u64 = 0xFFFF_FFFF_FFFF_0002
 priv const STOP: u64 = 0xFFFF_FFFF_FFFF_0003
 
 /// One connected client.
-pub struct Client { priv socket: std.os.Fd, priv conn: http.Conn }
+pub struct Client {
+    priv socket: std.os.Fd,
+    priv conn: http.Conn,
+    /// Whether it ever got an answer.
+    priv has_asked: bool = false,
+    /// What it's expected to send, and since when, in milliseconds.
+    priv wait: Wait = .First,
+    priv since: u64,
+}
 
 /// What all serving threads share.
 pub struct Hub {
     priv config: http.Config,
+    priv patience: Patience,
     /// Clients that have something to say, and new ones.
     priv ready: std.sync.Channel<Client>,
     /// Clients that went quiet.
@@ -36,12 +45,12 @@ pub struct Hub {
 pub struct Door { priv listener: std.os.Fd, priv poller: std.sys.Poller, priv clients: Vec<Option<Client>>, priv free: Vec<u64> }
 
 /// Listens on `address`.
-pub fn open(address: std.sys.SocketAddr, config: http.Config) -> (Hub, Door) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+pub fn open(address: std.sys.SocketAddr, config: http.Config, move patience: Patience) -> (Hub, Door) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
     errdefer std.sys.Net.close_quiet(move listener)
     let waker = poller.waker(std.sys.Token { raw: WAKE })?
-    let hub = Hub { config, ready: std.sync.Channel.unbounded<Client>(), quiet: std.sync.Channel.unbounded<Client>(), waker, ended: std.sync.WaitFlag.new() }
+    let hub = Hub { config, patience, ready: std.sync.Channel.unbounded<Client>(), quiet: std.sync.Channel.unbounded<Client>(), waker, ended: std.sync.WaitFlag.new() }
     (hub, Door { listener, poller, clients: Vec.new_linear<Option<Client>>(), free: [] })
 }
 
@@ -84,9 +93,26 @@ priv fn send(mut c: Client, h: Hub, now: http.Now) -> bool needs { http.ConnHand
         }
         http.wrote(mut c.conn, sent, h.config, now.ms)
         // More requests may have arrived together with the one just answered.
-        if c.conn.owed() { http.received_handler_service(mut c.conn, h.config, now) }
+        if c.conn.owed() { c.answer(h, now) }
     }
     !(c.conn.phase() is .Closed)
+}
+
+/// Answers what has arrived from a client.
+priv fn Client.answer(mut c: Client, h: Hub, now: http.Now) needs { http.ConnHandler } {
+    let from = c.conn.tx.len()
+    http.received_handler_service(mut c.conn, h.config, now)
+    if c.conn.phase() is .Writing { keep: false, .. } { shorten(mut c.conn.tx, from, h.config.max_body, now.date) }
+}
+
+/// Notes what a client is expected to send next. After the last answer, this side of the connection is closed, which
+/// is how clients that read until the end know that there's nothing more.
+priv fn Client.note(mut c: Client, has_answered: bool, now: http.Now) needs { std.sys.Net } {
+    if has_answered { c.has_asked = true }
+    let wait = wait_of(c.conn, c.has_asked)
+    if wait == .End && c.wait != .End { std.sys.Net.shutdown_write(c.socket) ?? () }
+    c.since = next_wait(c.wait, c.since, wait, has_answered, now.ms)
+    c.wait = wait
 }
 
 /// Answers a client's requests until it goes quiet or away.
@@ -100,9 +126,11 @@ priv fn attend(mut c: Client, h: Hub, mut dates: http.DateCache) -> Mood needs {
         let now = dates.now()
         if count == 0 { c.conn.hung_up() } else {
             mend(mut c.conn)
-            http.received_handler_service(mut c.conn, h.config, now)
+            c.answer(h, now)
         }
+        let has_answer = c.conn.tx.len() > c.conn.sent
         if !send(mut c, h, now) { return .Gone }
+        c.note(has_answer, now)
     }
 }
 
@@ -136,7 +164,7 @@ priv fn accept(d: Door, h: Hub, now_ms: u64) needs { std.sys.Net, std.os.Libc } 
         let socket = try { std.sys.Net.accept_nonblocking(d.listener)? } catch { std.sys.IoError { .. } => return }
         // Answers are sent whole, so waiting for more to send with them would only add delay.
         std.os.set_option(socket, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
-        h.offer(Client { socket, conn: http.Conn.open(h.config, now_ms) })
+        h.offer(Client { socket, conn: http.Conn.open(h.config, now_ms), since: now_ms })
     }
 }
 
@@ -170,12 +198,24 @@ priv fn Door.take(mut d: Door, place: u64) -> Option<Client> needs { std.sys.Pol
 }
 
 /// Closes the clients that have been quiet for too long.
-priv fn Door.expire(mut d: Door, now_ms: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn Door.expire(mut d: Door, p: Patience, now: http.Now) needs { std.sys.Net, std.sys.Poll } {
     for place in 0..d.clients.len() {
-        let is_late = if d.clients[place] is .Some(c) { c.conn.phase().deadline() is .Some(until) && until <= now_ms } else { false }
+        let is_late = if d.clients[place] is .Some(c) { now.ms.saturating_sub(c.since) >= p.with(c.wait) } else { false }
         if !is_late { continue }
-        if d.take(place) is .Some(c) { close(move c) }
+        if d.take(place) is .Some(c) { dismiss(move c, now) }
     }
+}
+
+priv const TIMED_OUT: u64 = 408
+
+/// Closes a client that took too long, and tells it so if it was in the middle of a request.
+priv fn dismiss(move c: Client, now: http.Now) needs { std.sys.Net } {
+    if c.wait.is_half() {
+        let text = std.bytes.Bytes.new()
+        push_refusal(mut text, TIMED_OUT, now.date)
+        let _ = std.sys.Net.send_from(c.socket, text, 0) ?? 0
+    }
+    close(move c)
 }
 
 /// Stops the hub as soon as there's something to read from `sign`.
@@ -190,6 +230,7 @@ pub fn Door.watch_all(mut d: Door, h: Hub) needs { std.sys.Net, std.sys.Poll, st
     std.sys.Poll.register_fd(mut d.poller, d.listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let events: Vec<std.sys.PollEvent> = []
     let expired_at = std.sys.Clock.now()
+    let dates = http.DateCache.new()
     while !std.sync.Channel.is_closed(h.quiet) {
         events.clear()
         let _ = std.sys.Poll.wait(mut d.poller, mut events, .Some(TICK_NS))?
@@ -201,7 +242,7 @@ pub fn Door.watch_all(mut d: Door, h: Hub) needs { std.sys.Net, std.sys.Poll, st
         }
         while h.quiet.try_recv() is .Ok(c) { d.watch(move c) }
         if now - expired_at >= TICK_NS {
-            d.expire(now / 1_000_000)
+            d.expire(h.patience, dates.now())
             expired_at = now
         }
     }
