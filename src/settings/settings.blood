@@ -46,6 +46,13 @@ pub fn Service.slow_search(s: Service) -> Option<u64> {
     if s.slow_query_secs is .Some(x) { .Some((x.to_f64() * 1_000_000.0).to_u64()) } else { .None }
 }
 
+/// What is told, and where. The level of its own counts more than the one for everything.
+pub fn Settings.told(s: Settings) -> blooddb.api.LoggerConfig {
+    let c = s.logger.clone()
+    if c.log_level is .None { c.log_level = s.log_level.clone() }
+    c
+}
+
 priv const MEGABYTE: u64 = 1_048_576
 
 /// How many bytes the body of a request may have.
@@ -63,6 +70,8 @@ pub struct Tls {
 @derive(blooddb.json.Read, blooddb.json.Check, Eq, Show)
 pub struct Settings {
     pub log_level: Option<str>,
+    /// What is told, and where.
+    pub logger: blooddb.api.LoggerConfig = blooddb.api.LoggerConfig { },
     pub storage: blooddb.store.Storage,
     pub service: Service,
     pub telemetry_disabled: bool = false,

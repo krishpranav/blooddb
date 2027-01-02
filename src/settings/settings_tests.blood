@@ -47,3 +47,11 @@ test "settings files are found by their names without an ending" {
         assert without.settings.service.http_port == 6333
     }
 }
+
+test "the log's own level counts more than the one for everything" {
+    let usual = Tree.of_json(USUAL)?
+    let plain = settings_of(usual.clone().under(Tree.of_vars([("QDRANT__LOG_LEVEL", "warn"), ("QDRANT__LOGGER__ON_DISK__LOG_FILE", "a.log")])))?
+    assert plain.told() == blooddb.api.LoggerConfig { log_level: .Some("warn"), on_disk: blooddb.api.DiskLogger { log_file: .Some("a.log") } }
+    let own = settings_of(usual.under(Tree.of_yaml("log_level: warn\nlogger: {log_level: debug, format: json, color: true}\n")?))?
+    assert own.told() == blooddb.api.LoggerConfig { log_level: .Some("debug"), format: .Some(.Json), color: .Some(.Explicit(true)) }
+}

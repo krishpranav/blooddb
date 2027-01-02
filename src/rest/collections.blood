@@ -39,6 +39,7 @@ pub fn Server.about_collection(s: Server, t: CollectionTask, r: Request, mut rep
         .Drop => {
             let name = r.collection_name()?
             let _ = Options.of(r.query).at_least_one("timeout")?
+            s.log.say(.Info, blooddb.log.COLLECTIONS, "Deleting collection $name")
             match try s.store.delete(name) { .Ok(is_there) => { s.watch.collection_is_gone(name); reply.result(is_there) }, .Err(e) => fail failed(move e) }
         }
         .AllAliases => reply.result(blooddb.api.CollectionsAliasesResponse { aliases: s.store.aliases() }),
@@ -68,24 +69,27 @@ priv fn Server.create_collection(s: Server, r: Request, mut reply: Reply) needs 
     // Times are kept to the millisecond.
     let now = blooddb.api.Moment { micros: std.sys.Clock.wall().ns / 1_000_000 * 1000 }
     let uuid = std.Uuid.v4() ?? { fail failed(blooddb.store.service_error("No random numbers")) }
+    s.log.say(.Info, blooddb.log.COLLECTIONS, "Creating collection $name")
     match try s.store.create(name, wanted, uuid, now) { .Ok(_) => reply.result(true), .Err(e) => fail failed(move e) }
 }
 
-priv fn Server.update_collection(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs } fails { Refusal } {
+priv fn Server.update_collection(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs } fails { Refusal } {
     let name = r.collection_name()?
     let _ = Options.of(r.query).at_least_one("timeout")?
     let wanted = r.read<blooddb.api.UpdateCollection>()?
     let changed = try blooddb.store.check_change(wanted)
     if changed is .Err(e) { fail failed(e.clone()) }
+    s.log.say(.Info, blooddb.log.COLLECTIONS, "Updating collection $name")
     let _ = s.with_collection(name, |c: blooddb.store.Collection| -> Result<blooddb.store.Outcome, blooddb.store.Failure> {
         match try c.change(wanted) { .Ok(_) => .Ok(blooddb.store.Outcome { op: .None, failure: .None }), .Err(e) => .Err(e) }
     })?
     reply.result(true)
 }
 
-priv fn Server.change_aliases(s: Server, r: Request, mut reply: Reply) needs { std.sys.Fs } fails { Refusal } {
+priv fn Server.change_aliases(s: Server, r: Request, mut reply: Reply) needs { std.sys.Clock, std.sys.Fs } fails { Refusal } {
     let _ = Options.of(r.query).at_least_one("timeout")?
     let wanted = r.read<blooddb.api.ChangeAliasesOperation>()?
+    s.log.say(.Debug, blooddb.log.COLLECTIONS, "Changing aliases")
     match try s.store.change_aliases(wanted) { .Ok(_) => reply.result(true), .Err(e) => fail failed(move e) }
 }
 

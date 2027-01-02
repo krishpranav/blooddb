@@ -1,0 +1,145 @@
+/// What's written where, and when.
+namespace blooddb.log
+
+/// The lines of a text without their times.
+priv fn untimed(text: str) -> Vec<str> {
+    [(std.text.split(line, "Z ")[1]).clone() for line in std.text.lines(text) if std.text.contains(line, "Z ")]
+}
+
+priv fn in_file(path: str) -> Vec<str> needs { std.sys.Fs } { untimed(std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? [])) }
+
+priv fn level(l: str) -> blooddb.api.LoggerConfig { blooddb.api.LoggerConfig { log_level: .Some(l.clone()) } }
+
+/// A setting with a file at `path` that only gets warnings.
+priv fn with_disk(path: str) -> Wanted {
+    Wanted { config: blooddb.api.LoggerConfig { on_disk: blooddb.api.DiskLogger { enabled: .Some(true), log_file: .Some(path.clone()), log_level: .Some("warn") } } }
+}
+
+test "lines wait until they're written, and come in order" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let l = Log.new(Wanted { })
+        defer l.close()
+        assert !l.is_due()
+        l.say(.Info, SERVER, "one")
+        l.say(.Debug, SERVER, "unwanted")
+        l.say(.Error, REQUESTS, "two")
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+        l.flush()
+        l.flush()
+        assert untimed(std.sys.Stdio.CaptureControl.stdout_text()?) == [" INFO blooddb: one".clone(), "ERROR blooddb::requests: two"].to_vec()
+        assert !l.is_due()
+    }
+}
+
+test "lines are due when they have waited, or when there are many" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let l = Log.new(Wanted { })
+        defer l.close()
+        l.say(.Info, SERVER, "x".repeat(MANY))
+        assert l.is_due()
+        l.flush()
+        // The oldest line counts, not the last one.
+        for _ in 0..2 {
+            l.say(.Info, SERVER, "x")
+            std.sys.Clock.sleep(std.time.millis(LONG_NS.to_i64() / 2_000_000 + 2))
+        }
+        assert l.is_due()
+    }
+}
+
+test "the file gets its own choice of lines, also when it was there before" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let path = "${place.path()}/server.log"
+        for text in ["first", "second"] {
+            let l = Log.open(with_disk(path))
+            l.say(.Info, SERVER, "only on the terminal")
+            l.say(.Warn, SERVER, text)
+            l.flush()
+            l.close()
+        }
+        assert in_file(path) == [" WARN blooddb: first".clone(), " WARN blooddb: second"].to_vec()
+        assert untimed(std.sys.Stdio.CaptureControl.stdout_text()?).len() == 4
+    }
+}
+
+test "a file that can't be opened is told about, and the server goes on" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let path = "${place.path()}/no/folder.log"
+        let l = Log.open(with_disk(path))
+        defer l.close()
+        l.flush()
+        assert l.config().on_disk.enabled == .Some(false)
+        assert untimed(std.sys.Stdio.CaptureControl.stdout_text()?) == ["ERROR blooddb: No log file is written: failed to open log file $path"].to_vec()
+    }
+}
+
+test "what is written can change while the server runs" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let path = "${place.path()}/server.log"
+        let l = Log.open(with_disk(path))
+        defer l.close()
+        assert l.reads_access()
+        l.change(level("error,nonsense=2x"))?
+        assert !l.reads_access()
+        l.say(.Info, SERVER, "not any more")
+        l.say(.Warn, SERVER, "only in the file")
+        // The file stays open, and nobody can choose another one.
+        let elsewhere = blooddb.api.LoggerConfig { on_disk: blooddb.api.DiskLogger { log_file: .Some("/elsewhere"), log_level: .Some("info") } }
+        l.change(elsewhere)?
+        assert l.reads_access() && l.config().on_disk.log_file == .Some(path.clone())
+        l.say(.Info, SERVER, "now too")
+        l.change(blooddb.api.LoggerConfig { on_disk: blooddb.api.DiskLogger { enabled: .Some(false) } })?
+        l.say(.Error, SERVER, "the file is closed")
+        l.flush()
+        // What waited for the file was still written before it was closed.
+        assert untimed(std.sys.Stdio.CaptureControl.stdout_text()?) == ["ERROR blooddb: the file is closed"].to_vec()
+        assert in_file(path) == [" WARN blooddb: `nonsense=2x` in the log level isn't understood, so it's ignored".clone(), " WARN blooddb: only in the file", " INFO blooddb: now too"].to_vec()
+    }
+}
+
+test "nothing waits for a file that isn't there" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs } {
+        let l = Log.new(Wanted { config: level("error") })
+        defer l.close()
+        l.say(.Info, SERVER, "x".repeat(MANY))
+        assert !l.reads_access() && !l.is_due()
+    }
+}
+
+test "a change that isn't possible changes nothing" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let l = Log.new(Wanted { config: level("info") })
+        defer l.close()
+        let wanted = blooddb.api.LoggerConfig { log_level: .Some("error"), on_disk: blooddb.api.DiskLogger { enabled: .Some(true) } }
+        assert (try l.change(wanted)) is .Err(e) && e.why == "log file is not specified (it can only be specified in the config file)"
+        assert l.config() == level("info") && l.reads_access()
+    }
+}
+
+test "a file that can't be written is told about once, until it works again" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let path = "${place.path()}/server.log"
+        std.sys.Fs.write(path, [])?
+        let s = Sink { file: .Some(std.sys.Fs.open(path, .Read)?), path: path.clone(), has_failed: false }
+        let first = s.write("a")
+        let second = s.write("b")
+        let Sink { file, .. } = move s
+        close_file(move file)
+        let well = Sink { file: .Some(std.sys.Fs.open(path, .Append)?), path: path.clone(), has_failed: true }
+        let third = well.write("c")
+        let is_well = !well.has_failed
+        let Sink { file, .. } = move well
+        close_file(move file)
+        assert std.text.starts_with(first ?? "", "Can't write to the log file $path: ")
+        assert second is .None && third is .None && is_well
+        assert std.sys.Fs.read(path)? == [99u8].to_vec()
+    }
+}

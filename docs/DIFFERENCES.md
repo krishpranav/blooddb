@@ -113,6 +113,20 @@ in different ways:
 - The hints in `/issues` come in the order in which they were found, and at most 1,000 are kept. If several indexes
   would help, they always come in the same order.
 
+## The log
+
+`log_level`, `logger` and `POST /logger` work as in Qdrant, and the lines look the same. But they come from other parts of a
+program, so a rule for some of them has other names: `blooddb::access` for answered requests (Qdrant has
+`actix_web::middleware::logger`), `blooddb::requests` for those that failed because of the server, `blooddb::collections`,
+`blooddb::background` and `blooddb`.
+
+- In JSON, a line has the fields `timestamp`, `level`, `fields.message` and `target`.
+- Characters that could move the cursor or start a new line are written like `\n` or `\x1b`, so that no client can fake
+  a line.
+- `span_events` and `buffer_size_bytes` are kept and shown, but change nothing: there are no spans, and lines are written
+  within 20 ms.
+- Work in the background that fails again and again for the same reason is told once.
+
 ## Strict mode
 
 - Limits on the size of a collection count at once. Qdrant looks at the size again after every 32 checks.

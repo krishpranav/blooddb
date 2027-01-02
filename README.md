@@ -309,7 +309,7 @@ Every single result is in `bench/results`.
 | **Vectors** | Dense, sparse, several per point (MaxSim) and named ones, as 32-bit and 16-bit floats or bytes; cosine, dot product, Euclid, Manhattan. All have an index | Vectors that stay on the disk, to save memory |
 | **Queries** | Nearest, recommend, discover, context, hybrid (RRF, DBSF), BM25, formulas, order by, random, MMR, relevance feedback, groups, facets, distance matrices, nested prefetch | Models that turn texts and pictures into vectors |
 | **Filters** | Every condition that Qdrant has, also on nested objects. All eight types of payload index, used by vector searches, counts, orders, facets and BM25 | Accents and word endings in full-text search (`ascii_folding`, `stemmer`) |
-| **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas, telemetry, metrics for Prometheus, a log of slow requests, CORS, compressed answers | Snapshots, clusters of several servers |
+| **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas, telemetry, metrics for Prometheus, a log of slow requests, an access log, CORS, compressed answers | Snapshots, clusters of several servers |
 | **Languages** | Qdrant's Python client, over REST | Own client libraries |
 
 ## How it works
@@ -352,7 +352,7 @@ More about it is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
 | **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
 | **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
-| **Unit tests** | 422 of them run with `blood test`, many with random data. |
+| **Unit tests** | 439 of them run with `blood test`, many with random data. |
 
 ## Phases
 
@@ -388,6 +388,7 @@ Each phase builds on the one before it, and each has a pull request. What comes 
 | [25](https://github.com/krishpranav/blooddb/pull/25) | **Looking inside:** what the optimizers do, where the memory goes, and how segments are searched |
 | [26](https://github.com/krishpranav/blooddb/pull/26) | **Slow requests** are remembered, and searches that lack an index get a hint |
 | [27](https://github.com/krishpranav/blooddb/pull/27) | **Web pages** may ask the server (CORS), and long answers are compressed |
+| [28](https://github.com/krishpranav/blooddb/pull/28) | **A log** of what the server does, with a line for every request |
 
 ## Where it differs from Qdrant
 

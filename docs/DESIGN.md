@@ -279,3 +279,7 @@ Requests that take 50 ms or longer are remembered, the 32 slowest of each kind (
 first: a vector becomes its length, and a payload the names of its fields. So the same search with other vectors is one entry with
 a count. If a search takes longer than `service.slow_query_secs`, its filters are compared with the indexes of the
 collection, by the same rules that strict mode uses, and `/issues` tells which ones are missing.
+
+Lines of the log only go into memory at first (`src/log/log.blood`). A thread writes what has gathered when its client has nothing more
+to ask, or after 20 ms, or once there are 64 KiB. So a client never waits for the terminal, and many requests share one write. What
+is told about a server that stops is written before it ends. If the machine loses its power, the last lines can be missing.

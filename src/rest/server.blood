@@ -8,7 +8,9 @@ pub struct Server {
     priv routes: Routes,
     /// The number that tells this server from others in a cluster.
     priv peer: u64,
-    priv logger: std.sync.Mutex<blooddb.api.LoggerConfig>,
+    pub log: blooddb.log.Log,
+    /// What's wrong in the background and has been told.
+    priv told: std.sync.Mutex<Vec<str>>,
     priv quotas: blooddb.machine.Quotas,
     priv tallies: blooddb.watch.Tallies,
     priv birth: Birth,
@@ -25,7 +27,9 @@ pub const USUAL_MOST_BODY: u64 = 33_554_432
 /// What decides how the server works.
 pub struct Setup {
     pub storage: blooddb.store.Storage = blooddb.store.Storage { },
-    pub logger: blooddb.api.LoggerConfig = blooddb.api.LoggerConfig { },
+    pub log: blooddb.log.Wanted = blooddb.log.Wanted { },
+    /// What was noticed before there was a log.
+    pub notes: Vec<(blooddb.log.Level, str)> = [],
     pub processors: u64,
     /// How many threads answer requests.
     pub workers: u64 = 1,
@@ -44,21 +48,26 @@ pub struct Setup {
 }
 
 /// A server that has everything only in memory.
-pub fn Server.new(setup: Setup) -> Server needs { std.sys.Clock, std.sys.Random } { Server.with_store(setup, blooddb.store.Store.new(setup.storage), new_memory()) }
+pub fn Server.new(setup: Setup) -> Server needs { std.sys.Clock, std.sys.Random } { Server.with_store(setup, blooddb.store.Store.new(setup.storage), new_memory(), blooddb.log.Log.new(setup.log)) }
 
 /// A server with everything that the one before it had in the same folder.
 pub fn Server.open(setup: Setup) -> Server needs { std.sys.Clock, std.sys.Random, std.sys.Fs, blooddb.disk.Files } fails { blooddb.store.Failure } {
     let store = blooddb.store.Store.open(setup.storage)?
-    match try remembered(store) { .Ok(m) => Server.with_store(setup, move store, m), .Err(e) => { store.close(); fail e } }
+    let m = match try remembered(store) { .Ok(m) => m, .Err(e) => { store.close(); fail e } }
+    let s = Server.with_store(setup, move store, m, blooddb.log.Log.open(setup.log))
+    for name in s.store.names() { s.log.say(.Info, blooddb.log.COLLECTIONS, "Opened collection $name") }
+    s
 }
 
-priv fn Server.with_store(setup: Setup, move store: blooddb.store.Store, m: blooddb.store.Memory) -> Server needs { std.sys.Clock, std.sys.Random } {
+priv fn Server.with_store(setup: Setup, move store: blooddb.store.Store, m: blooddb.store.Memory, move log: blooddb.log.Log) -> Server needs { std.sys.Clock, std.sys.Random } {
+    for (level, text) in setup.notes { log.say(level, blooddb.log.SERVER, text) }
     Server {
         store,
         processors: setup.processors,
         routes: Routes.new(),
         peer: m.peer,
-        logger: std.sync.Mutex.new<blooddb.api.LoggerConfig>(setup.logger.clone()),
+        log: move log,
+        told: std.sync.Mutex.new<Vec<str>>([]),
         quotas: blooddb.machine.Quotas.new(setup.storage.storage_path, m.quotas.clone() ?? setup.storage.quotas),
         tallies: blooddb.watch.Tallies.new(setup.workers),
         birth: Birth.now(setup),
@@ -90,16 +99,31 @@ priv const SETTLING: u64 = 5
 
 /// Does what has to be done every now and then. `round`: how often that was before, with a second in
 /// between.
-pub fn Server.tend(s: Server, round: u64) needs { std.sys.Fs, blooddb.disk.Files } {
+pub fn Server.tend(s: Server, round: u64) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files } {
     s.quotas.look()
     if round % SETTLING == 0 { s.store.settle() }
     s.store.tend(round)
+    s.tell_troubles()
+}
+
+/// Tells what has gone wrong in the background since the last time.
+priv fn Server.tell_troubles(s: Server) needs { std.sys.Clock, std.sys.Fs } {
+    let now = ["Work on collection `$name` failed: $why" for (name, why) in s.store.troubles()]
+    let before = std.sync.Mutex.with<Vec<str>, Vec<str>>(s.told, |mut t: Vec<str>| -> Vec<str> { std.mem.replace<Vec<str>>(mut t, [without_digits(text) for text in now]) })
+    for text in now { if !before.contains(without_digits(text)) { s.log.say(.Error, blooddb.log.BACKGROUND, text) } }
+}
+
+/// Every try has files with other numbers, and it's still the same trouble.
+priv fn without_digits(text: str) -> str {
+    let bytes: [u8] = text
+    std.text.from_utf8_lossy([b for b in bytes if !std.text.is_ascii_digit(b)])
 }
 
 pub fn Server.close(move s: Server) needs { std.sys.Fs } {
-    let Server { store, logger, quotas, tallies, watch, .. } = move s
+    let Server { store, log, told, quotas, tallies, watch, .. } = move s
     store.close()
-    let _ = std.sync.Mutex.into_inner<blooddb.api.LoggerConfig>(move logger)
+    log.close()
+    let _ = std.sync.Mutex.into_inner<Vec<str>>(move told)
     quotas.close()
     tallies.close()
     watch.close()
@@ -164,24 +188,33 @@ priv fn is_json(kind: str) -> bool {
     std.text.ends_with(name, "/json") || std.text.ends_with(name, "+json")
 }
 
-/// Answers the requests of all clients. `worker`: the number of the thread that does it.
-pub layer Answers(server: std.sync.Shared<Server>, worker: u64): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+/// Answers the requests of all clients. `worker`: the number of the thread that does it. `seat`: who it's answering.
+pub layer Answers(server: std.sync.Shared<Server>, worker: u64, seat: std.sync.Shared<blooddb.net.Seat>): http.ConnHandler needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     /// Nobody waits for a body that is too long. Its request is answered without it, and the connection closed.
     fn check_head(head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
         std.sync.Shared.with<Server, bool>(server, |s: Server| -> bool {
             if head.content_length <= s.most_body { return true }
-            s.serve(worker, http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, date, true, mut tx)
+            s.serve_guest(worker, seat, http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }, rx, date, true, mut tx)
             false
         })
     }
     fn handle(req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
-        std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.serve(worker, req, rx, date, close, mut tx) })
+        std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.serve_guest(worker, seat, req, rx, date, close, mut tx) })
     }
 }
 
 priv const MICROSECOND: u64 = 1000
 
-pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+/// Answers a request, and leaves a line about it if anybody reads those.
+priv fn Server.serve_guest(s: Server, worker: u64, seat: std.sync.Shared<blooddb.net.Seat>, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    let from = tx.len()
+    let done = s.serve(worker, req, rx, date, close, mut tx)
+    if !s.log.reads_access() { return }
+    let guest = std.sync.Shared.with<blooddb.net.Seat, str>(seat, |x: blooddb.net.Seat| -> str { x.guest() })
+    s.note_access(guest, req.head, rx, done, tx.view_of(), from)
+}
+
+pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) -> Served needs { std.sys.Clock, std.sys.Fs, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
     let from = std.sys.Clock.now()
     let r = request_of(req, rx, s.most_body)
     let found = s.routes.find(r.method, r.path)
@@ -192,6 +225,7 @@ pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], dat
     let (kind, micros) = (blooddb.watch.Kind { label: found.label, status }, (now - from) / MICROSECOND)
     if s.routes.has_collection(found.label) { s.tallies.add(worker, r.path[1], kind, micros, now) } else { s.tallies.add(worker, "", kind, micros, now) }
     if micros >= s.watch.least() && status < 300 { s.note_slow(found, r, micros) }
+    Served { status, ns: now - from }
 }
 
 /// Appends the answer to a browser that asks whether a page may send a request, if that's what this is about.
@@ -205,7 +239,10 @@ priv fn Server.send_answer(s: Server, found: Target, r: Request, from: u64, mut 
     let reply = Reply.new()
     let done = try s.respond(found, r, mut reply)
     match done {
-        .Err(why) => send_refusal(mut tx, why, from, w),
+        .Err(why) => {
+            if why is .Failed(f) && f.kind == .Service { s.log.say(.Error, blooddb.log.REQUESTS, "Error processing request: ${f.text()}") }
+            send_refusal(mut tx, why, from, w)
+        }
         .Ok(_) => send_reply(mut tx, mut reply, from, w),
     }
 }

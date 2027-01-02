@@ -25,6 +25,8 @@ pub struct Client {
     /// What it's expected to send, and since when, in milliseconds.
     priv wait: Wait = .First,
     priv since: u64,
+    /// Where it is.
+    priv address: str,
 }
 
 /// What all serving threads share.
@@ -115,8 +117,8 @@ priv fn Client.note(mut c: Client, has_answered: bool, now: http.Now) needs { st
     c.wait = wait
 }
 
-/// Answers a client's requests until it goes quiet or away.
-priv fn attend(mut c: Client, h: Hub, mut dates: http.DateCache) -> Mood needs { http.ConnHandler, std.sys.Net, std.sys.Clock, std.os.Libc } {
+/// Answers a client's requests until it goes quiet or away, and calls `between` after each answer.
+priv fn attend(mut c: Client, h: Hub, mut dates: http.DateCache, between: () -> ()) -> Mood needs { http.ConnHandler, std.sys.Net, std.sys.Clock, std.os.Libc } {
     loop {
         if !is_ready(c.socket, std.os.POLLIN, PATIENCE_MS) { return .Quiet }
         let count = try { std.sys.Net.recv_upto(c.socket, mut c.conn.rx, READ_ROOM)? } catch {
@@ -131,15 +133,20 @@ priv fn attend(mut c: Client, h: Hub, mut dates: http.DateCache) -> Mood needs {
         let has_answer = c.conn.tx.len() > c.conn.sent
         if !send(mut c, h, now) { return .Gone }
         c.note(has_answer, now)
+        between()
     }
 }
 
-/// The work of one serving thread. Returns when the hub is stopped.
-pub fn Hub.work(h: Hub) needs { http.ConnHandler, std.sys.Net, std.sys.Clock, std.os.Libc } {
+/// The work of one serving thread. `seat` always tells who it's answering. `between` is called after every answer, and
+/// `quiet` when there's nothing left to do for a client. Returns when the hub is stopped.
+pub fn Hub.work(h: Hub, seat: Seat, between: () -> (), quiet: () -> ()) needs { http.ConnHandler, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let dates = http.DateCache.new()
     loop {
         let c = try { h.ready.recv()? } catch { std.sync.ChannelClosed {} => return }
-        if attend(mut c, h, mut dates) is .Gone {
+        seat.sit(c.address)
+        let mood = attend(mut c, h, mut dates, between)
+        quiet()
+        if mood is .Gone {
             close(move c)
             continue
         }
@@ -164,7 +171,8 @@ priv fn accept(d: Door, h: Hub, now_ms: u64) needs { std.sys.Net, std.os.Libc } 
         let socket = try { std.sys.Net.accept_nonblocking(d.listener)? } catch { std.sys.IoError { .. } => return }
         // Answers are sent whole, so waiting for more to send with them would only add delay.
         std.os.set_option(socket, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1) ?? ()
-        h.offer(Client { socket, conn: http.Conn.open(h.config, now_ms), since: now_ms })
+        let address = address_of(socket)
+        h.offer(Client { socket, conn: http.Conn.open(h.config, now_ms), since: now_ms, address })
     }
 }
 

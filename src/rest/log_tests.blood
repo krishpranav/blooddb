@@ -1,0 +1,67 @@
+/// What a server tells about its work.
+namespace blooddb.rest
+
+/// What a server in memory tells while it's asked `lines`, without the times and how long answers took.
+priv fn lines_for(setup: Setup, lines: [str]) -> Vec<str> needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, blooddb.disk.Files, std.sys.Random, blooddb.machine.Computer } {
+    provide { std.sys.Stdio.Capture } {
+        let server = std.sync.Shared.new<Server>(Server.new(setup))
+        for line in lines { let _ = wire(server, line) }
+        std.sync.Shared.with<Server, ()>(server, |s: Server| -> () { s.log.flush() })
+        server.release_with({ move s => s.close() })
+        let text = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        [without_time(std.text.split(line, "Z ")[1]) for line in std.text.lines(text)]
+    }
+}
+
+/// An access line without its last word, and any other line as it is.
+priv fn without_time(line: str) -> str {
+    if !std.text.contains(line, ACCESS_LINE) { return line.clone() }
+    let end = std.bytes.rfind_byte(line, ' ') ?? line.len()
+    line[..end].clone()
+}
+
+priv const ACCESS_LINE: str = "blooddb::access: "
+
+priv fn get(path: str, more: str) -> str { "GET $path HTTP/1.1\r\nhost: here\r\n$more\r\n" }
+
+test "every answered request gets a line, but not what is asked every second" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer, std.sys.Stdio.Null } {
+        let asked = [get("/collections?x=%20y", ""), get("/nowhere", "referer: http://a/\"b\"\r\nuser-agent: me\r\n"), get("/collections", "user-agent: caf\u{e9}\r\n"), "HEAD /collections HTTP/1.0\r\n\r\n".clone()].to_vec()
+        for path in ["/", "/metrics", "/telemetry", "/healthz", "/readyz", "/livez"] { asked.push(get(path, "")) }
+        let body = "{\"result\":{\"collections\":[]},\"status\":\"ok\",\"time\":".len()
+        let told = lines_for(Setup { processors: 2 }, asked)
+        assert told.len() == 4
+        // How long it took to answer is the only number in a body whose length changes.
+        assert std.text.starts_with(told[0], " INFO blooddb::access: - \"GET /collections?x=%20y HTTP/1.1\" 200 ") && std.text.ends_with(told[0], " \"-\" \"-\"")
+        let length = std.num.parse_u64(std.text.split(told[0], " ")[8]) ?? 0
+        assert length > body && length < body + 20
+        assert told[1] == " INFO blooddb::access: - \"GET /nowhere HTTP/1.1\" 404 0 \"http://a/\"b\"\" \"me\""
+        assert std.text.ends_with(told[2], " \"-\" \"-\"")
+        assert told[3] == " INFO blooddb::access: - \"HEAD /collections HTTP/1.0\" 405 0 \"-\" \"-\""
+    }
+}
+
+test "changes of collections and failures of the server are told, mistakes of clients aren't" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, blooddb.disk.Copied, blooddb.machine.Computer, std.sys.Stdio.Null } {
+        let asked = ["PUT /collections/c HTTP/1.1\r\nhost: here\r\ncontent-length: 2\r\n\r\n{}".clone(), "PATCH /collections/c HTTP/1.1\r\nhost: here\r\ncontent-length: 2\r\n\r\n{}", "PUT /collections/c HTTP/1.1\r\nhost: here\r\ncontent-length: 2\r\n\r\n{}", "POST /logger HTTP/1.1\r\nhost: here\r\ncontent-type: application/json\r\ncontent-length: 28\r\n\r\n{\"on_disk\":{\"enabled\":true}}", "DELETE /collections/c HTTP/1.1\r\nhost: here\r\n\r\n"].to_vec()
+        let quiet = blooddb.log.Wanted { config: blooddb.api.LoggerConfig { log_level: .Some("info,blooddb::access=off") } }
+        let told = lines_for(Setup { processors: 2, log: quiet, notes: [(blooddb.log.Level.Warn, "before all")] }, asked)
+        assert told == [" WARN blooddb: before all".clone(), " INFO blooddb::collections: Creating collection c", " INFO blooddb::collections: Updating collection c", " INFO blooddb::collections: Creating collection c", "ERROR blooddb::requests: Error processing request: Service internal error: log file is not specified (it can only be specified in the config file)", " INFO blooddb::collections: Deleting collection c"].to_vec()
+    }
+}
+
+test "what goes wrong in the background is told once" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, blooddb.disk.Pages, blooddb.disk.Mapped, blooddb.machine.Computer, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        let place = std.test.TempDir.new()?
+        defer place.close_quiet()
+        let s = Server.open(setup_in(place.path()))?
+        defer s.close()
+        assert ask(s, .Put, "/collections/c", MADE) == "true"
+        assert std.text.contains(ask(s, .Put, "/collections/c/points?wait=true", POINTS), "completed")
+        std.sys.Fs.remove_tree("${place.path()}/collections")?
+        for round in 0u64..3 { s.tend(round * 5) }
+        s.log.flush()
+        let told = [line.clone() for line in std.text.lines(std.sys.Stdio.CaptureControl.stdout_text()?) if std.text.contains(line, "ERROR")]
+        assert told.len() == 1 && std.text.contains(told[0], "ERROR blooddb::background: Work on collection `c` failed: ")
+    }
+}

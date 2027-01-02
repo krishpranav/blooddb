@@ -1,0 +1,36 @@
+/// Who a thread is answering.
+namespace blooddb.net
+
+/// Tells those who answer requests where the client is. The HTTP package doesn't.
+pub struct Seat { priv guest: std.sync.Mutex<str> }
+
+pub fn Seat.new() -> Seat { Seat { guest: std.sync.Mutex.new<str>("") } }
+
+/// The address of the client that is being answered, without its port. Empty if it isn't known.
+pub fn Seat.guest(s: Seat) -> str { std.sync.Mutex.with<str, str>(s.guest, |mut g: str| -> str { g.clone() }) }
+
+pub fn Seat.sit(s: Seat, address: str) { std.sync.Mutex.with<str, ()>(s.guest, |mut g: str| -> () { g = address.clone() }) }
+
+pub fn Seat.close(move s: Seat) {
+    let Seat { guest } = move s
+    let _ = std.sync.Mutex.into_inner<str>(move guest)
+}
+
+priv const ROOM: u32 = 128
+
+/// The address at the other end of a connection.
+fn address_of(socket: std.os.Fd) -> str needs { std.os.Libc } {
+    let who = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: ROOM }
+    std.os.Libc.getpeername(socket.borrow().raw_fd(), mut who, mut len) ?? { return "" }
+    let address = std.os.sockaddr_decode(who, len.len) ?? { return "" }
+    address.ip().text()
+}
+
+test "a thread knows who it's answering" {
+    let s = Seat.new()
+    defer s.close()
+    assert s.guest() == ""
+    s.sit("10.0.0.1")
+    assert s.guest() == "10.0.0.1"
+}
