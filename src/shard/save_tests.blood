@@ -234,6 +234,7 @@ priv fn troubles(n: u64) -> Vec<std.sim.SimFsFaults> {
     ]
 }
 
+@timeout(ms: 180000)
 test "a disk that fails at any one moment, or is full, does no harm" {
     provide { std.sim.SimDisk, blooddb.disk.Copied, std.sys.SimFs, std.tasks.PoolTasks } {
         let seen: Vec<u64> = [0, 0, 0, 0, 0]

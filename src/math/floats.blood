@@ -13,6 +13,20 @@ priv fn add_lanes(v: simd<f32, 4>) -> f32 {
     (std.simd.f32x4.lane(v, 0) + std.simd.f32x4.lane(v, 1)) + (std.simd.f32x4.lane(v, 2) + std.simd.f32x4.lane(v, 3))
 }
 
+/// The sums of the neighbours in two registers.
+@inline(always)
+priv fn add_neighbours(v: simd<f32, 4>, w: simd<f32, 4>) -> simd<f32, 4> {
+    let even = std.simd.f32x4.from_array([std.simd.f32x4.lane(v, 0), std.simd.f32x4.lane(v, 2), std.simd.f32x4.lane(w, 0), std.simd.f32x4.lane(w, 2)])
+    let odd = std.simd.f32x4.from_array([std.simd.f32x4.lane(v, 1), std.simd.f32x4.lane(v, 3), std.simd.f32x4.lane(w, 1), std.simd.f32x4.lane(w, 3)])
+    even + odd
+}
+
+/// [[add_lanes]] of four registers.
+@inline(always)
+priv fn add_each(p: simd<f32, 4>, q: simd<f32, 4>, r: simd<f32, 4>, s: simd<f32, 4>) -> simd<f32, 4> {
+    add_neighbours(add_neighbours(p, q), add_neighbours(r, s))
+}
+
 @inline(always)
 priv fn at(x: [u8], i: u64) -> simd<f32, 4> { std.simd.f32x4.load(x, i) }
 
@@ -72,30 +86,91 @@ priv fn four_pairs(metric: Metric, x: [u8], p: [u8], q: [u8], r: [u8], s: [u8], 
     let (sa, sb, sc, sd) = (zero, zero, zero, zero)
     let i = 0u64
     while i + STEP <= n {
-        let (a, b) = (at(x, i), at(x, i + REGISTER))
-        let (c, d) = (at(x, i + 2 * REGISTER), at(x, i + 3 * REGISTER))
-        pa = more(metric, a, at(p, i), pa)
-        pb = more(metric, b, at(p, i + REGISTER), pb)
-        pc = more(metric, c, at(p, i + 2 * REGISTER), pc)
-        pd = more(metric, d, at(p, i + 3 * REGISTER), pd)
-        qa = more(metric, a, at(q, i), qa)
-        qb = more(metric, b, at(q, i + REGISTER), qb)
-        qc = more(metric, c, at(q, i + 2 * REGISTER), qc)
-        qd = more(metric, d, at(q, i + 3 * REGISTER), qd)
-        ra = more(metric, a, at(r, i), ra)
-        rb = more(metric, b, at(r, i + REGISTER), rb)
-        rc = more(metric, c, at(r, i + 2 * REGISTER), rc)
-        rd = more(metric, d, at(r, i + 3 * REGISTER), rd)
-        sa = more(metric, a, at(s, i), sa)
-        sb = more(metric, b, at(s, i + REGISTER), sb)
-        sc = more(metric, c, at(s, i + 2 * REGISTER), sc)
-        sd = more(metric, d, at(s, i + 3 * REGISTER), sd)
+        // Each of these is checked once. Then the loads need no checks.
+        let (xs, ps, qs, rs, ss) = (x[i..i + STEP], p[i..i + STEP], q[i..i + STEP], r[i..i + STEP], s[i..i + STEP])
+        let (a, b, c, d) = (at(xs, 0), at(xs, REGISTER), at(xs, 2 * REGISTER), at(xs, 3 * REGISTER))
+        pa = more(metric, a, at(ps, 0), pa)
+        pb = more(metric, b, at(ps, REGISTER), pb)
+        pc = more(metric, c, at(ps, 2 * REGISTER), pc)
+        pd = more(metric, d, at(ps, 3 * REGISTER), pd)
+        qa = more(metric, a, at(qs, 0), qa)
+        qb = more(metric, b, at(qs, REGISTER), qb)
+        qc = more(metric, c, at(qs, 2 * REGISTER), qc)
+        qd = more(metric, d, at(qs, 3 * REGISTER), qd)
+        ra = more(metric, a, at(rs, 0), ra)
+        rb = more(metric, b, at(rs, REGISTER), rb)
+        rc = more(metric, c, at(rs, 2 * REGISTER), rc)
+        rd = more(metric, d, at(rs, 3 * REGISTER), rd)
+        sa = more(metric, a, at(ss, 0), sa)
+        sb = more(metric, b, at(ss, REGISTER), sb)
+        sc = more(metric, c, at(ss, 2 * REGISTER), sc)
+        sd = more(metric, d, at(ss, 3 * REGISTER), sd)
         i = i + STEP
     }
-    out[0] = rest(metric, x, p, i, ((add_lanes(pa) + add_lanes(pb)) + add_lanes(pc)) + add_lanes(pd))
-    out[1] = rest(metric, x, q, i, ((add_lanes(qa) + add_lanes(qb)) + add_lanes(qc)) + add_lanes(qd))
-    out[2] = rest(metric, x, r, i, ((add_lanes(ra) + add_lanes(rb)) + add_lanes(rc)) + add_lanes(rd))
-    out[3] = rest(metric, x, s, i, ((add_lanes(sa) + add_lanes(sb)) + add_lanes(sc)) + add_lanes(sd))
+    let sums = ((add_each(pa, qa, ra, sa) + add_each(pb, qb, rb, sb)) + add_each(pc, qc, rc, sc)) + add_each(pd, qd, rd, sd)
+    out[0] = rest(metric, x, p, i, std.simd.f32x4.lane(sums, 0))
+    out[1] = rest(metric, x, q, i, std.simd.f32x4.lane(sums, 1))
+    out[2] = rest(metric, x, r, i, std.simd.f32x4.lane(sums, 2))
+    out[3] = rest(metric, x, s, i, std.simd.f32x4.lane(sums, 3))
+}
+
+/// What [[two_by_four]] adds up in one pass: two of the four registers of each pair, for each row.
+priv struct Sums { xa: simd<f32, 4>, xb: simd<f32, 4>, ya: simd<f32, 4>, yb: simd<f32, 4> }
+
+/// The sums of the numbers from byte `from` on of every step, and of those in the next register. Only whole steps
+/// count, which end at `whole`.
+@inline(always)
+@overflow(wrap)
+priv fn add_half(metric: Metric, x: [u8], y: [u8], rows: [u8], from: u64, whole: u64) -> Sums requires y.len() == x.len() && rows.len() == 4 * x.len() && whole <= x.len() {
+    let n = x.len()
+    let (p, q, r, s) = (rows[0..n], rows[n..2 * n], rows[2 * n..3 * n], rows[3 * n..4 * n])
+    let zero = std.simd.f32x4.splat(0.0f32)
+    let (xpa, xpb, xqa, xqb, xra, xrb, xsa, xsb) = (zero, zero, zero, zero, zero, zero, zero, zero)
+    let (ypa, ypb, yqa, yqb, yra, yrb, ysa, ysb) = (zero, zero, zero, zero, zero, zero, zero, zero)
+    let i = from
+    while i + 2 * REGISTER <= whole {
+        let to = i + 2 * REGISTER
+        let (xs, ys, ps, qs, rs, ss) = (x[i..to], y[i..to], p[i..to], q[i..to], r[i..to], s[i..to])
+        let (x0, x1, y0, y1) = (at(xs, 0), at(xs, REGISTER), at(ys, 0), at(ys, REGISTER))
+        let (p0, p1, q0, q1) = (at(ps, 0), at(ps, REGISTER), at(qs, 0), at(qs, REGISTER))
+        xpa = more(metric, x0, p0, xpa)
+        xpb = more(metric, x1, p1, xpb)
+        ypa = more(metric, y0, p0, ypa)
+        ypb = more(metric, y1, p1, ypb)
+        xqa = more(metric, x0, q0, xqa)
+        xqb = more(metric, x1, q1, xqb)
+        yqa = more(metric, y0, q0, yqa)
+        yqb = more(metric, y1, q1, yqb)
+        let (r0, r1, s0, s1) = (at(rs, 0), at(rs, REGISTER), at(ss, 0), at(ss, REGISTER))
+        xra = more(metric, x0, r0, xra)
+        xrb = more(metric, x1, r1, xrb)
+        yra = more(metric, y0, r0, yra)
+        yrb = more(metric, y1, r1, yrb)
+        xsa = more(metric, x0, s0, xsa)
+        xsb = more(metric, x1, s1, xsb)
+        ysa = more(metric, y0, s0, ysa)
+        ysb = more(metric, y1, s1, ysb)
+        i = i + STEP
+    }
+    Sums { xa: add_each(xpa, xqa, xra, xsa), xb: add_each(xpb, xqb, xrb, xsb), ya: add_each(ypa, yqa, yra, ysa), yb: add_each(ypb, yqb, yrb, ysb) }
+}
+
+/// The scores of two vectors with four rows that are next to each other: the same as [[one_pair]] of each.
+///
+/// For every pair there are four registers to add up. All of them would be too many at once, so there are two passes.
+@inline(always)
+@overflow(wrap)
+priv fn two_by_four(metric: Metric, x: [u8], y: [u8], rows: [u8], mut xs: [f32], mut ys: [f32])
+    requires x.len() >= STEP && y.len() == x.len() && rows.len() == 4 * x.len() && xs.len() >= 4 && ys.len() >= 4 {
+    let n = x.len()
+    let whole = n / STEP * STEP
+    let (first, second) = (add_half(metric, x, y, rows, 0, whole), add_half(metric, x, y, rows, 2 * REGISTER, whole))
+    let (a, b) = (((first.xa + first.xb) + second.xa) + second.xb, ((first.ya + first.yb) + second.ya) + second.yb)
+    for k in 0..4 {
+        let row = rows[k * n..(k + 1) * n]
+        xs[k] = rest(metric, x, row, whole, std.simd.f32x4.lane(a, k))
+        ys[k] = rest(metric, y, row, whole, std.simd.f32x4.lane(b, k))
+    }
 }
 
 /// The scores of `x` with each of `ids`. The metric is a constant in every call, so that each
@@ -137,4 +212,52 @@ pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
     let sum = std.simd.f32x8.reduce_add((s0 + s1) + (s2 + s3))
     while i < a.len() { sum = std.f32.fma(a[i], b[i], sum); i = i + 1 }
     sum
+}
+
+/// For each of two vectors the best of its scores with some rows. `bytes` are the rows, one after the other.
+@inline(always)
+priv fn best_of_rows(metric: Metric, x: [u8], y: [u8], bytes: [u8]) -> (f32, f32) {
+    let (n, at, a, b) = (x.len(), 0u64, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    let (xs, ys) = ([0.0f32; 4], [0.0f32; 4])
+    while at + 4 * n <= bytes.len() {
+        two_by_four(metric, x, y, bytes[at..at + 4 * n], mut xs, mut ys)
+        for k in 0..4 {
+            if xs[k] > a { a = xs[k] }
+            if ys[k] > b { b = ys[k] }
+        }
+        at = at + 4 * n
+    }
+    while at + n <= bytes.len() {
+        let (one, other) = (one_pair(metric, x, bytes[at..at + n]), one_pair(metric, y, bytes[at..at + n]))
+        if one > a { a = one }
+        if other > b { b = other }
+        at = at + n
+    }
+    (a, b)
+}
+
+/// [[rows_to_rows]] for vectors of floats with enough numbers. `bytes` are the rows.
+@inline(always)
+priv fn sum_of_best(metric: Metric, probe: [u8], bytes: [u8], n: u64) -> f32 {
+    let (at, sum) = (0u64, 0.0f32)
+    while at + 2 * n <= probe.len() {
+        let (a, b) = best_of_rows(metric, probe[at..at + n], probe[at + n..at + 2 * n], bytes)
+        sum = (sum + a) + b
+        at = at + 2 * n
+    }
+    if at < probe.len() { let (a, _) = best_of_rows(metric, probe[at..at + n], probe[at..at + n], bytes); sum = sum + a }
+    sum
+}
+
+priv fn dot_of_best(probe: [u8], bytes: [u8], n: u64) -> f32 { sum_of_best(.Dot, probe, bytes, n) }
+priv fn euclid_of_best(probe: [u8], bytes: [u8], n: u64) -> f32 { sum_of_best(.Euclid, probe, bytes, n) }
+
+/// [[rows_to_rows]] where it's quicker to compare several rows with several others at once.
+fn best_floats(metric: Metric, probe: [u8], bytes: [u8], dim: u64) -> Option<f32> {
+    if dim < SHORT { return .None }
+    match metric {
+        .Euclid => .Some(euclid_of_best(probe, bytes, dim * 4)),
+        .Manhattan => .None,
+        _ => .Some(dot_of_best(probe, bytes, dim * 4)),
+    }
 }

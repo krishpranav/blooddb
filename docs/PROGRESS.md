@@ -12,9 +12,10 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | Search along links: sketches, graphs, exact comparison, every metric and number type | works |
 | Storage: log, pieces, merging and linking in the background, crash safety | works |
 | Collections, named vectors, aliases, points, payloads, batches | works |
-| Queries: every kind, with any nesting, groups, facets, distance matrices | works. Searches with single dense vectors follow links, by examples as well, and those with sparse vectors for near ones use an index. Everything else looks at all vectors |
+| Queries: every kind, with any nesting, groups, facets, distance matrices | works. Searches with single dense vectors follow links, and those with sparse vectors or several per point use an index, also by examples. Sparse vectors by examples are all compared |
 | Filters: every condition | works. Payload indexes serve filters, counts, pages, orders, facets and BM25. A vector search looks at all sketches of what fits, or walks, whichever is better |
 | Sparse vectors | works, exactly: an index with bounds for blocks of four vectors, in files, also for `idf` |
+| Several vectors per point | works: an index of all their vectors around centres, in files, also with filters and by examples |
 | Full text: word, space, prefix and code splitters, stop words, BM25 | works. Missing: folding accents, stemming, the multilingual splitter |
 | Strict mode, rate limits, quotas | works |
 | Service, cluster and shard addresses | works for a single server. Missing: `/telemetry`, `/metrics`, `/collections/NAME/memory` |
@@ -37,12 +38,13 @@ dashboard. What is meant to be different is in [DIFFERENCES.md](DIFFERENCES.md).
 | `uv run --project bench bench/filtered.py` | Measures vector searches with eleven kinds of filters on both in turns, at equal recall. Takes half an hour |
 | `uv run --project bench bench/examples.py` | Measures recommendations, discoveries and context searches on both in turns, at equal quality. Takes 40 minutes |
 | `uv run --project bench bench/sparse.py splade100k` | Measures searches with sparse vectors on both in turns. Takes ten minutes |
+| `uv run --project bench bench/multi.py` | Measures searches with several vectors per point on both in turns, at equal recall. Takes two hours, mostly because Qdrant needs ten minutes for each index. `uv run bench/texts.py` makes the vectors |
 | `uv run --project bench bench/fields.py` | Measures requests about payload fields on both in turns, and compares the answers |
 | `uv run --project bench bench/kinds.py PORT` | How much searches find on 26 kinds of made-up data, on a running server. With `--examples`, searches by examples |
 
-On 2027-01-02, with the code of phase 22:
+On 2027-01-02, with the code of phase 23:
 
-- 312 unit tests pass.
+- 344 unit tests pass.
 - Recorded answers: 5,673 of 5,709 are the same, 13 differ on purpose. The other 23 are about `/telemetry`, `/metrics`,
   `/memory` and snapshots.
 - Qdrant's own API tests: 1,241 of the 1,319 that pass on Qdrant itself. The others need snapshots, metrics, telemetry,
@@ -133,6 +135,31 @@ Everything is uploaded and indexed after 2.5 s and 23.6 s, with Qdrant's default
 holds 0.19 GB and 0.75 GB of memory of its own, and Qdrant 0.59 GB and 2.24 GB. Before phase 21, BloodDB compared all
 vectors and did 223 searches per second with 100,000 texts.
 
+With several vectors per point (`bench/multi.py`, results in `bench/results/multi-marco.jsonl`), medians of three rounds, each
+setup with the fastest `hnsw_ef` that finds at least 99%. Qdrant was tried with up to 512. The data is 20,000 texts from MS MARCO
+as 1,690,400 vectors of 128 numbers from ColBERTv2, and 500 questions with 32 vectors each:
+
+| Request | BloodDB per second | Qdrant, int8 | Qdrant, default | BloodDB, one client | Faster Qdrant, one client |
+|---|--:|--:|--:|--:|--:|
+| The best 10 | **3,476** | 94 | 65 | **1.56 ms** | 56.69 ms |
+| The best 100 | **429** | finds at most 96.7% | finds at most 98.4% | **15.02 ms** | – |
+| The best 10, 10% of the points fit | **2,034** | 298 | 201 | **3.22 ms** | 23.49 ms |
+| The best 10, 1% fit | **3,743** | 1,760 | 1,595 | **1.89 ms** | 3.30 ms |
+| The best 10 of 100 given ones | **5,675** | 2,881 | 2,829 | **1.20 ms** | 1.83 ms |
+| 3 good examples, `best_score` | **1,629** | finds at most 97.6% | finds at most 98.4% | **4.16 ms** | – |
+| 2 good examples and 1 bad one | **1,761** | finds at most 98.0% | finds at most 98.5% | **3.77 ms** | – |
+| 1 bad example | **70** | finds at most 94.0% | finds at most 97.6% | **102.21 ms** | – |
+| Discovery with 2 pairs | **117** | finds at most 88.8% | finds at most 95.0% | **55.87 ms** | – |
+
+Everything is uploaded and indexed after 18 s, with Qdrant after 806 s (int8) and 531 s (default). BloodDB then uses
+1.60 GB of memory, 0.72 GB of them its own, and Qdrant 1.29 GB (int8) and 1.24 GB (default), with 2.6 GB in one
+round of each. BloodDB may need 25% more at most, so this has to become less. Before phase 23, BloodDB compared all vectors
+and found the best 10 for 13 questions per second, and the best for three examples for 4.
+
+The computer had other work to do for some of that time: while Qdrant built its indexes in rounds 2 and 3, so the times above
+are the shortest of the three rounds and not their medians, and during a part of the searches of Qdrant's default setup in
+round 2.
+
 Requests about payload fields, every field with an index, 100,000 points with made-up payloads (`bench/fields.py`, results
 in `bench/results/fields-cohere100k.jsonl`). All answers are the same on both servers, except for Qdrant's facets without
 `exact`, which are estimates:
@@ -178,6 +205,13 @@ Without the server, one thread (`blooddb.tools.main`, `hnsw_ef` 128): 99.8% in 0
   sample of 64 shows how far off they are, for each request.
 - `@inline` is a hint. A small function in the innermost loop that got a second caller wasn't merged into the loop any more,
   which made plain searches 3% slower. `@inline(always)` keeps it there.
+- With several vectors per point, no number of points to compare is right for every query. What the first comparisons say about
+  the guesses tells when to stop.
+- In Blood, `for x in p.list` copies every element if `p` is itself the variable of a loop or lives in a closure. With whole
+  indexes in the list, that took 30 GB for a moment. A small function that gets `p` as a parameter and goes through the list by
+  numbers copies nothing, and `std.perf.heap_bytes()` in a test keeps it that way.
+- Sizes read from a file have to be multiplied with care. A damaged index whose numbers overflowed stopped the server instead of
+  being made again.
 - On macOS, `madvise(WILLNEED)` on a private writable mapping copies every page into the program's own memory. Files are
   read ahead while they are mapped read-only, and mapped writable afterwards.
 - One data set says nothing about recall. Tight groups, vectors of different lengths and copies each broke something that
@@ -189,7 +223,7 @@ Without the server, one thread (`blooddb.tools.main`, `hnsw_ef` 128): 99.8% in 0
 
 1. A shard usually has a few pieces, and each is searched with full effort. One search over all of them together should
    cost hardly more than over one.
-2. Several vectors per point without looking at everything.
+2. Less memory with several vectors per point. Today it's 29% more than Qdrant's default setup takes.
 3. With a million sparse vectors, 80% of the time goes into adding up the bounds of all blocks. Bounds for larger groups of
    blocks, with similar vectors next to each other, could spare most of that.
 4. `/metrics`, `/telemetry`, `/memory`, snapshots, and then all of Qdrant's own tests.

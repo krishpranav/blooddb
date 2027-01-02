@@ -1,0 +1,46 @@
+/// Guessing scores from the centres of a point's vectors alone.
+///
+/// That's much quicker than looking at the vectors themselves and much less exact. It's for the searches where nothing
+/// tells which lists to look at: what's wanted isn't near to any vector of a query, but far from it.
+namespace blooddb.many
+
+/// How near each centre is to the vectors of a query, each in a byte.
+pub struct Rough { rows: Vec<u8>, width: u64, count: u64, lowest: f32, step: f32 }
+
+/// So many vectors of a query are looked at together.
+priv const SIDE_BY_SIDE: u64 = 32
+
+pub fn ManyIndex.rough(x: ManyIndex, q: Asked) -> Rough {
+    let (lowest, highest, centres) = (std.f32.INFINITY, std.f32.NEG_INFINITY, x.lists.len())
+    for i in 0..q.count {
+        for near in q.to_centres(i)[0..centres] {
+            lowest = std.f32.min(lowest, near)
+            highest = std.f32.max(highest, near)
+        }
+    }
+    let width = blooddb.math.steps(q.count, SIDE_BY_SIDE) * SIDE_BY_SIDE
+    let step = if highest > lowest && highest - lowest < std.f32.INFINITY { (highest - lowest) / 255.0f32 } else { 1.0f32 }
+    let rows = Vec.zeroed_u8(centres * width)
+    for i in 0..q.count {
+        let near = q.to_centres(i)
+        for c in 0..centres { rows[c * width + i] = ((near[c] - lowest) / step + 0.5f32).to_u8() }
+    }
+    Rough { rows, width, count: q.count, lowest, step }
+}
+
+/// A rough guess of a point's score.
+@overflow(wrap)
+pub fn ManyIndex.guess_roughly(x: ManyIndex, r: Rough, point: u32) -> f32 {
+    let (from, to) = x.span(point)
+    if from == to { return std.f32.NEG_INFINITY }
+    let (blocks, stride, tags, sum) = (x.parts.at(x.places.own), x.layout.stride(), x.layout.tags(), 0u32)
+    for part in 0..r.width / SIDE_BY_SIDE {
+        let best = std.simd.u8x32.splat(0u8)
+        for v in from..to {
+            let centre = std.bytes.load_u32_le(blocks, v / LANES * stride + tags + 4 * (v % LANES)).to_u64()
+            best = std.simd.u8x32.max(best, std.simd.u8x32.load_slice(r.rows, centre * r.width + part * SIDE_BY_SIDE))
+        }
+        for b in std.simd.u8x32.to_array(best) { sum = sum + b.to_u32() }
+    }
+    r.count.to_f32() * r.lowest + sum.to_f32() * r.step
+}

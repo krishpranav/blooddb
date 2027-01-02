@@ -39,13 +39,13 @@ priv fn candidate(h: Hit, v: blooddb.segment.NewVector, form: blooddb.segment.Fo
 }
 
 /// How near a point is to what a query, or another point as a query, asks for.
-priv fn nearness(form: blooddb.segment.Form, asked: blooddb.segment.NewVector, v: blooddb.segment.NewVector, mut room: Room) -> f32 {
+priv fn nearness(form: blooddb.segment.Form, asked: blooddb.segment.NewVector, v: blooddb.segment.NewVector, mut room: blooddb.math.Room) -> f32 {
     match form {
         .Sparse { .. } => blooddb.sparse.product(v.dims, v.values, asked.dims, asked.values) ?? 0.0,
         .Dense { dim, metric, is_multi, .. } => {
             if !is_multi { return blooddb.math.score(metric, .F32, asked.values, v.values) }
             let rows = blooddb.math.Rows { bytes: v.values, dim, number: .F32 }
-            rows_to_rows(metric, asked.values, rows, 0, v.values.len() / rows.stride(), mut room)
+            blooddb.math.rows_to_rows(metric, asked.values, rows, 0, v.values.len() / rows.stride(), mut room)
         }
     }
 }
@@ -75,7 +75,7 @@ priv fn best_place(left: [u64], all: [Candidate], value: Candidate -> f32) -> u6
 pub fn choose_diverse(o: blooddb.shard.Opened, hits: [Hit], spec: blooddb.segment.VectorSpec, query: blooddb.segment.NewVector, lambda: f32, limit: u64) -> Vec<Hit> {
     let all = candidates(o, hits, spec)
     if all.len() < 2 { return [c.hit.clone() for c in all] }
-    let room = Room.new()
+    let room = blooddb.math.Room.new()
     for i in 0..all.len() { all[i].relevance = nearness(spec.form, query, all[i].vector, mut room) }
     let left: Vec<u64> = [i for i in 0..all.len()]
     let out: Vec<Hit> = []

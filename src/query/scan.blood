@@ -14,11 +14,6 @@ pub struct Ready {
 /// So many points are scored at once.
 priv const BATCH: u64 = 256
 
-/// Room for what comes up while vectors are compared.
-pub struct Room { priv ids: Vec<u32>, priv scores: Vec<f32> }
-
-pub fn Room.new() -> Room { Room { ids: [], scores: [] } }
-
 /// Lower scores are better if they are distances.
 pub fn Ready.rank(r: Ready) -> Rank {
     let is_distance = match r.spec.form { .Dense { metric, .. } => metric == .Euclid || metric == .Manhattan, .Sparse { .. } => false }
@@ -31,25 +26,8 @@ pub fn Ready.shown(r: Ready, score: f32) -> f32 {
     match r.spec.form { .Dense { metric, .. } => blooddb.math.shown_score(metric, score), .Sparse { .. } => score }
 }
 
-/// How near the rows from `from` to `to` are to those of a query: for each row of the query the
-/// nearest one counts, and all of that together.
-pub fn rows_to_rows(metric: blooddb.math.Metric, probe: [u8], rows: blooddb.math.Rows, from: u64, to: u64, mut room: Room) -> f32 {
-    room.ids.clear()
-    for row in from..to { room.ids.push(row.to_u32()) }
-    if room.scores.len() < room.ids.len() { room.scores = std.Vec.filled<f32>(room.ids.len(), 0.0) }
-    let size = rows.stride()
-    let sum = 0.0f32
-    for i in 0..probe.len() / size {
-        blooddb.math.score_each(metric, probe[i * size..(i + 1) * size], rows, room.ids, mut room.scores)
-        let best = std.f32.NEG_INFINITY
-        for k in 0..room.ids.len() { if room.scores[k] > best { best = room.scores[k] } }
-        sum = sum + best
-    }
-    sum
-}
-
 /// How near one vector of a query is to some vectors of a part.
-priv fn compare(v: blooddb.segment.Vectors, probe: blooddb.segment.NewVector, slots: [u32], mut room: Room, mut out: [f32]) {
+priv fn compare(v: blooddb.segment.Vectors, probe: blooddb.segment.NewVector, slots: [u32], mut room: blooddb.math.Room, mut out: [f32]) {
     if v.is_sparse {
         let p = blooddb.sparse.Probe.new(probe.dims, probe.values)
         let places = p.room()
@@ -57,7 +35,7 @@ priv fn compare(v: blooddb.segment.Vectors, probe: blooddb.segment.NewVector, sl
     } else if v.is_multi {
         for i in 0..slots.len() {
             let (from, to) = v.span(slots[i])
-            out[i] = rows_to_rows(v.metric, probe.values, v.rows, from, to, mut room)
+            out[i] = blooddb.math.rows_to_rows(v.metric, probe.values, v.rows, from, to, mut room)
         }
     } else {
         blooddb.math.score_each(v.metric, probe.values, v.rows, slots, mut out)
@@ -65,7 +43,7 @@ priv fn compare(v: blooddb.segment.Vectors, probe: blooddb.segment.NewVector, sl
 }
 
 /// Scores some vectors of a part.
-priv fn Ready.score_each(r: Ready, v: blooddb.segment.Vectors, slots: [u32], mut room: Room, mut out: Vec<f32>) {
+priv fn Ready.score_each(r: Ready, v: blooddb.segment.Vectors, slots: [u32], mut room: blooddb.math.Room, mut out: Vec<f32>) {
     if r.way is .Nearest { compare(v, r.probes[0], slots, mut room, mut out); return }
     let points = slots.len()
     let values = std.Vec.filled<f32>(points * r.probes.len(), 0.0)
@@ -78,8 +56,8 @@ priv fn Ready.score_each(r: Ready, v: blooddb.segment.Vectors, slots: [u32], mut
 /// low scores are better, and the highest one otherwise: that's how lists are merged later.
 pub fn Ready.best_of(r: Ready, v: blooddb.segment.Vectors, rows: [u32], limit: u64) -> Vec<u64> {
     let flip = r.flip()
-    let best = Best.new(limit)
-    let room = Room.new()
+    let best = blooddb.math.Best.new(limit)
+    let room = blooddb.math.Room.new()
     let (slots, owners) = (Vec.with_capacity<u32>(BATCH), Vec.with_capacity<u32>(BATCH))
     let scores = std.Vec.filled<f32>(BATCH, 0.0)
     let at = 0u64

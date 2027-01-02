@@ -13,6 +13,8 @@ pub struct Piece {
     pub is_saved: bool,
     /// The links between its vectors, for each vector name that has some.
     pub indexes: Vec<blooddb.index.VectorIndex>,
+    /// The same for the names with several vectors per point.
+    pub many: Vec<blooddb.many.ManyIndex>,
     /// What its rows have in those payload fields that have an index.
     pub fields: Vec<blooddb.terms.FieldIndex>,
     /// What is known about its sparse vectors, for each vector name that has some.
@@ -38,7 +40,7 @@ pub fn Piece.holders(p: Piece, t: blooddb.segment.Table, v: blooddb.segment.Vect
 
 /// A piece without any index.
 fn Piece.plain(number: u64, move segment: blooddb.segment.Segment, is_saved: bool) -> Piece {
-    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>(), fields: [], sparse: [], gone: nothing_gone(), unfit: [] }
+    Piece { number, segment: move segment, is_saved, indexes: Vec.new_linear<blooddb.index.VectorIndex>(), many: [], fields: [], sparse: [], gone: nothing_gone(), unfit: [] }
 }
 
 pub fn Piece.close(move p: Piece) {

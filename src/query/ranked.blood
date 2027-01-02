@@ -37,7 +37,7 @@ fn Weights.score(w: Weights, len: u32, counts: [u32]) -> f32 {
 
 /// The best rows, if the texts come in the order of their rows. The best of a row's texts counts. With the
 /// same score, the last row is the best.
-struct BestTexts { best: Best, last: Option<(u32, f32)> = .None }
+struct BestTexts { best: blooddb.math.Best, last: Option<(u32, f32)> = .None }
 
 @inline
 fn BestTexts.see(mut b: BestTexts, row: u32, score: f32) {

@@ -1,0 +1,112 @@
+/// Grouping vectors around centres, so that the vector and its centre are about the same to a query.
+namespace blooddb.many
+
+/// There are about so many times as many centres as the root of the number of vectors.
+priv const CENTRES_PER_ROOT: f64 = 4.0
+/// Fewer vectors than that for each centre aren't worth it.
+priv const LEAST_EACH: u64 = 24
+priv const MOST_CENTRES: u64 = 65536
+/// So many vectors for each centre are enough to find out where it should be, and so many rounds.
+priv const SAMPLE_EACH: u64 = 32
+priv const ROUNDS: u64 = 6
+/// Vectors that one task looks at.
+priv const TASK: u64 = 1024
+priv const SEED_OF_CENTRES: u64 = 0x6365_6E74_7265
+
+/// How many centres there should be for so many vectors.
+fn centres_for(vectors: u64) -> u64 {
+    let wanted = (CENTRES_PER_ROOT * vectors.to_f64().sqrt()).to_u64()
+    std.num.clamp<u64>(wanted, 1, std.num.max<u64>(std.num.min<u64>(vectors / LEAST_EACH, MOST_CENTRES), 1))
+}
+
+/// Centres with the codes that vectors are compared with.
+struct Centres { dim: u64, values: Vec<f32>, group: blooddb.codes.Group }
+
+/// The centres with these numbers. Everything is seen from `middle`.
+fn Centres.of(move values: Vec<f32>, middle: [f32]) -> Centres {
+    let bytes = Vec.with_capacity_u8(values.len() * 4)
+    blooddb.math.encode(values, .F32, mut bytes)
+    let group = blooddb.codes.Group.of(blooddb.math.Rows { bytes, dim: middle.len(), number: .F32 }, middle)
+    Centres { dim: middle.len(), values, group }
+}
+
+fn Centres.len(c: Centres) -> u64 { c.values.len() / c.dim }
+fn Centres.at(c: Centres, i: u64) -> [f32] { c.values[i * c.dim..(i + 1) * c.dim] }
+
+/// The nearest centre of each of some vectors: `ids` are their places among the codes.
+fn Centres.nearest(c: Centres, codes: blooddb.codes.Codes, ids: [u32]) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out = std.Vec.filled<u32>(ids.len(), 0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), TASK, |task: u64, mut part: [u32]| -> () {
+        let (g, from) = (blooddb.codes.Group.new(codes.stride()), task * TASK)
+        g.fill(codes, ids[from..from + part.len()])
+        let best = blooddb.codes.nearest_among(g, c.group, 1)
+        // What isn't near to any, because it isn't a number, goes to the first one.
+        for i in 0..part.len() { part[i] = if best[i] == 0 { 0 } else { blooddb.math.packed_id(best[i]) } }
+    })
+    out
+}
+
+/// Things sorted by which of some groups they belong to, those of a group next to each other and in order.
+struct Sorted { ends: Vec<u64>, items: Vec<u32> }
+
+fn Sorted.of(groups: [u32], count: u64) -> Sorted {
+    let ends = std.Vec.filled<u64>(count + 1, 0)
+    for g in groups { ends[g.to_u64() + 1] = ends[g.to_u64() + 1] + 1 }
+    for i in 1..ends.len() { ends[i] = ends[i] + ends[i - 1] }
+    // `ends[g]` is where the next one of the group `g` goes, and in the end where the group ends.
+    let items = std.Vec.filled<u32>(groups.len(), 0)
+    for i in 0..groups.len() {
+        let g = groups[i].to_u64()
+        items[ends[g]] = i.to_u32()
+        ends[g] = ends[g] + 1
+    }
+    let _ = ends.try_pop()
+    Sorted { ends, items }
+}
+
+fn Sorted.group(s: Sorted, g: u64) -> [u32] { s.items[if g == 0 { 0 } else { s.ends[g - 1] }..s.ends[g]] }
+
+/// The averages of the vectors that belong to each centre. A centre without any moves to some vector.
+priv fn averages(rows: blooddb.math.Rows, sample: [u32], belongs: [u32], count: u64, spare: [u32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let (sorted, dim) = (Sorted.of(belongs, count), rows.dim)
+    let out = std.Vec.filled<f32>(count * dim, 0.0)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), dim, |g: u64, mut centre: [f32]| -> () {
+        let (members, v) = (sorted.group(g), std.Vec.filled<f32>(dim, 0.0))
+        for i in members {
+            rows.read(sample[i.to_u64()], mut v)
+            for k in 0..dim { centre[k] = centre[k] + v[k] }
+        }
+        if members.len() == 0 { rows.read(spare[g], mut centre); return }
+        for k in 0..dim { centre[k] = centre[k] / members.len().to_f32() }
+    })
+    out
+}
+
+/// Finds centres for the vectors `rows`, whose average is `middle`. None if it had to stop.
+fn find_centres(rows: blooddb.math.Rows, codes: blooddb.codes.Codes, middle: [f32], stop: blooddb.graph.Stopper) -> Option<Centres> needs { std.tasks.Tasks } {
+    let (random, count) = (std.rand.seeded(SEED_OF_CENTRES), centres_for(rows.len()))
+    let size = std.num.min<u64>(rows.len(), count * SAMPLE_EACH)
+    // One vector from each part of them.
+    let sample: Vec<u32> = [(i * rows.len() / size).to_u32() for i in 0..size]
+    let values = std.Vec.filled<f32>(count * rows.dim, 0.0)
+    random.shuffle(mut sample)
+    for i in 0..count { rows.read(sample[i], mut values.slice_mut(i * rows.dim, (i + 1) * rows.dim)) }
+    for round in 0..ROUNDS {
+        if stop.is_set() { return .None }
+        let now = Centres.of(move values, middle)
+        let belongs = now.nearest(codes, sample)
+        let spare: Vec<u32> = [sample[random.below(size)] for _ in 0..count]
+        values = averages(rows, sample, belongs, count, spare)
+    }
+    .Some(Centres.of(move values, middle))
+}
+
+test "things are sorted by their group" {
+    let s = Sorted.of([2u32, 0, 2, 3, 0], 5)
+    assert s.group(0).to_vec() == [1u32, 4].to_vec() && s.group(1).len() == 0 && s.group(2).to_vec() == [0u32, 2].to_vec()
+    assert s.group(3).to_vec() == [3u32].to_vec() && s.group(4).len() == 0
+}
+
+test "there are never more centres than vectors" {
+    assert centres_for(0) == 1 && centres_for(1) == 1 && centres_for(100) == 4 && centres_for(1_000_000) == 4000
+}

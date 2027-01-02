@@ -1,0 +1,214 @@
+/// From first guesses to true scores.
+namespace blooddb.many
+
+/// By how much better guesses are higher than earlier ones of the same points. The last ones count most: those
+/// with the best early guesses were lucky more often than those after them.
+priv struct Drift { count: f32, sum: f32, squares: f32 }
+
+/// What's left of the weight of an earlier one with each new one: about the last 32 count.
+priv const KEPT: f32 = 0.96875
+
+priv fn Drift.new() -> Drift { Drift { count: 0.0, sum: 0.0, squares: 0.0 } }
+
+priv fn Drift.see(mut d: Drift, off: f32) {
+    d.count = d.count * KEPT + 1.0f32
+    d.sum = d.sum * KEPT + off
+    d.squares = d.squares * KEPT + off * off
+}
+
+priv fn Drift.average(d: Drift) -> f32 { d.sum / std.f32.max(d.count, 1.0) }
+
+/// The square of the usual distance from the average.
+priv fn Drift.spread(d: Drift) -> f32 { let average = d.average(); std.f32.max(d.squares / std.f32.max(d.count, 1.0) - average * average, 0.0) }
+
+/// The best few scores so far, the very best first. Others don't count below `least`.
+struct Top { scores: Vec<f32>, limit: u64, least: f32 }
+
+fn Top.see(mut t: Top, score: f32) {
+    if t.scores.len() == t.limit {
+        if score <= t.scores[t.limit - 1] { return }
+        let _ = t.scores.try_pop()
+    }
+    let place = t.scores.view_of().partition_point(|x: f32| -> bool { x >= score })
+    t.scores.insert(place, score) ?? {}
+}
+
+/// What a point has to beat to be one of the best.
+fn Top.bar(t: Top) -> f32 { if t.scores.len() < t.limit { t.least } else { std.f32.max(t.scores[t.limit - 1], t.least) } }
+
+test "only the best few count, and only if they beat what others have" {
+    let t = Top { scores: [], limit: 3, least: 2.0 }
+    for score in [5.0f32, 1.0, 9.0] { assert t.bar() == 2.0f32; t.see(score) }
+    // The third one has a score, but it's less than what others have.
+    assert t.bar() == 2.0f32
+    for (score, bar) in [(4.0f32, 4.0f32), (3.0, 4.0), (7.0, 5.0), (6.0, 6.0), (6.0, 6.0)] { t.see(score); assert t.bar() == bar }
+    assert t.scores == [9.0f32, 7.0, 6.0].to_vec()
+}
+
+/// How far a search goes.
+@derive(Copy)
+pub struct Effort {
+    /// For each vector of the query, about so many others are looked at.
+    pub budget: u64,
+    /// At least so many points are guessed from all of their vectors, and at least so many compared.
+    pub guessed: u64,
+    pub compared: u64,
+    /// Points that are better than their guess by more than so many times what's usual may be missed.
+    pub sure: f32,
+}
+
+/// The best points with their true scores, and some others. `guessed`: how many were guessed from all of their
+/// vectors. `is_over`: no other point is likely to be as good. Otherwise there was nothing left to look at.
+pub struct Found { pub hits: Vec<blooddb.graph.Hit>, pub guessed: u64, pub is_over: bool }
+
+/// What's wanted of an index.
+@derive(Copy)
+pub struct Aim {
+    pub limit: u64,
+    /// As for links.
+    pub ef: u64,
+    /// Which part of its points counts, and which part of all vectors it has.
+    pub fits: f32 = 1.0,
+    pub share: f32 = 1.0,
+    /// Points with a lower score are of no use.
+    pub least: f32 = std.f32.NEG_INFINITY,
+}
+
+/// For each vector of a query, this many others are looked at for each step of effort, if it has as many as a
+/// usual one.
+priv const BUDGET_EACH: u64 = 25
+priv const USUAL_COUNT: u64 = 32
+/// How sure a search is that no better point was missed, at the usual effort. Higher is slower.
+priv const USUAL_SURE: f32 = 3.5
+/// However many vectors a query has, each one should find something.
+priv const LEAST_BUDGET: u64 = 256
+/// From too few points, nothing can be learned about guesses.
+priv const LEAST_GUESSED: u64 = 24
+priv const LEAST_COMPARED: u64 = 8
+/// Up to this place among all points, the best ones are found with the usual budget. Further down it takes more.
+priv const NEAR_THE_TOP: f32 = 25.0
+
+priv fn part_of(n: u64, share: f32, least: u64) -> u64 { std.num.max<u64>((n.to_f32() * share).to_u64(), least) }
+
+/// How far a search goes whose query has `count` vectors.
+///
+/// If one point in ten counts, the best ten of them are somewhere among the best hundred of all. To find these, more
+/// has to be looked at. But an index that has only a part of all vectors also has only a part of the best.
+pub fn Effort.of(count: u64, a: Aim) -> Effort {
+    let steps = std.f32.ln(std.num.max<u64>(a.ef, 1).to_f32() / 128.0f32) / std.f32.ln(2.0f32)
+    let places = std.f32.max(a.limit.to_f32() / std.f32.max(a.fits, 0.0001) / NEAR_THE_TOP, 1.0)
+    let more = std.f32.cbrt(places * places)
+    Effort {
+        budget: part_of(a.ef.saturating_mul(BUDGET_EACH * USUAL_COUNT) / std.num.max<u64>(count, 1), more * a.share, LEAST_BUDGET),
+        guessed: part_of(2 * a.limit + 32, a.share, LEAST_GUESSED), compared: part_of(a.limit + 6, a.share, LEAST_COMPARED),
+        sure: std.f32.max(USUAL_SURE + 0.5f32 * steps, 0.5),
+    }
+}
+
+/// If a score is made of several guesses, more has to be learned about them, also in a small index.
+priv const ENOUGH_GUESSED: u64 = 52
+priv const ENOUGH_COMPARED: u64 = 16
+
+/// A surer search: for a score that several guesses are part of, or where most of the work is done already.
+fn Effort.surer(e: Effort) -> Effort {
+    Effort { sure: e.sure + 0.5f32, guessed: std.num.max<u64>(e.guessed, ENOUGH_GUESSED), compared: std.num.max<u64>(e.compared, ENOUGH_COMPARED), ..e }
+}
+
+/// To guess a score from a vector takes this part of the time that it takes to find one in the lists and remember it.
+priv const QUICKER: u64 = 3
+
+/// Whether first guesses are worth it if the points that count have so many vectors. Otherwise it's quicker to guess
+/// again at once, from all of these.
+pub fn Effort.is_worth(e: Effort, vectors: u64) -> bool { vectors / QUICKER > e.budget }
+
+test "the less of all points counts, the more is looked at" {
+    let (all, some, few) = (Effort.of(32, Aim { limit: 10, ef: 128 }), Effort.of(32, Aim { limit: 10, ef: 128, fits: 0.1 }), Effort.of(32, Aim { limit: 10, ef: 128, fits: 0.01 }))
+    assert all.budget == 3200 && some.budget > 2 * all.budget && few.budget > 4 * some.budget
+    // It's the same as for a larger limit.
+    assert Effort.of(32, Aim { limit: 100, ef: 128 }).budget.to_f32() / some.budget.to_f32() > 0.999f32
+    // Of 20,000 points with 80 vectors each.
+    assert all.is_worth(1_600_000) && some.is_worth(160_000) && !few.is_worth(16_000)
+    let part = Effort.of(32, Aim { limit: 10, ef: 128, share: 0.25 })
+    assert part.budget == 800 && part.guessed == LEAST_GUESSED && part.compared == LEAST_COMPARED && part.sure == all.sure
+    // But what several guesses are worth can't be learned from so few.
+    let surer = part.surer()
+    assert surer.budget == 800 && surer.guessed == ENOUGH_GUESSED && surer.compared == ENOUGH_COMPARED && surer.sure == part.sure + 0.5f32
+}
+
+/// A search for the points that match a query best.
+pub struct Search { pub x: view ManyIndex, pub rows: view blooddb.math.Rows, pub probe: [u8], pub q: view Asked, pub aim: Aim, pub effort: Effort }
+
+/// Points with their true scores, and what was learned from them.
+priv struct Judged { hits: Vec<blooddb.graph.Hit>, top: Top, drift: Drift, room: blooddb.math.Room }
+
+priv fn Judged.new(limit: u64, least: f32) -> Judged { Judged { hits: [], top: Top { scores: [], limit, least }, drift: Drift.new(), room: blooddb.math.Room.new() } }
+
+/// Whether a point with this guess may be one of the best.
+priv fn Judged.is_hopeful(j: Judged, guess: f32, sure: f32) -> bool { guess + j.drift.average() + sure * j.drift.spread().sqrt() >= j.top.bar() }
+
+priv fn Search.judge(s: Search, mut j: Judged, point: u32, guess: f32) {
+    let (from, to) = s.x.span(point)
+    let score = blooddb.math.rows_to_rows(s.x.metric, s.probe, s.rows, from, to, mut j.room)
+    j.drift.see(score - guess)
+    j.top.see(score)
+    j.hits.push(blooddb.graph.Hit { id: point, score })
+}
+
+/// Compares points exactly, those with the best guesses first, until no other one of them is likely to be among
+/// the best.
+priv fn Search.judge_all(s: Search, mut j: Judged, move guesses: Vec<u64>, sure: f32) {
+    std.slice.sort_u64(mut guesses.view_of_mut())
+    guesses.reverse()
+    for item in guesses {
+        let guess = blooddb.math.packed_score(item)
+        if j.hits.len() >= s.effort.compared && !j.is_hopeful(guess, sure) { break }
+        s.judge(mut j, blooddb.math.packed_id(item), guess)
+    }
+}
+
+/// The points of a glimpse, those with the best guesses first. Only the best `some` are in order until more are needed.
+priv fn order_of(g: Glimpse, some: u64) -> Vec<u64> {
+    let best = blooddb.math.Best.new(some)
+    for p in g.found() { best.see(blooddb.math.pack(p, g.guess(p))) }
+    best.list()
+}
+
+/// So many points are put into order at first.
+priv const SOME: u64 = 512
+
+/// The best points that `accept` accepts.
+///
+/// Some of them are guessed again and compared. That tells how far off the guesses are, and the others
+/// follow for as long as one of them may be better than the last of the best.
+pub fn Search.near<A: blooddb.graph.Accept>(s: Search, accept: A) -> Found {
+    let g = s.x.glimpse(s.q, s.effort.budget)
+    let (order, at, drift, j): (Vec<u64>, u64, Drift, Judged) = (order_of(g, SOME), 0, Drift.new(), Judged.new(s.aim.limit, s.aim.least))
+    let (first, guessed, is_over): (Vec<u64>, u64, bool) = ([], 0, false)
+    loop {
+        if at == order.len() {
+            if at == g.found { break }
+            order = order_of(g, g.found)
+        }
+        let (point, early) = (blooddb.math.packed_id(order[at]), blooddb.math.packed_score(order[at]))
+        at = at + 1
+        if guessed >= s.effort.guessed {
+            if first.len() > 0 { s.judge_all(mut j, std.mem.replace<Vec<u64>>(mut first, []), s.effort.sure) }
+            let off = s.effort.sure * (drift.spread() + j.drift.spread()).sqrt()
+            if early + drift.average() + j.drift.average() + off < j.top.bar() { is_over = true; break }
+        }
+        if !accept.accepts(point) { continue }
+        let guess = s.x.guess(s.q, point)
+        drift.see(guess - early)
+        guessed = guessed + 1
+        if guessed <= s.effort.guessed { first.push(blooddb.math.pack(point, guess)) } else if j.is_hopeful(guess, s.effort.sure) { s.judge(mut j, point, guess) }
+    }
+    s.judge_all(mut j, first, s.effort.sure)
+    Found { hits: j.hits, guessed, is_over }
+}
+
+/// The best of the points `ids`.
+pub fn Search.near_those(s: Search, ids: [u32]) -> Found {
+    let j = Judged.new(s.aim.limit, s.aim.least)
+    s.judge_all(mut j, [blooddb.math.pack(id, s.x.guess(s.q, id)) for id in ids], s.effort.surer().sure)
+    Found { hits: j.hits, guessed: ids.len(), is_over: true }
+}

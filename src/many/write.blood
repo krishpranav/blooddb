@@ -1,0 +1,154 @@
+/// Making an index of points with several vectors each, as the parts of a file.
+namespace blooddb.many
+
+/// Vectors that one task looks at.
+priv const PART: u64 = 1024
+/// Blocks that one task makes.
+priv const BLOCKS: u64 = 256
+/// A place in a block without a vector.
+priv const NOBODY: u32 = 0xFFFF_FFFF
+
+/// What's kept of every vector, one record after the other: its signs, its scale and its extra, see [[Layout]].
+priv struct Records { stride: u64, bytes: Vec<u8> }
+
+/// Writes the record of a vector. `v` is what it is without its centre, and has room for all bits.
+priv fn record_of(c: Coder, metric: blooddb.math.Metric, centre: [f32], mut v: [f32], mut out: [u8]) {
+    let (size, along) = (0.0f32, 0.0f32)
+    for k in 0..centre.len() {
+        size = size + v[k] * v[k]
+        along = along + v[k] * centre[k]
+    }
+    c.turn(mut v)
+    let signs = c.bits / 8
+    let scale = sign_bits(v, mut out[0..signs])
+    // Minus the square of the distance from `q` to `centre + v` is that to the centre, less the square of `v` and
+    // twice its product with the centre, and twice its product with `q`.
+    let (scale, extra) = if metric == .Euclid { (2.0f32 * scale, -(size + 2.0f32 * along)) } else { (scale, 0.0f32) }
+    std.bytes.store_u32_le_slice(mut out, signs, scale.to_bits())
+    std.bytes.store_u32_le_slice(mut out, signs + 4, extra.to_bits())
+}
+
+priv fn records_of(rows: blooddb.math.Rows, metric: blooddb.math.Metric, c: Coder, centres: Centres, belongs: [u32]) -> Records needs { std.tasks.Tasks } {
+    let stride = c.bits / 8 + 8
+    let bytes = Vec.zeroed_u8(rows.len() * stride)
+    std.tasks.par_for_chunks_mut(mut bytes.view_of_mut(), PART * stride, |part: u64, mut out: [u8]| -> () {
+        let v = std.Vec.filled<f32>(c.bits, 0.0)
+        for i in 0..out.len() / stride {
+            let (id, centre) = (part * PART + i, centres.at(belongs[part * PART + i].to_u64()))
+            rows.read(id.to_u32(), mut v.slice_mut(0, rows.dim))
+            for k in 0..rows.dim { v[k] = v[k] - centre[k] }
+            record_of(c, metric, centre, mut v, mut out[i * stride..(i + 1) * stride])
+        }
+    })
+    Records { stride, bytes }
+}
+
+/// The blocks of the vectors `ids`, sixteen for each one, in which [[NOBODY]] is an empty place. `tags`: what goes with
+/// each vector.
+priv fn blocks_of(r: Records, l: Layout, ids: [u32], tags: [u32]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.zeroed_u8(ids.len() / LANES * l.stride())
+    let signs = r.stride - 8
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), BLOCKS * l.stride(), |part: u64, mut some: [u8]| -> () {
+        for i in 0..some.len() / l.stride() {
+            for lane in 0..LANES {
+                let id = ids[(part * BLOCKS + i) * LANES + lane]
+                if id == NOBODY { continue }
+                let record = r.bytes[id.to_u64() * r.stride..(id.to_u64() + 1) * r.stride]
+                let (scale, extra) = (std.f32.from_bits(std.bytes.load_u32_le(record, signs)), std.f32.from_bits(std.bytes.load_u32_le(record, signs + 4)))
+                l.put(mut some[i * l.stride()..(i + 1) * l.stride()], lane, record[0..signs], scale, extra, tags[id.to_u64()])
+            }
+        }
+    })
+    out
+}
+
+/// Fills up the last block.
+priv fn fill_up(mut ids: Vec<u32>) { while ids.len() % LANES != 0 { ids.push(NOBODY) } }
+
+/// The longest difference between a vector and its centre. Infinite if any number of a vector is too large or none.
+priv fn longest_rest(rows: blooddb.math.Rows, centres: Centres, belongs: [u32]) -> f32 needs { std.tasks.Tasks } {
+    let parts: Vec<u64> = [i for i in 0..blooddb.math.steps(rows.len(), PART)]
+    let each = std.tasks.par_map(parts, |part: u64| -> f32 {
+        let (v, most) = (std.Vec.filled<f32>(rows.dim, 0.0), 0.0f32)
+        for id in part * PART..std.num.min<u64>((part + 1) * PART, rows.len()) {
+            rows.read(id.to_u32(), mut v)
+            let centre = centres.at(belongs[id].to_u64())
+            let size = 0.0f32
+            for k in 0..rows.dim { size = size + (v[k] - centre[k]) * (v[k] - centre[k]) }
+            if !(size < std.f32.INFINITY) { return std.f32.INFINITY }
+            most = std.f32.max(most, size)
+        }
+        most
+    })
+    let most = 0.0f32
+    for x in each { most = std.f32.max(most, x) }
+    most.sqrt()
+}
+
+/// The points that the vectors belong to.
+priv fn owners_of(ends: [u32]) -> Vec<u32> {
+    let (out, from): (Vec<u32>, u64) = (Vec.with_capacity<u32>(if ends.len() == 0 { 0 } else { ends[ends.len() - 1].to_u64() }), 0)
+    for p in 0..ends.len() {
+        for _ in from..ends[p].to_u64() { out.push(p.to_u32()) }
+        from = ends[p].to_u64()
+    }
+    out
+}
+
+/// Everything that an index has.
+priv struct Made { middle: Vec<f32>, centres: Centres, belongs: Vec<u32>, longest: f32 }
+
+priv fn make(rows: blooddb.math.Rows, stop: blooddb.graph.Stopper) -> Option<Made> needs { std.tasks.Tasks } {
+    let middle = blooddb.sketch.centre_of(rows)
+    let codes = blooddb.codes.Codes.from_rows(rows, .Euclid, middle)
+    let centres = find_centres(rows, codes, middle, stop) ?? { return .None }
+    let all: Vec<u32> = [i.to_u32() for i in 0..rows.len()]
+    let belongs = centres.nearest(codes, all)
+    let longest = longest_rest(rows, centres, belongs)
+    .Some(Made { middle, centres, belongs, longest })
+}
+
+priv fn add_floats(mut w: blooddb.disk.PartsWriter, kind: u32, values: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.with_capacity_u8(values.len() * 4)
+    blooddb.math.encode(values, .F32, mut bytes)
+    w.begin(blooddb.disk.Key { kind })
+    w.add(bytes)?
+}
+
+/// Writes the index of the vectors `rows`, which have the number `of`. Those of point `p` end before `ends[p]`.
+/// False if it had to stop.
+pub fn write(rows: blooddb.math.Rows, metric: blooddb.math.Metric, of: u32, ends: [u32], stop: blooddb.graph.Stopper, mut w: blooddb.disk.PartsWriter) -> bool needs { std.tasks.Tasks, std.sys.Fs } fails { std.sys.IoError } requires rows.dim > 0 && rows.len() > 0 {
+    let m = make(rows, stop) ?? { return false }
+    let (coder, is_empty) = (Coder.new(rows.dim), !(m.longest < std.f32.INFINITY))
+    let (l, count) = (layout_of(metric, coder), m.centres.len())
+    w.begin(blooddb.disk.Key { kind: HEAD })
+    w.add_u64s([of.to_u64(), rows.len(), ends.len(), rows.dim, if is_empty { 0u64 } else { count }, if is_empty { 1u64 } else { 0 }, m.longest.to_bits().to_u64()])?
+    add_floats(mut w, MIDDLE, m.middle)?
+    if is_empty { return true }
+    add_floats(mut w, CENTRES, m.centres.values)?
+    let (sorted, records) = (Sorted.of(m.belongs, count), records_of(rows, metric, coder, m.centres, m.belongs))
+    if stop.is_set() { return false }
+    w.begin(blooddb.disk.Key { kind: SIZES })
+    w.add_u32s([sorted.group(g).len().to_u32() for g in 0..count])?
+    w.begin(blooddb.disk.Key { kind: ENDS })
+    w.add_u32s(ends)?
+    let ids: Vec<u32> = []
+    for g in 0..count { ids.append_cloned(sorted.group(g).to_vec()); fill_up(mut ids) }
+    w.begin(blooddb.disk.Key { kind: GROUPS })
+    w.add(blocks_of(records, l, ids, owners_of(ends)))?
+    let all: Vec<u32> = [i.to_u32() for i in 0..rows.len()]
+    fill_up(mut all)
+    w.begin(blooddb.disk.Key { kind: OWN })
+    w.add(blocks_of(records, l, all, m.belongs))?
+    true
+}
+
+/// Writes the index to the new file `path`. None if it had to stop.
+pub fn write_file(rows: blooddb.math.Rows, metric: blooddb.math.Metric, of: u32, ends: [u32], stop: blooddb.graph.Stopper, path: str) -> Option<blooddb.disk.Parts> needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } requires rows.dim > 0 && rows.len() > 0 {
+    let w = blooddb.disk.PartsWriter.to_file(path)?
+    match try write(rows, metric, of, ends, stop, mut w) {
+        .Ok(true) => .Some(w.finish(.Often)?),
+        .Ok(_) => { w.abandon(); .None }
+        .Err(e) => { w.abandon(); fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+    }
+}

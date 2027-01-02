@@ -1,0 +1,70 @@
+/// Searching a part whose points have several vectors each by the guesses of its index.
+namespace blooddb.query
+
+/// A search of a part, whatever it scores points by.
+priv enum Wanted {
+    One(blooddb.many.Search),
+    Mixed { all: blooddb.many.Mixture, by: ByMatches },
+}
+
+/// How a point's likenesses to several examples become a score.
+priv struct ByMatches { way: view Way }
+
+impl blooddb.many.Scoring for ByMatches {
+    fn score(m: ByMatches, likenesses: [f32]) -> f32 { m.way.score(Likenesses { values: likenesses, points: 1 }, 0) }
+    fn guess(m: ByMatches, likenesses: [f32]) -> f32 { m.way.guess(Likenesses { values: likenesses, points: 1 }, 0, 0.0) }
+    fn hope(m: ByMatches, likenesses: [f32], slack: [f32]) -> f32 { m.way.hope(likenesses, slack) }
+    fn wants_any(m: ByMatches) -> bool { m.way.wants_any() }
+}
+
+priv fn Wanted.near<A: blooddb.graph.Accept>(w: Wanted, accept: A) -> blooddb.many.Found {
+    match w { .One(s) => s.near<A>(accept), .Mixed { all, by } => all.near<ByMatches, A>(by, accept) }
+}
+
+priv fn Wanted.near_those(w: Wanted, ids: [u32]) -> Vec<blooddb.graph.Hit> {
+    match w { .One(s) => s.near_those(ids).hits, .Mixed { all, by } => all.near_those<ByMatches>(by, ids).hits }
+}
+
+/// About which share of a part's points fit. If none of some tries does, it can still be nearly one in as many.
+priv fn share_that_fits(m: blooddb.filter.Matcher) -> f32 {
+    let count = m.table.count()
+    let about = std.num.max<u64>(m.about(TRIES), std.num.min<u64>(m.most(), count / TRIES))
+    about.to_f32() / std.num.max<u64>(count, 1).to_f32()
+}
+
+/// The best points of a part that fit, and some others.
+priv fn Wanted.best_of(w: Wanted, m: blooddb.filter.Matcher, v: blooddb.segment.Vectors, effort: blooddb.many.Effort, aim: blooddb.many.Aim) -> Vec<blooddb.graph.Hit> {
+    let t: view blooddb.segment.Table = m.table
+    if effort.is_worth((v.rows.len().to_f32() * aim.fits).to_u64()) {
+        let found = match m.glances() {
+            .Some(checks) => w.near<Glancing>(Glancing { t, v, checks }),
+            .None => w.near<Fitting>(Fitting { t, v, m }),
+        }
+        if found.hits.len() >= aim.limit || found.is_over { return found.hits }
+    }
+    w.near_those([id for id in [v.slot(row) for row in m.rows()] if id != blooddb.segment.NOWHERE])
+}
+
+/// The best rows of a part, packed like those of [[Ready.best_of]]. None if it has no index for several vectors, or
+/// if that's of no use.
+fn OneShard.by_matches(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, rule: blooddb.filter.Rule, limit: u64, how: How) -> Option<Vec<u64>> {
+    if how.is_exact || !v.is_multi { return .None }
+    let piece = s.o.parts[i].piece
+    let x: view blooddb.many.ManyIndex = piece.many[piece.many_at(r.spec.number)?]
+    if limit >= x.points / 4 { return .None }
+    let asked: Vec<blooddb.many.Asked> = []
+    for p in r.probes { asked.push(x.ask(blooddb.math.Rows { bytes: p.values, dim: v.rows.dim, number: v.rows.number, is_scaled: v.rows.is_scaled })?) }
+    let m = blooddb.filter.Matcher.new(rule, s.o.parts[i].table, s.o.schema, piece.fields)
+    let size = (v.rows.len() * v.rows.stride()).to_f32()
+    let aim = blooddb.many.Aim { limit, ef: how.ef, fits: share_that_fits(m), share: size / std.f32.max(s.bytes_of(r.spec).to_f32(), size), least: how.least }
+    let effort = blooddb.many.Effort.of(asked[0].count, aim)
+    let w: Wanted = if r.way is .Nearest {
+        .One(blooddb.many.Search { x, rows: v.rows, probe: r.probes[0].values, q: asked[0], aim, effort })
+    } else {
+        .Mixed { all: blooddb.many.Mixture { x, rows: v.rows, probes: [p.values.clone() for p in r.probes], asked, aim }, by: ByMatches { way: r.way } }
+    }
+    let hits = w.best_of(m, v, effort, aim)
+    let (best, flip) = (blooddb.math.Best.new(limit), r.flip())
+    for h in hits { best.see(blooddb.math.pack(v.row(h.id) ^ flip, h.score)) }
+    .Some(best.list())
+}

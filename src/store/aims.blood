@@ -43,8 +43,11 @@ priv fn Config.care(c: Config, name: str) -> Option<blooddb.index.Care> {
 fn aims_of(c: Config, schema: blooddb.segment.Schema) -> blooddb.shard.Aims {
     let graphs: Vec<blooddb.shard.Wanted> = []
     for v in schema.vectors {
-        let is_plain = match v.form { .Dense { is_multi, .. } => !is_multi, .Sparse { .. } => false }
-        if is_plain { if c.care(v.name) is .Some(care) { graphs.push(blooddb.shard.Wanted { of: v.number, care }) } }
+        let .Dense { is_multi, metric, .. } = v.form else { continue }
+        let care = c.care(v.name) ?? { continue }
+        if !is_multi { graphs.push(blooddb.shard.Wanted { of: v.number, care }); continue }
+        // Signs tell nothing about sums of differences.
+        if metric != .Manhattan { graphs.push(blooddb.shard.Wanted { of: v.number, care: blooddb.index.NO_CARE }) }
     }
     let o = c.optimizer_config
     let most: Option<u64> = if o.max_segment_size is .Some(n) { .Some(n.saturating_mul(KILOBYTE)) } else { .None }

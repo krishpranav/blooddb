@@ -8,6 +8,7 @@ setup and search effort is added to results/SERVER-DATASET.jsonl.
 """
 
 import argparse
+import ctypes
 import json
 import os
 import re
@@ -133,13 +134,24 @@ def fill(server, dataset, metric, setup, indexes=None, payload=None):
     return uploaded, ready, info["segments_count"]
 
 
-def memory_of(pid):
+def usage_of(pid: int) -> list[int]:
+    """What macOS counts for a process (`rusage_info_v4`, without the 16 bytes that identify the program)."""
+    room = (ctypes.c_uint64 * 64)()
+    if ctypes.CDLL(None, use_errno=True).proc_pid_rusage(pid, 4, ctypes.byref(room)) != 0:
+        raise OSError(ctypes.get_errno(), f"no numbers for process {pid}")
+    return room[2:]
+
+
+# Places in these numbers: the memory that's the process's own, and the most that it ever was.
+FOOTPRINT, MOST_FOOTPRINT = 7, 28
+
+
+def memory_of(pid: int) -> tuple[int, int]:
     """What is in memory for a process, and how much of that is its own: what is left without the parts
     of files, which the system can drop at any time."""
     resident = psutil.Process(pid).memory_info().rss
     if sys.platform == "darwin":
-        out = subprocess.run(["footprint", "-f", "bytes", "-p", str(pid)], capture_output=True, text=True, check=True).stdout
-        return resident, int(re.search(r"Footprint: (\d+) B", out).group(1))
+        return resident, usage_of(pid)[FOOTPRINT]
     status = Path(f"/proc/{pid}/status").read_text()
     return resident, int(re.search(r"RssAnon:\s+(\d+) kB", status).group(1)) * 1024
 

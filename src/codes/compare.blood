@@ -49,12 +49,19 @@ priv fn four_by_four(a: [u8], b: [u8], n: u64, mut out: [i32]) {
     store_sums(s30, s31, s32, s33, mut out, 12)
 }
 
-@inline
+/// The sums of the neighbours in two registers.
+@inline(always)
+@overflow(wrap)
+priv fn add_neighbours(v: simd<i32, 4>, w: simd<i32, 4>) -> simd<i32, 4> {
+    let even = std.simd.i32x4.from_array([std.simd.i32x4.lane(v, 0), std.simd.i32x4.lane(v, 2), std.simd.i32x4.lane(w, 0), std.simd.i32x4.lane(w, 2)])
+    let odd = std.simd.i32x4.from_array([std.simd.i32x4.lane(v, 1), std.simd.i32x4.lane(v, 3), std.simd.i32x4.lane(w, 1), std.simd.i32x4.lane(w, 3)])
+    even + odd
+}
+
+/// Writes the sums of four registers, added up together.
+@inline(always)
 priv fn store_sums(a: simd<i32, 4>, b: simd<i32, 4>, c: simd<i32, 4>, d: simd<i32, 4>, mut out: [i32], at: u64) {
-    out[at] = std.simd.i32x4.reduce_add(a)
-    out[at + 1] = std.simd.i32x4.reduce_add(b)
-    out[at + 2] = std.simd.i32x4.reduce_add(c)
-    out[at + 3] = std.simd.i32x4.reduce_add(d)
+    std.simd.i32x4.store_slice(add_neighbours(add_neighbours(a, b), add_neighbours(c, d)), mut out, at)
 }
 
 /// Scores every row of block `x` of `a` against every row of block `y` of `b`: the score of the
@@ -170,6 +177,21 @@ pub fn nearest_among(g: Group, others: Group, k: u64) -> Vec<u64> requires k > 0
     }
     best.items.truncate(g.len * k)
     best.items
+}
+
+/// The scores of all rows of `a` with all rows of `b`. That of row `i` and row `j` is `out[i * b.room() + j]`.
+pub fn compare_all(a: Group, b: Group, mut out: [f32]) requires a.stride == b.stride && out.len() >= a.room() * b.room() {
+    let (width, scores) = (b.room(), Vec.filled<f32>(BLOCK * BLOCK, 0.0f32))
+    for x in 0..a.room() / BLOCK {
+        for y in 0..width / BLOCK {
+            if width == BLOCK { compare_blocks(a, x, b, y, mut out[x * BLOCK * BLOCK..(x + 1) * BLOCK * BLOCK]); continue }
+            compare_blocks(a, x, b, y, mut scores)
+            for i in 0..BLOCK {
+                let at = (x * BLOCK + i) * width + y * BLOCK
+                for j in 0..BLOCK { out[at + j] = scores[i * BLOCK + j] }
+            }
+        }
+    }
 }
 
 /// The scores of row `id` with up to eight others, written to the front of `out`.

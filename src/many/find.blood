@@ -1,0 +1,179 @@
+/// Finding the points whose vectors are the best matches for those of a query.
+///
+/// For each vector of the query, the vectors of the nearest centres are looked at. A point that has one of them gets
+/// what it's better than the best of the other centres. That's a first guess of its score. The points with
+/// the best ones are guessed again from all of their vectors, and the best of these are compared exactly.
+namespace blooddb.many
+
+/// First guesses of scores. By how much a point's best match for a vector of the query is better than the centres
+/// that weren't looked at is counted in small steps, so that adding it up takes only a few instructions.
+pub struct Glimpse {
+    /// For each point 64 bits. The upper half is the sum of all steps. Below is the number of the last vector
+    /// of the query that had a match, from 1 on, and the steps of the best one, 16 bits each.
+    tallies: Vec<u64>,
+    /// The points with any match: the first `found` of these.
+    points: Vec<u32>,
+    found: u64,
+    /// The guess for a point without any.
+    base: f32,
+    /// How many steps are 1.
+    steps: f32,
+}
+
+priv const MOST_STEPS: u64 = 65_535
+/// A query with more vectors can't be counted that way.
+const MOST_ASKED: u64 = 65_535
+
+@inline
+pub fn Glimpse.guess(g: Glimpse, point: u32) -> f32 { g.base + (g.tallies[point.to_u64()] >> 32).to_f32() / g.steps }
+
+/// Whether the point has anything near to the query. If not, its guess is only what it has at most.
+@inline
+pub fn Glimpse.has(g: Glimpse, point: u32) -> bool { g.tallies[point.to_u64()] != 0 }
+
+pub fn Glimpse.found(g: Glimpse) -> [u32] { g.points[0..g.found] }
+
+/// A point's tally after a match for the vector number `asked` that's so many steps better than the others.
+@inline(always)
+@overflow(wrap)
+priv fn added(tally: u64, asked: u32, steps: u32) -> u64 {
+    let (last, now) = ((tally & 0xFFFF_FFFF).to_u32(), if steps == 0 { 0u32 } else { (asked << 16) | steps })
+    // The best match so far only counts if it's for the same vector.
+    let before = if (last ^ now) < 65_536 { last & 0xFFFF } else { 0u32 }
+    let more = if steps > before { steps - before } else { 0u32 }
+    (((tally >> 32) + more.to_u64()) << 32) | (if now > last { now } else { last }).to_u64()
+}
+
+/// The nearest centres to a vector of the query, and a likeness that vectors elsewhere hardly have.
+priv struct Nearest { centres: Vec<u32>, floor: f32 }
+
+/// Centres in so many steps are compared with the last one that counts.
+priv const STEP: u64 = 8
+
+/// The best `limit` centres, packed, the very best first.
+priv fn best_centres(near: [f32], count: u64, limit: u64) -> Vec<u64> {
+    let (best, at) = (blooddb.math.Best.new(limit), 0u64)
+    while at < count {
+        let better = std.simd.f32x8.load_slice(near, at) >= std.simd.f32x8.splat(best.least())
+        let mask = std.simd.boolx8.bitmask(better)
+        while mask != 0 {
+            let i = at + mask.trailing_zeros().to_u64()
+            mask = mask & (mask - 1)
+            if i < count { best.see(blooddb.math.pack(i.to_u32(), near[i])) }
+        }
+        at = at + STEP
+    }
+    best.list()
+}
+
+/// A likeness below that of any vector around a centre whose likeness is `near`.
+priv fn ManyIndex.lowest(x: ManyIndex, near: f32, length: f32) -> f32 {
+    if x.metric != .Euclid { return near - x.longest * length }
+    let far = std.f32.max(-near, 0.0).sqrt() + x.longest
+    -far * far
+}
+
+/// A likeness that no vector around such a centre can have, if guesses are right.
+priv fn ManyIndex.highest(x: ManyIndex, near: f32, length: f32) -> f32 {
+    if x.metric != .Euclid { return near + x.longest * length }
+    let far = std.f32.max(std.f32.max(-near, 0.0).sqrt() - x.longest, 0.0)
+    -far * far
+}
+
+/// The centres next to the vector number `i` of the query that have about `budget` vectors.
+priv fn ManyIndex.nearest_to(x: ManyIndex, q: Asked, i: u64, budget: u64) -> Nearest {
+    let (near, count) = (q.to_centres(i), x.lists.len())
+    let wanted = std.num.min<u64>(budget * count / std.num.max<u64>(x.vectors, 1) + 2, count)
+    let (order, centres, seen): (Vec<u64>, Vec<u32>, u64) = (best_centres(near, count, wanted), [], 0)
+    for item in order {
+        let c = blooddb.math.packed_id(item)
+        if seen >= budget || (centres.len() + 1 == wanted && wanted < count) { return Nearest { centres, floor: near[c.to_u64()] } }
+        seen = seen + x.lists[c.to_u64()].1.to_u64()
+        centres.push(c)
+    }
+    let last = near[blooddb.math.packed_id(order[order.len() - 1]).to_u64()]
+    Nearest { centres, floor: x.lowest(last, q.lengths[i]) }
+}
+
+/// Looks at all vectors of a centre for the vector number `i` of the query.
+@overflow(wrap)
+priv fn ManyIndex.look(x: ManyIndex, q: Asked, i: u64, centre: u32, floor: f32, mut g: Glimpse) {
+    let (from, size) = x.lists[centre.to_u64()]
+    let (blocks, stride, near) = (x.parts.at(x.places.groups), x.layout.stride(), std.simd.f32x8.splat(q.to_centres(i)[centre.to_u64()]))
+    let (least, steps) = (std.simd.f32x8.splat(floor), std.simd.f32x8.splat(g.steps))
+    let (none, most) = (std.simd.f32x8.splat(0.0f32), std.simd.f32x8.splat(MOST_STEPS.to_f32()))
+    let (asked, left, found, b) = (i.to_u32() + 1, size.to_u64(), g.found, from.to_u64())
+    let room = [0i32; 16]
+    while left > 0 {
+        let block = blocks[b * stride..(b + 1) * stride]
+        let (first, second) = x.layout.estimate(block, q.lookups[i], near, near)
+        std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max((first - least) * steps, none), most)), mut room, 0)
+        std.simd.i32x8.store_slice(std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max((second - least) * steps, none), most)), mut room, 8)
+        let tags = block[x.layout.tags()..x.layout.tags() + 4 * LANES]
+        for lane in 0..std.num.min<u64>(left, LANES) {
+            let (point, gain) = (std.bytes.load_u32_le(tags, 4 * lane), room[lane].to_u32())
+            let tally = g.tallies[point.to_u64()]
+            g.tallies[point.to_u64()] = added(tally, asked, gain)
+            g.points[found] = point
+            found = found + if tally == 0 && gain > 0 { 1u64 } else { 0 }
+        }
+        left = left.saturating_sub(LANES)
+        b = b + 1
+    }
+    g.found = found
+}
+
+/// First guesses for the points that have a vector near to one of the query. For each of its vectors, about `budget`
+/// others are looked at.
+pub fn ManyIndex.glimpse(x: ManyIndex, q: Asked, budget: u64) -> Glimpse {
+    let near: Vec<Nearest> = [x.nearest_to(q, i, budget) for i in 0..q.count]
+    let (base, widest) = (0.0f32, 0.0f32)
+    for i in 0..q.count {
+        base = base + near[i].floor
+        if near[i].centres.len() > 0 { widest = std.f32.max(widest, x.highest(q.to_centres(i)[near[i].centres[0].to_u64()], q.lengths[i]) - near[i].floor) }
+    }
+    let steps = if widest > 0.0f32 { MOST_STEPS.to_f32() / widest } else { 1.0f32 }
+    // One more point than there are: the next one is always written, and only counts if it's new.
+    let g = Glimpse { tallies: std.Vec.filled<u64>(x.points, 0), points: std.Vec.filled<u32>(x.points + 1, 0), found: 0, base, steps }
+    for i in 0..q.count { for c in near[i].centres { x.look(q, i, c, near[i].floor, mut g) } }
+    g
+}
+
+/// A better guess of a point's score, from all of its vectors.
+pub fn ManyIndex.guess(x: ManyIndex, q: Asked, point: u32) -> f32 {
+    let (from, to) = x.span(point)
+    if from == to { return std.f32.NEG_INFINITY }
+    let (blocks, stride, sum) = (x.parts.at(x.places.own), x.layout.stride(), 0.0f32)
+    let (first, last) = (from / LANES, (to - 1) / LANES)
+    let centres: Vec<u64> = Vec.with_capacity<u64>((last - first + 1) * LANES)
+    for b in first..last + 1 { for lane in 0..LANES { centres.push(x.layout.tag(blocks[b * stride..(b + 1) * stride], lane).to_u64()) } }
+    let near = std.Vec.filled<f32>(centres.len(), std.f32.NEG_INFINITY)
+    for i in 0..q.count {
+        let (to_centres, best) = (q.to_centres(i), std.simd.f32x8.splat(std.f32.NEG_INFINITY))
+        // The places before the first vector and after the last one stay as they are.
+        for k in from - first * LANES..to - first * LANES { near[k] = to_centres[centres[k]] }
+        for b in first..last + 1 {
+            let at = (b - first) * LANES
+            let (one, two) = x.layout.estimate(blocks[b * stride..(b + 1) * stride], q.lookups[i], std.simd.f32x8.load_slice(near, at), std.simd.f32x8.load_slice(near, at + 8))
+            best = std.simd.f32x8.max(best, std.simd.f32x8.max(one, two))
+        }
+        sum = sum + std.simd.f32x8.reduce_max(best)
+    }
+    sum
+}
+
+test "of several matches for the same vector of the query, the best one counts" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let (tally, sum) = (0u64, 0u64)
+    for asked in 1u32..40 {
+        let best = 0u32
+        for _ in 0..random.below(5) {
+            let steps = [0u32, 1, 500, 65_535][random.below(4)]
+            tally = added(tally, asked, steps)
+            best = std.num.max<u32>(best, steps)
+        }
+        sum = sum + best.to_u64()
+        assert tally >> 32 == sum
+    }
+    assert added(0, 1, 0) == 0
+}

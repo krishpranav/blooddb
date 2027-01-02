@@ -1,0 +1,179 @@
+namespace blooddb.many
+
+/// Points with a few vectors each around some common places.
+struct Some { dim: u64, ends: Vec<u32>, values: Vec<f32> }
+
+fn some_points(mut random: std.rand.Rng, points: u64, most: u64, dim: u64) -> Some {
+    let places: Vec<Vec<f32>> = [[random.normal_f32() for _ in 0..dim] for _ in 0..30]
+    let (ends, values, end): (Vec<u32>, Vec<f32>, u64) = ([], [], 0)
+    for _ in 0..points {
+        for _ in 0..1 + random.below(most) {
+            let place = random.below(places.len())
+            for k in 0..dim { values.push(places[place][k] + 0.5f32 * random.normal_f32()) }
+            end = end + 1
+        }
+        ends.push(end.to_u32())
+    }
+    Some { dim, ends, values }
+}
+
+fn bytes_from(values: [f32]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(values.len() * 4)
+    blooddb.math.encode(values, .F32, mut out)
+    out
+}
+
+fn index_for(rows: blooddb.math.Rows, metric: blooddb.math.Metric, ends: [u32]) -> ManyIndex needs { std.tasks.Tasks, std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.in_memory(1000)
+    match try write(rows, metric, 7, ends, blooddb.graph.Stopper.new(), mut w) {
+        .Ok(_) => ManyIndex.new(w.finish(.Often)?, 7, 1, metric)?,
+        .Err(e) => { w.abandon(); fail e }
+    }
+}
+
+test "guesses from all vectors of a point are near to its score" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let (dim, metric) = (64 + random.below(100), [blooddb.math.Metric.Dot, .Euclid][seed % 2])
+        let some = some_points(mut random, 300, 20, dim)
+        let bytes = bytes_from(some.values)
+        let rows = blooddb.math.Rows { bytes, dim, number: .F32 }
+        let x = index_for(rows, metric, some.ends)?
+        assert x.points == 300 && x.vectors == some.ends[299].to_u64() && !x.is_empty
+        let asked: Vec<f32> = [some.values[i] + 0.3f32 * random.normal_f32() for i in 0..5 * dim]
+        let probe = bytes_from(asked)
+        let q = x.ask(blooddb.math.Rows { bytes: probe, dim, number: .F32 }) ?? { assert false; return }
+        let g = x.glimpse(q, 1_000_000)
+        let room = blooddb.math.Room.new()
+        let (off, size, early) = (0.0f32, 0.0f32, 0.0f32)
+        for p in 0u32..300 {
+            let (from, to) = x.span(p)
+            let truth = blooddb.math.rows_to_rows(metric, probe, rows, from, to, mut room)
+            let guess = x.guess(q, p)
+            off = off + (guess - truth) * (guess - truth)
+            size = size + truth * truth
+            // With all lists, the first guess is made from the same as the second one, but counted in whole steps.
+            early = std.f32.max(early, (g.guess(p) - guess).abs() - 0.00001f32 * (size.sqrt() + g.base.abs()))
+        }
+        assert off < 0.02f32 * size
+        assert early < 5.0f32 / g.steps
+    }
+}
+
+/// The parts of an index, but one of them with other bytes.
+priv fn with_part(p: blooddb.disk.Parts, other: u32, bytes: [u8]) -> blooddb.disk.Parts needs { std.sys.Fs, blooddb.disk.Files } fails { std.sys.IoError, blooddb.disk.Damaged } {
+    let w = blooddb.disk.PartsWriter.in_memory(1000)
+    for kind in HEAD..OWN + 1 {
+        w.begin(blooddb.disk.Key { kind })
+        match try w.add(if kind == other { bytes } else { p.get(blooddb.disk.Key { kind }) }) {
+            .Ok(_) => {}
+            .Err(e) => { w.abandon(); fail std.sys.IoError { kind: e.kind, path: e.path.clone() } }
+        }
+    }
+    w.finish(.Often)?
+}
+
+priv fn opens(move parts: blooddb.disk.Parts, metric: blooddb.math.Metric) -> bool { (try ManyIndex.new(move parts, 7, 1, metric)) is .Ok(_) }
+
+priv fn part_of_kind(x: ManyIndex, kind: u32) -> Vec<u8> { x.parts.get(blooddb.disk.Key { kind }).to_vec() }
+
+test "an index whose parts don't fit together isn't opened" {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(3)
+        let some = some_points(mut random, 200, 5, 20)
+        let bytes = bytes_from(some.values)
+        let x = index_for(blooddb.math.Rows { bytes, dim: 20, number: .F32 }, .Euclid, some.ends)?
+        assert opens(with_part(x.parts, HEAD, part_of_kind(x, HEAD))?, .Euclid)
+        // The index of another kind of vectors has blocks of another size.
+        assert !opens(with_part(x.parts, HEAD, part_of_kind(x, HEAD))?, .Dot)
+        // Whose it is, the vectors, the points, the numbers of each vector, the centres.
+        for place in 0u64..5 {
+            for n in [0u64, 1, 21, 1 << 32, 1 << 62, u64.MAX] {
+                let head = part_of_kind(x, HEAD)
+                std.bytes.store_u64_le_slice(mut head, place * 8, n)
+                assert !opens(with_part(x.parts, HEAD, head)?, .Euclid)
+            }
+        }
+        // Every part is too short or too long.
+        for kind in HEAD..OWN + 1 {
+            let (less, more) = (part_of_kind(x, kind), part_of_kind(x, kind))
+            less.truncate(less.len() - 4)
+            more.push_u32_le(0)
+            assert !opens(with_part(x.parts, kind, less)?, .Euclid) && !opens(with_part(x.parts, kind, more)?, .Euclid)
+        }
+        // A centre has one more vector, which fits into its last block.
+        let sizes = part_of_kind(x, SIZES)
+        let size = std.bytes.load_u32_le(sizes, 0)
+        assert size % 16 != 0
+        std.bytes.store_u32_le_slice(mut sizes, 0, size + 1)
+        assert !opens(with_part(x.parts, SIZES, sizes)?, .Euclid)
+        // A point ends before the one in front of it, or the last one after the last vector.
+        let (ends, late) = (part_of_kind(x, ENDS), part_of_kind(x, ENDS))
+        let next = std.bytes.load_u32_le(ends, 404)
+        std.bytes.store_u32_le_slice(mut ends, 400, next + 1)
+        std.bytes.store_u32_le_slice(mut late, 796, x.vectors.to_u32() + 1)
+        assert !opens(with_part(x.parts, ENDS, ends)?, .Euclid) && !opens(with_part(x.parts, ENDS, late)?, .Euclid)
+    }
+}
+
+test "numbers that are too large for guesses are left to exact comparisons" {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(5)
+        for (size, is_usable) in [(1.0e18f32, false), (1.0e19f32, false), (1.0e30f32, false), (1.0e15f32, true), (1.0e-20f32, true), (1.0e-21f32, true), (1.0e-25f32, true)] {
+            for metric in [blooddb.math.Metric.Dot, .Euclid] {
+                let some = some_points(mut random, 100, 5, 20)
+                let bytes = bytes_from([v * size for v in some.values])
+                let x = index_for(blooddb.math.Rows { bytes, dim: 20, number: .F32 }, metric, some.ends)?
+                assert (x.ask(blooddb.math.Rows { bytes: bytes[0..800], dim: 20, number: .F32 }) is .Some(_)) == is_usable
+                // A small query doesn't help.
+                if !is_usable { assert x.ask(blooddb.math.Rows { bytes: bytes_from([1.0f32 for _ in 0u64..20]), dim: 20, number: .F32 }) is .None; continue }
+                let huge = bytes_from([1.0e25f32 for _ in 0u64..20])
+                assert x.ask(blooddb.math.Rows { bytes: huge, dim: 20, number: .F32 }) is .None && x.ask(blooddb.math.Rows { bytes: [], dim: 20, number: .F32 }) is .None
+                let q = x.ask(blooddb.math.Rows { bytes: bytes[0..800], dim: 20, number: .F32 }) ?? { assert false; return }
+                let g = x.glimpse(q, 1000)
+                for p in 0u32..100 { assert g.guess(p).abs() < std.f32.INFINITY && x.guess(q, p).abs() < std.f32.INFINITY && x.guess_roughly(x.rough(q), p).abs() < std.f32.INFINITY }
+            }
+        }
+    }
+}
+
+test "a rough guess is made of the nearest centres of a point's vectors" (seed: u64) {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(seed)
+        let some = some_points(mut random, 200, 9, 30)
+        let bytes = bytes_from(some.values)
+        let x = index_for(blooddb.math.Rows { bytes, dim: 30, number: .F32 }, [blooddb.math.Metric.Dot, .Euclid][seed % 2], some.ends)?
+        // So that some are in the next group of 32.
+        let count = [1u64, 31, 32, 33, 70][seed % 5]
+        let q = x.ask(blooddb.math.Rows { bytes: bytes[0..count * 120], dim: 30, number: .F32 }) ?? { assert false; return }
+        let r = x.rough(q)
+        for p in 0u32..200 {
+            let ((from, to), sum) = (x.span(p), 0.0f32)
+            for i in 0..count {
+                let best = std.f32.NEG_INFINITY
+                for v in from..to {
+                    let block = x.parts.at(x.places.own)[v / LANES * x.layout.stride()..(v / LANES + 1) * x.layout.stride()]
+                    best = std.f32.max(best, q.to_centres(i)[x.layout.tag(block, v % LANES).to_u64()])
+                }
+                sum = sum + best
+            }
+            assert (x.guess_roughly(r, p) - sum).abs() <= 0.51f32 * r.step * count.to_f32() + 0.0001f32 * sum.abs()
+        }
+    }
+}
+
+test "nothing is guessed if something isn't a number" {
+    provide { std.sys.SystemFs, blooddb.disk.Copied, std.tasks.PoolTasks } {
+        let random = std.rand.seeded(5)
+        for wrong in [std.f32.INFINITY, std.f32.from_bits(0x7FC0_0000u32)] {
+            for metric in [blooddb.math.Metric.Dot, .Euclid] {
+                let some = some_points(mut random, 300, 5, 20)
+                let values = some.values.clone()
+                values[1234] = wrong
+                let bytes = bytes_from(values)
+                let x = index_for(blooddb.math.Rows { bytes, dim: 20, number: .F32 }, metric, some.ends)?
+                assert x.is_empty && x.ask(blooddb.math.Rows { bytes: bytes[0..800], dim: 20, number: .F32 }) is .None
+            }
+        }
+    }
+}

@@ -219,6 +219,25 @@ everything in one segment, which finds 99.4% to 99.8%:
 With a single client and a million texts, Qdrant's default setup is about as quick as BloodDB for the best 100, 1.06 ms and
 1.05 ms, because it uses several processor cores for one search.
 
+Searches with several vectors per point, compared by MaxSim. These are 20,000 texts from MS MARCO with 1.7 million vectors of
+128 numbers in all, and questions with 32 vectors each, made by [ColBERTv2](https://huggingface.co/colbert-ir/colbertv2.0).
+Each setup runs with the fastest `hnsw_ef` that finds at least 99%, and Qdrant was tried with up to 512:
+
+| Request | BloodDB per second | Qdrant, int8 | Qdrant, default | BloodDB, one client | Faster Qdrant, one client |
+|---|--:|--:|--:|--:|--:|
+| The best 10 | **3,476** | 94 | 65 | **1.56 ms** | 56.69 ms |
+| The best 100 | **429** | finds at most 96.7% | finds at most 98.4% | **15.02 ms** | – |
+| The best 10, 10% of the points fit | **2,034** | 298 | 201 | **3.22 ms** | 23.49 ms |
+| The best 10, 1% fit | **3,743** | 1,760 | 1,595 | **1.89 ms** | 3.30 ms |
+| The best 10 of 100 given ones | **5,675** | 2,881 | 2,829 | **1.20 ms** | 1.83 ms |
+| 3 good examples, `best_score` | **1,629** | finds at most 97.6% | finds at most 98.4% | **4.16 ms** | – |
+| 2 good examples and 1 bad one | **1,761** | finds at most 98.0% | finds at most 98.5% | **3.77 ms** | – |
+| 1 bad example | **70** | finds at most 94.0% | finds at most 97.6% | **102.21 ms** | – |
+| Discovery with 2 pairs | **117** | finds at most 88.8% | finds at most 95.0% | **55.87 ms** | – |
+
+BloodDB has loaded and indexed everything after 18 seconds, and Qdrant after 9 to 13 minutes. BloodDB needs more memory here:
+1.60 GB, and Qdrant 1.24 to 1.29 GB.
+
 Requests about payloads, with an index for every field and the 100,000 points from above. Both servers give the same
 answers, except that Qdrant only estimates facets unless they have to be exact:
 
@@ -267,6 +286,17 @@ curl -fsSLo .data/splade100k/truth.gt $from/base_small.dev.gt
 uv run --project bench bench/sparse.py splade100k
 ```
 
+The texts for several vectors per point are from MS MARCO. The model turns them into vectors on your computer, which takes a
+few minutes:
+
+```sh
+mkdir -p .data/marco
+curl -fsSLo .data/marco/validation.parquet \
+  https://huggingface.co/datasets/microsoft/ms_marco/resolve/main/v1.1/validation-00000-of-00001.parquet
+uv run bench/texts.py
+uv run --project bench bench/multi.py
+```
+
 Every single result is in `bench/results`.
 
 </details>
@@ -276,9 +306,9 @@ Every single result is in `bench/results`.
 | | Today | Not yet |
 |---|---|---|
 | **API** | REST with Qdrant's requests, answers and errors, for collections, points, queries, aliases and settings | gRPC, access keys and TLS, requests from web pages (CORS), compressed answers, the dashboard |
-| **Vectors** | Dense, sparse, several per point (MaxSim) and named ones, as 32-bit and 16-bit floats or bytes; cosine, dot product, Euclid, Manhattan. Single and sparse ones have an index | Fast search for several vectors per point: they are compared one by one |
+| **Vectors** | Dense, sparse, several per point (MaxSim) and named ones, as 32-bit and 16-bit floats or bytes; cosine, dot product, Euclid, Manhattan. All have an index | Vectors that stay on the disk, to save memory |
 | **Queries** | Nearest, recommend, discover, context, hybrid (RRF, DBSF), BM25, formulas, order by, random, MMR, relevance feedback, groups, facets, distance matrices, nested prefetch | Models that turn texts and pictures into vectors |
-| **Filters** | Every condition that Qdrant has, also on nested objects. All eight types of payload index, used by vector searches, counts, orders, facets and BM25 | With several vectors per point, a filtered search compares all that fit |
+| **Filters** | Every condition that Qdrant has, also on nested objects. All eight types of payload index, used by vector searches, counts, orders, facets and BM25 | Accents and word endings in full-text search (`ascii_folding`, `stemmer`) |
 | **Operation** | Crash-safe storage, merging and linking in the background, strict mode, rate limits, quotas | Snapshots, metrics, clusters of several servers |
 | **Languages** | Qdrant's Python client, over REST | Own client libraries |
 
@@ -305,6 +335,9 @@ Every single result is in `bench/results`.
   and a bad example. One sketch comparison per pair tells which side that is.
 - **Bounds for sparse vectors.** For every four sparse vectors, BloodDB knows the largest value in each dimension. Added
   up, that tells how good they can be at most. Only the most promising ones are compared, and the result is still exact.
+- **Parts first for several vectors per point.** Each vector of the query first looks for near vectors, whatever point they
+  belong to. Points for which enough was found are guessed more closely, and only the best guesses are compared in full, until
+  none of the rest is likely to be better.
 - **A log for the worst case.** With `wait=true`, a change is in the log on the disk before it's confirmed. After
   a crash or a power cut, the server reads the log and goes on where it was.
 
@@ -319,7 +352,7 @@ More about it is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Power cuts** | A simulated disk loses its power at every single write, one after the other, and fails or fills up at every moment. Nothing that was confirmed may be missing afterwards. |
 | **Crashes** | `tests/crash.py` kills the real server in the middle of parallel uploads, again and again, and checks every point after each start. |
 | **Against Rust** | BloodDB reads JSON exactly like Rust's `serde_json` on hundreds of thousands of random broken texts, and its scores equal those of Qdrant's own functions to the last bit. |
-| **Unit tests** | 312 of them run with `blood test`, many with random data. |
+| **Unit tests** | 344 of them run with `blood test`, many with random data. |
 
 ## Phases
 
@@ -350,6 +383,7 @@ Each phase builds on the one before it, and each has a pull request. What comes 
 | [20](https://github.com/krishpranav/blooddb/pull/20) | **Filtered search:** fast with any filter, whatever share of the points fits |
 | [21](https://github.com/krishpranav/blooddb/pull/21) | **Sparse vectors:** an index that finds exactly the best ones, and compares few |
 | [22](https://github.com/krishpranav/blooddb/pull/22) | **Searches by examples:** recommendations, discoveries, contexts and feedback along the links |
+| [23](https://github.com/krishpranav/blooddb/pull/23) | **Several vectors per point:** an index for MaxSim, also with filters and examples |
 
 ## Where it differs from Qdrant
 

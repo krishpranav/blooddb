@@ -11,6 +11,8 @@ struct How {
     large: u64,
     /// How much effort to make, see [[blooddb.index.VectorIndex.near]].
     ef: u64,
+    /// Other parts have enough points that are at least as good as this. Worse ones needn't be found.
+    least: f32 = std.f32.NEG_INFINITY,
 }
 
 /// What `hnsw_ef` is if nobody says anything.
@@ -113,7 +115,7 @@ priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.V
     match (Linked { t: p.table, v, x: p.piece.indexes[at], query: r.probes[0].values, limit, ef: how.ef }).find(s.o, i, rule) {
         .Left(rows) => .Some(r.best_of(v, rows, limit)),
         .Near(hits) => {
-            let (best, flip) = (Best.new(limit), r.flip())
+            let (best, flip) = (blooddb.math.Best.new(limit), r.flip())
             for h in hits { best.see(blooddb.math.pack(v.row(h.id) ^ flip, h.score)) }
             .Some(best.list())
         }
@@ -124,10 +126,11 @@ priv fn OneShard.along_links(s: OneShard, r: Ready, i: u64, v: blooddb.segment.V
 fn OneShard.best_in(s: OneShard, r: Ready, i: u64, v: blooddb.segment.Vectors, scope: Scope, limit: u64, how: How) -> Vec<u64> {
     if scope is .Passing(rule) {
         if s.along_links(r, i, v, rule, limit, how) is .Some(found) { return found }
+        if s.by_matches(r, i, v, rule, limit, how) is .Some(found) { return found }
         if s.by_examples(r, i, v, rule, limit, how) is .Some(found) { return found }
     }
     let rows = scope.rows(s.o, i)
-    let is_bare = s.o.parts[i].piece.index_of(r.spec.number) is .None
+    let is_bare = s.o.parts[i].piece.index_of(r.spec.number) is .None && s.o.parts[i].piece.many_at(r.spec.number) is .None
     if how.only_linked && is_bare && rows.len() * v.rows.stride() > how.large { return [] }
     r.best_of(v, rows, limit)
 }

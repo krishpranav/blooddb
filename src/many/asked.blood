@@ -1,0 +1,62 @@
+/// The vectors of a query, ready to be compared with what an index knows.
+namespace blooddb.many
+
+pub struct Asked {
+    /// How many vectors the query has.
+    count: u64,
+    /// The sums of each vector's rotated numbers.
+    lookups: Vec<Lookup>,
+    /// How near each vector is to each centre: `width` numbers for each vector.
+    near: Vec<f32>,
+    width: u64,
+    /// The length of each vector.
+    lengths: Vec<f32>,
+}
+
+/// The likenesses of the vector number `i` to all centres.
+@inline
+fn Asked.to_centres(a: Asked, i: u64) -> [f32] { a.near[i * a.width..(i + 1) * a.width] }
+
+/// The largest sum of squares for which no guess can be endless.
+priv const MOST_SIZE: f32 = 1.0e37
+
+/// Whether `count` vectors like this one, which has this length, can be guessed about. Nothing that's compared with
+/// them is longer than `reach`.
+priv fn is_usable(length: f32, reach: f32, count: u64) -> bool { (length + reach) * (length + reach) * count.to_f32() < MOST_SIZE }
+
+/// Brings the scores between codes, which are halves of squared distances, into the units of the metric.
+priv fn to_likeness(x: ManyIndex, lengths: [f32], width: u64, mut near: [f32]) requires width % 8 == 0 && x.halves.len() == width && near.len() >= lengths.len() * width {
+    let two = std.simd.f32x8.splat(2.0f32)
+    for i in 0..lengths.len() {
+        let own = std.simd.f32x8.splat(0.5f32 * lengths[i] * lengths[i])
+        for step in 0..width / 8 {
+            let at = i * width + 8 * step
+            let score = std.simd.f32x8.load_slice(near, at)
+            std.simd.f32x8.store_slice(if x.metric == .Euclid { two * score } else { score + own + std.simd.f32x8.load_slice(x.halves, 8 * step) }, mut near, at)
+        }
+    }
+}
+
+/// Gets the vectors of a query ready, which are `rows`. None if they can't be compared by guesses.
+pub fn ManyIndex.ask(x: ManyIndex, rows: blooddb.math.Rows) -> Option<Asked> requires rows.dim == x.middle.len() {
+    let (count, dim) = (rows.len(), rows.dim)
+    if x.is_empty || count == 0 || count > MOST_ASKED { return .None }
+    let (floats, lookups, lengths): (Vec<f32>, Vec<Lookup>, Vec<f32>) = (std.Vec.filled<f32>(count * dim, 0.0), [], [])
+    let turned = std.Vec.filled<f32>(x.coder.bits, 0.0)
+    for i in 0..count {
+        rows.read(i.to_u32(), mut floats.slice_mut(i * dim, (i + 1) * dim))
+        let v = floats[i * dim..(i + 1) * dim]
+        let length = blooddb.math.dot(v, v).sqrt()
+        if !is_usable(length, x.reach, count) { return .None }
+        for k in 0..dim { turned[k] = v[k] }
+        x.coder.turn(mut turned)
+        lookups.push(Lookup.of(turned))
+        lengths.push(length)
+    }
+    let own = Centres.of(move floats, x.middle)
+    let width = x.centres.group.room()
+    let near = std.Vec.filled<f32>(own.group.room() * width, 0.0)
+    blooddb.codes.compare_all(own.group, x.centres.group, mut near)
+    to_likeness(x, lengths, width, mut near.view_of_mut())
+    .Some(Asked { count, lookups, near, width, lengths })
+}

@@ -1,0 +1,149 @@
+/// What guesses say about the truth, learned from some points whose truth is known.
+namespace blooddb.many
+
+/// A straight line through pairs of guesses and true values. Guesses of low values may be off in another way than
+/// those of high ones: where nothing was found, a guess is only what the value is at most.
+struct Trend { count: f64, x: f64, y: f64, xx: f64, xy: f64, yy: f64 }
+
+/// The steepest line, and the flattest one. A few points can suggest anything.
+priv const STEEPEST: f64 = 2.0
+priv const FLATTEST: f64 = 0.5
+
+fn Trend.new() -> Trend { Trend { count: 0.0, x: 0.0, y: 0.0, xx: 0.0, xy: 0.0, yy: 0.0 } }
+
+/// Adds a pair. What's kept are averages and sums of squared distances from them, so that large numbers do no harm.
+fn Trend.see(mut t: Trend, guess: f32, truth: f32) {
+    if !((truth - guess).abs() < std.f32.INFINITY) { return }
+    t.count = t.count + 1.0
+    let (dx, dy) = (guess.to_f64() - t.x, truth.to_f64() - t.y)
+    t.x = t.x + dx / t.count
+    t.y = t.y + dy / t.count
+    t.xx = t.xx + dx * (guess.to_f64() - t.x)
+    t.xy = t.xy + dx * (truth.to_f64() - t.y)
+    t.yy = t.yy + dy * (truth.to_f64() - t.y)
+}
+
+priv fn Trend.slope(t: Trend) -> f64 { if t.xx > 0.0 { std.num.clamp<f64>(t.xy / t.xx, FLATTEST, STEEPEST) } else { 1.0 } }
+
+/// What to expect after a guess: what's on the line.
+priv fn Trend.expected(t: Trend, guess: f64) -> f64 { t.y + t.slope() * (guess - t.x) }
+
+/// The square of how far off that usually is.
+priv fn Trend.spread(t: Trend) -> f64 {
+    let slope = t.slope()
+    std.f64.max(t.yy - 2.0 * slope * t.xy + slope * slope * t.xx, 0.0) / std.f64.max(t.count, 1.0)
+}
+
+/// What both have seen.
+priv fn Trend.with(a: Trend, b: Trend) -> Trend {
+    let count = a.count + b.count
+    if count == 0.0 { return Trend.new() }
+    let (dx, dy, part) = (b.x - a.x, b.y - a.y, b.count / count)
+    Trend {
+        count, x: a.x + dx * part, y: a.y + dy * part,
+        xx: a.xx + b.xx + dx * dx * part * a.count, xy: a.xy + b.xy + dx * dy * part * a.count, yy: a.yy + b.yy + dy * dy * part * a.count,
+    }
+}
+
+/// What a guess says about the truth: where that's likely to be, and how far off it may be.
+///
+/// Points that were looked at first had the best guesses, and some of them only by luck. So a line through them may say
+/// too little about the others, and by how much guesses are off on average too much. The truth is somewhere between.
+@derive(Copy)
+struct Outlook { x: f32, y: f32, slope: f32, shift: f32, usual: f32 }
+
+/// After a guess of one kind, what one of a better kind would show, and then the truth.
+priv fn outlook_of(first: Trend, second: Trend, sure: f32) -> Outlook {
+    Outlook {
+        x: first.x.to_f32(), y: second.expected(first.y).to_f32(), slope: (first.slope() * second.slope()).to_f32(),
+        shift: (first.y - first.x + second.y - second.x).to_f32(), usual: sure * (first.spread() + second.spread()).sqrt().to_f32(),
+    }
+}
+
+@inline
+priv fn Outlook.on_line(o: Outlook, guess: f32) -> f32 { o.y + o.slope * (guess - o.x) }
+
+@inline
+fn Outlook.middle(o: Outlook, guess: f32) -> f32 { 0.5f32 * (o.on_line(guess) + guess + o.shift) }
+
+@inline
+fn Outlook.slack(o: Outlook, guess: f32) -> f32 { o.usual + 0.5f32 * (o.on_line(guess) - guess - o.shift).abs() }
+
+/// The kinds of likenesses, from the worst to the best: a first guess for a point that has nothing near to an example,
+/// one for a point that has, a guess from all vectors of a point, and the truth.
+const FAR: u8 = 0
+const TOUCHED: u8 = 1
+const GUESSED: u8 = 2
+const TRUE: u8 = 3
+
+/// From fewer points than this nothing can be said about first guesses of one kind alone.
+priv const ENOUGH: f64 = 16.0
+
+/// What was learned about guesses of the likeness to one example.
+struct Lessons { far: Trend, touched: Trend, guessed: Trend }
+
+fn Lessons.new() -> Lessons { Lessons { far: Trend.new(), touched: Trend.new(), guessed: Trend.new() } }
+
+/// A likeness of the kind `kind` has become a better one.
+fn Lessons.see(mut l: Lessons, kind: u8, before: f32, after: f32) {
+    if kind == FAR { l.far.see(before, after) } else if kind == TOUCHED { l.touched.see(before, after) } else { l.guessed.see(before, after) }
+}
+
+/// What guesses of each kind say now. `sure`: this many times what's usual is how far off they may be.
+fn Lessons.outlooks(l: Lessons, sure: f32) -> [Outlook; 3] {
+    let none = Trend.new()
+    let (far, touched) = if l.far.count < ENOUGH || l.touched.count < ENOUGH { let both = l.far.with(l.touched); (both.clone(), both) } else { (l.far.clone(), l.touched.clone()) }
+    [outlook_of(far, l.guessed, sure), outlook_of(touched, l.guessed, sure), outlook_of(l.guessed, none, sure)]
+}
+
+test "a trend is the line through what was seen" (seed: u64) {
+    let random = std.rand.seeded(seed)
+    let (slope, start) = (random.range_f32(0.6f32, 1.9f32), 1000.0f32 * random.normal_f32())
+    let (exact, noisy, parts) = (Trend.new(), Trend.new(), [Trend.new(), Trend.new()])
+    for _ in 0..1000 {
+        let (x, off) = (random.normal_f32(), 0.5f32 * random.normal_f32())
+        exact.see(x, start + slope * x)
+        noisy.see(x, start + slope * x + off)
+        parts[if x > 0.3f32 { 1u64 } else { 0u64 }].see(x, start + slope * x + off)
+    }
+    let wanted = start.to_f64() + 3.0 * slope.to_f64()
+    assert (exact.expected(3.0) - wanted).abs() < 0.01 && exact.spread() < 0.001
+    assert (noisy.expected(3.0) - wanted).abs() < 0.3 && noisy.spread() > 0.2 && noisy.spread() < 0.3
+    // It doesn't matter in which parts it was seen.
+    let both = parts[0].with(parts[1])
+    assert both.count == 1000.0 && (both.expected(3.0) - noisy.expected(3.0)).abs() < 0.001 && (both.spread() - noisy.spread()).abs() < 0.001
+}
+
+test "what guesses say about the truth is between the line and the average" {
+    let (first, second) = (Trend.new(), Trend.new())
+    for i in 0u64..10 {
+        let x = i.to_f32()
+        first.see(x, 2.0f32 * x + 1.0)
+        second.see(2.0f32 * x + 1.0, 2.0f32 * x + 4.0)
+    }
+    // The line leads from 20 to 44. On average, guesses are too low by 8.5.
+    let o = outlook_of(first, second, 3.0)
+    assert (o.middle(20.0) - 36.25f32).abs() < 0.001 && (o.slack(20.0) - 7.75f32).abs() < 0.001
+    // Where they meet, there's no doubt: nothing was off the line.
+    assert (o.middle(4.5) - 13.0f32).abs() < 0.001 && o.slack(4.5) < 0.001
+}
+
+test "without any points a guess is taken as it is, and endless ones teach nothing" {
+    let l = Lessons.new()
+    for o in l.outlooks(3.0) { assert o.middle(5.0) == 5.0f32 && o.slack(5.0) == 0.0f32 }
+    l.see(GUESSED, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY)
+    l.see(GUESSED, 2.0, 3.0)
+    for o in l.outlooks(3.0) { assert o.middle(5.0) == 6.0f32 && o.slack(5.0) == 0.0f32 }
+}
+
+test "first guesses for points with something near count alone once there are enough" {
+    let l = Lessons.new()
+    for i in 0u64..40 {
+        l.see(FAR, 0.0, -4.0)
+        if i < 15 { l.see(TOUCHED, 1.0, 1.0) }
+    }
+    assert (l.outlooks(1.0)[1].middle(1.0) + 1.9f32).abs() < 0.5 || l.outlooks(1.0)[1].slack(1.0) > 0.5
+    l.see(TOUCHED, 1.0, 1.0)
+    let (far, touched) = (l.outlooks(1.0)[0], l.outlooks(1.0)[1])
+    assert far.middle(0.0) == -4.0f32 && far.slack(0.0) == 0.0f32 && touched.middle(1.0) == 1.0f32 && touched.slack(1.0) == 0.0f32
+}

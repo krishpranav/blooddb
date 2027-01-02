@@ -1,0 +1,116 @@
+/// What a piece has for points with several vectors each, so that searches needn't compare all of them.
+///
+/// All vectors of all points are grouped around centres, and the signs of their differences to these are kept twice:
+/// once group by group, for finding points that have something near to a vector of the query, and once point by
+/// point, for a good guess of a point's score. Both together take about a tenth of the memory of the vectors.
+namespace blooddb.many
+
+pub struct ManyIndex {
+    /// Which vectors, see [[blooddb.segment.VectorSpec.number]].
+    pub of: u32,
+    /// The number of the file.
+    pub file: u64,
+    /// How many vectors and how many points there are.
+    pub vectors: u64,
+    pub points: u64,
+    /// Whether some number is so large that there are no centres. Then the index is of no use.
+    pub is_empty: bool,
+    metric: blooddb.math.Metric,
+    coder: Coder,
+    layout: Layout,
+    /// The length of the longest difference between a vector and its centre.
+    longest: f32,
+    /// No vector is longer than this.
+    reach: f32,
+    middle: Vec<f32>,
+    centres: Centres,
+    /// Half the squares of the lengths of the centres, and zeros up to the next whole block of centres.
+    halves: Vec<f32>,
+    /// Where the blocks of each centre begin, and how many vectors it has.
+    lists: Vec<(u32, u32)>,
+    parts: blooddb.disk.Parts,
+    places: Places,
+}
+
+@derive(Copy)
+struct Places { ends: blooddb.disk.Place, groups: blooddb.disk.Place, own: blooddb.disk.Place }
+
+/// Whose index it is, the counts of vectors, points, numbers per vector and centres, whether it's empty, and the
+/// bits of [[ManyIndex.longest]] as a 32-bit float. All of them are numbers of 8 bytes.
+const HEAD: u32 = 70
+priv const HEAD_NUMBERS: u64 = 7
+/// The average of all vectors, and the centres, as 32-bit floats.
+const MIDDLE: u32 = 71
+const CENTRES: u32 = 72
+/// How many vectors belong to each centre.
+const SIZES: u32 = 73
+/// For each point, how many vectors there are up to its last one.
+const ENDS: u32 = 74
+/// The blocks of the centres, one after the other. A centre's vectors start with a new block. Each vector comes
+/// with the number of its point.
+const GROUPS: u32 = 75
+/// The blocks of all vectors in the order of the points. Each vector comes with the number of its centre.
+const OWN: u32 = 76
+
+fn layout_of(metric: blooddb.math.Metric, coder: Coder) -> Layout { Layout { bits: coder.bits, has_extras: metric == .Euclid } }
+
+priv fn floats_in(parts: blooddb.disk.Parts, kind: u32, count: u64) -> Vec<f32> fails { blooddb.disk.Damaged } {
+    let bytes = parts.get(blooddb.disk.Key { kind })
+    if bytes.len() != count.saturating_mul(4) { fail blooddb.disk.Damaged { why: "a part of the index of several vectors has a wrong size" } }
+    let out = std.Vec.filled<f32>(count, 0.0)
+    blooddb.math.decode(bytes, .F32, mut out)
+    out
+}
+
+/// Where the blocks of each centre begin, from the sizes.
+priv fn lists_in(sizes: [u8]) -> Vec<(u32, u32)> {
+    let (out, from): (Vec<(u32, u32)>, u64) = (Vec.with_capacity<(u32, u32)>(sizes.len() / 4), 0)
+    for i in 0..sizes.len() / 4 {
+        let size = std.bytes.load_u32_le(sizes, i * 4)
+        out.push((from.to_u32(), size))
+        from = from + blooddb.math.steps(size.to_u64(), LANES)
+    }
+    out
+}
+
+/// The index in the file with the number `file`. It has to be that of the vectors with the number `of`.
+pub fn ManyIndex.new(move parts: blooddb.disk.Parts, of: u32, file: u64, metric: blooddb.math.Metric) -> ManyIndex fails { blooddb.disk.Damaged } {
+    let head = parts.get(blooddb.disk.Key { kind: HEAD })
+    if head.len() != HEAD_NUMBERS * 8 { fail blooddb.disk.Damaged { why: "the index of several vectors has no head" } }
+    let n: Vec<u64> = [std.bytes.load_u64_le(head, i * 8) for i in 0..HEAD_NUMBERS]
+    if n[0] != of.to_u64() || n[3] == 0 { fail blooddb.disk.Damaged { why: "it's the index of other vectors" } }
+    let (middle, values) = (floats_in(parts, MIDDLE, n[3])?, floats_in(parts, CENTRES, n[3].saturating_mul(n[4]))?)
+    let (coder, lists) = (Coder.new(n[3]), lists_in(parts.get(blooddb.disk.Key { kind: SIZES })))
+    let halves: Vec<f32> = [0.5f32 * blooddb.math.dot(values[i * n[3]..(i + 1) * n[3]], values[i * n[3]..(i + 1) * n[3]]) for i in 0..n[4]]
+    let centres = Centres.of(move values, middle)
+    let (longest, widest) = (std.f32.from_bits(n[6].to_u32()), 0.0f32)
+    for h in halves { widest = std.f32.max(widest, (2.0f32 * h).sqrt()) }
+    for _ in halves.len()..centres.group.room() { halves.push(0.0f32) }
+    let places = Places { ends: parts.place(blooddb.disk.Key { kind: ENDS }), groups: parts.place(blooddb.disk.Key { kind: GROUPS }), own: parts.place(blooddb.disk.Key { kind: OWN }) }
+    let x = ManyIndex {
+        of, file, vectors: n[1], points: n[2], is_empty: n[5] != 0, metric, layout: layout_of(metric, coder), coder, longest, reach: longest + widest,
+        centres, middle, halves, lists, parts, places,
+    }
+    if !x.fits_together() { fail blooddb.disk.Damaged { why: "the parts of the index of several vectors don't fit together" } }
+    x
+}
+
+priv fn ManyIndex.fits_together(x: ManyIndex) -> bool {
+    if x.is_empty { return true }
+    let (ends, last, in_lists, blocks) = (x.parts.at(x.places.ends), 0u64, 0u64, 0u64)
+    for l in x.lists { in_lists = in_lists + l.1.to_u64(); blocks = blocks + blooddb.math.steps(l.1.to_u64(), LANES) }
+    if ends.len() != x.points.saturating_mul(4) || x.lists.len() != x.centres.len() || in_lists != x.vectors { return false }
+    for p in 0..x.points {
+        let end = std.bytes.load_u32_le(ends, p * 4).to_u64()
+        if end < last { return false }
+        last = end
+    }
+    last == x.vectors && x.parts.at(x.places.groups).len() == blocks * x.layout.stride() && x.parts.at(x.places.own).len() == blooddb.math.steps(x.vectors, LANES) * x.layout.stride()
+}
+
+/// The places of a point's vectors, the last one not included.
+@inline
+pub fn ManyIndex.span(x: ManyIndex, point: u32) -> (u64, u64) {
+    let (ends, at) = (x.parts.at(x.places.ends), point.to_u64() * 4)
+    (if point == 0 { 0u64 } else { std.bytes.load_u32_le(ends, at - 4).to_u64() }, std.bytes.load_u32_le(ends, at).to_u64())
+}

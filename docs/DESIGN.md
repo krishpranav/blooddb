@@ -39,7 +39,7 @@ storage/
   collections/N/M/               the shard with the number M:
     manifest.json                which of the other files count, and the last change they have
     X.rows                       the rows of a piece
-    X.graph                      the links between its vectors, and their sketches
+    X.graph                      the links between its vectors, and their sketches; with several vectors per point, their index
     X.field                      the index of one payload field for the rows of a piece
     X.sparse                     the index of the sparse vectors of a piece, for one vector name
     X.gone                       which rows are gone
@@ -93,7 +93,7 @@ RaBitQ). Comparing two of them takes a few instructions, and it's known how wron
 So scores are always exact. One number sets the effort, `hnsw_ef` (`src/index/near.blood`).
 
 Pieces without links, and everything that asks for more than the nearest few, are searched by looking at all vectors.
-Sparse vectors have [an index of another kind](#sparse-vectors).
+[Several vectors per point](#several-vectors-per-point) and [sparse ones](#sparse-vectors) have indexes of other kinds.
 
 ### With a filter
 
@@ -139,6 +139,38 @@ the comparing goes on until no remaining guess comes near the best scores any mo
 groups, where all guesses of a group are off in the same direction. That's the slowest way, 12 to 15 ms with 100,000
 vectors of 768 numbers. Small vectors are all compared exactly instead, which takes no longer. And where looking at all
 sketches would take over 20 ms, a walk led by the guessed scores finds the candidates.
+
+## Several vectors per point
+
+Some models make a vector for every word of a text instead of one for all of it. A query then has several vectors too. For
+each of them, the nearest vector of a point counts, and these likenesses are added up ("MaxSim"). One score for a query with
+32 vectors and a text with 85 takes 2,720 comparisons, so links between whole points would be expensive to follow.
+
+BloodDB looks for near vectors first, and only then at whole points (`src/many`, after ideas from PLAID, WARP and RaBitQ). All
+vectors of a piece are grouped around centres, about four times as many as the root of their number. What's kept of each
+vector is its difference to its centre, rotated, with one bit per number. There are two copies, one in the order of the
+centres and one in the order of the points. Both together need about a tenth of the memory of the vectors. A search has three
+steps, and each looks at fewer points, but more closely:
+
+1. **Look around each vector of the query.** The groups near to it are gone through, the nearest pair of a query's vector and
+   a centre first, until a set number of vectors has been seen. Sixteen of them are compared at once, by looking up sums of
+   four bits in tables that fit into a register. Every point gets a first guess from what was found near to it. Where nothing
+   was found, it's taken to be as far away as the last group that was looked at.
+2. **Guess again.** The best of these points get a second guess from all of their vectors.
+3. **Compare in full**, best guess first. Each comparison also shows how far off the guesses are for this query. It goes on
+   until no remaining point is likely to be among the best.
+
+So scores are always exact, and `hnsw_ef` sets the effort here too (`Effort.of` in `src/many/near.blood`).
+
+With a filter, each point is checked in step 1 before its guess counts, and more vectors are looked at the fewer points fit. If
+so few fit that it's quicker, all of them get the second guess at once. With several pieces, the largest one comes first, each
+gets its share of the effort, and the others only have to beat what has been found.
+
+**By examples** (`src/many/mixed.blood`), each point has a likeness to every example, and each likeness can be guessed in the same
+two ways. What's known about a guess is its middle and its slack, learnt from the points that were compared so far
+(`trend.blood`). That gives every point the best score that it can still hope for. The point with the highest hope is always
+next, and only the likeness that makes it most uncertain is found out more precisely. When the points with the highest hopes are
+all exact, they are the answer.
 
 ## Sparse vectors
 

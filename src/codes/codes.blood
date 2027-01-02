@@ -196,6 +196,27 @@ pub struct Group {
 /// An empty group for rows of `stride` bytes.
 pub fn Group.new(stride: u64) -> Group { Group { stride, len: 0, numbers: [], units: [], offsets: [], extras: [] } }
 pub fn Group.len(g: Group) -> u64 { g.len }
+/// How many rows it is with the padding.
+pub fn Group.room(g: Group) -> u64 { g.units.len() }
+
+/// The group of all of `rows`, rounded as seen from `centre`. Only distances count, whatever the metric.
+pub fn Group.of(rows: blooddb.math.Rows, centre: [f32]) -> Group requires centre.len() == rows.dim && rows.dim > 0 {
+    let (len, stride) = (rows.len(), blooddb.math.steps(rows.dim, STEP) * STEP)
+    let room = blooddb.math.steps(len, BLOCK) * BLOCK
+    let g = Group {
+        stride, len, numbers: Vec.zeroed_u8(room * stride), units: Vec.filled<f32>(room, 0.0f32),
+        offsets: Vec.filled<f32>(room, blooddb.math.LOWEST_SCORE), extras: Vec.filled<f32>(room, 0.0f32),
+    }
+    let v = Vec.filled<f32>(rows.dim, 0.0f32)
+    for i in 0..len {
+        read_from(rows, centre, i.to_u32(), mut v)
+        let (unit, from) = (reach(v) / TOP, i * stride)
+        round_into(v, unit, mut g.numbers[from..from + stride])
+        g.units[i] = unit
+        g.offsets[i] = -0.5f32 * unit * unit * dot_bytes(g.numbers[from..from + stride], g.numbers[from..from + stride]).to_f32()
+    }
+    g
+}
 
 /// Replaces the group's rows with the rows `ids` of `c`.
 pub fn Group.fill(mut g: Group, c: Codes, ids: [u32]) requires g.stride == c.stride {
