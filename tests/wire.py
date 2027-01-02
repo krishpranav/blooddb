@@ -74,6 +74,8 @@ def questions_of_browsers() -> dict[str, bytes]:
         "nowhere with origin": request("GET /nowhere", PAGE),
         "wrong method with origin": request("DELETE /collections", PAGE),
         "head with origin": request("HEAD /collections", PAGE),
+        "head without a coding": request("HEAD /collections", "accept-encoding: identity;q=0\r\n"),
+        "head of a good answer": request("HEAD /healthz"),
     }
 
 

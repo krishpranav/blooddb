@@ -377,6 +377,37 @@
   "body": "",
   "closed": false
  },
+ "head without a coding": {
+  "first": "HTTP/1.1 406 Not Acceptable",
+  "headers": {},
+  "vary": [
+   "Accept-Encoding",
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
+ "head of a good answer": {
+  "first": "HTTP/1.1 405 Method Not Allowed",
+  "headers": {
+   "allow": "GET"
+  },
+  "vary": [
+   "Access-Control-Request-Headers",
+   "Access-Control-Request-Method",
+   "Origin"
+  ],
+  "methods": [
+   ""
+  ],
+  "body": "",
+  "closed": false
+ },
  "accept 'gzip' /collections": {
   "first": "HTTP/1.1 200 OK",
   "headers": {
@@ -1956,7 +1987,7 @@
   ],
   "body": "",
   "closed": true,
-  "seconds": 4.715544125007
+  "seconds": 4.874646624999514
  },
  "half a body": {
   "first": "",
@@ -1967,7 +1998,7 @@
   ],
   "body": "",
   "closed": false,
-  "seconds": 12.002181874995586
+  "seconds": 12.001817040999413
  },
  "nothing at all": {
   "first": "",
@@ -1978,7 +2009,7 @@
   ],
   "body": "",
   "closed": true,
-  "seconds": 5.004273625003407
+  "seconds": 5.002941708000435
  },
  "quiet after an answer": {
   "first": "HTTP/1.1 200 OK",
@@ -1995,6 +2026,6 @@
   ],
   "body": "{\"result\":{\"collections\":[{\"name\":\"c\"}]},\"status\":\"ok\",\"time\":0}",
   "closed": true,
-  "seconds": 4.97398483401048
+  "seconds": 4.503021333000106
  }
 }

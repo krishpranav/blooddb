@@ -47,6 +47,8 @@ pub struct Wish {
     /// Whether the client speaks HTTP 1.0, where connections are closed unless both sides say otherwise.
     pub is_old: bool = false,
     pub packing: Packing = Packing { },
+    /// Whether the client wants the answer itself, and not only its first lines.
+    pub has_body: bool = true,
 }
 
 /// What a status means, in Qdrant's words. The HTTP package has newer ones for some, and none for others.
@@ -105,18 +107,18 @@ priv fn send_with(mut tx: std.bytes.Bytes, status: u16, content_type: str, body:
     let coding = w.packing.of_answer(body.len())
     if coding == .Plain {
         send_head(mut tx, status, content_type, body.len(), more, .Plain, w)
-        tx.push_bytes(body)
+        if w.has_body { tx.push_bytes(body) }
         return
     }
     let packed = pack(body, coding)
     send_head(mut tx, status, content_type, packed.len(), more, coding, w)
-    tx.push_bytes(packed)
+    if w.has_body { tx.push_bytes(packed) }
 }
 
 /// Appends the answer to a client that takes neither plain nor packed bodies. Returns its status.
 pub fn send_unacceptable(mut tx: std.bytes.Bytes, w: Wish) -> u16 {
     send_head(mut tx, 406, "", ALL_CODINGS.len(), "vary: Accept-Encoding\r\n", .Plain, w)
-    tx.push_str(ALL_CODINGS)
+    if w.has_body { tx.push_str(ALL_CODINGS) }
     406
 }
 

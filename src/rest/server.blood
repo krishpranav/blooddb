@@ -186,7 +186,7 @@ pub fn Server.serve(s: Server, worker: u64, req: http.WireRequest, rx: [u8], dat
     let r = request_of(req, rx, s.most_body)
     let found = s.routes.find(r.method, r.path)
     let packing: Option<Packing> = if header(rx, req.head, "accept-encoding") is .Some(text) { packing_for(text) } else { .Some(Packing { }) }
-    let w = Wish { date, close, origin: header(rx, req.head, "origin"), has_pages: s.has_pages, is_old: req.head.minor == 0, packing: packing ?? Packing { } }
+    let w = Wish { date, close, origin: header(rx, req.head, "origin"), has_pages: s.has_pages, is_old: req.head.minor == 0, packing: packing ?? Packing { }, has_body: !(req.head.method is .Head) }
     let status = s.send_permission(req.head, rx, mut tx, w) ?? if packing is .None { send_unacceptable(mut tx, w) } else { s.send_answer(found, r, from, mut tx, w) }
     let now = std.sys.Clock.now()
     let (kind, micros) = (blooddb.watch.Kind { label: found.label, status }, (now - from) / MICROSECOND)
